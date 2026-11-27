@@ -1,595 +1,990 @@
-# PLAN — Definition-Driven Native Compose with Hybrid Pillow Rasterization
+# PLAN.md — Runtime-Oriented Compose Rebuild
 
-## Status
+## 0. Authority and implementation rules
 
-Active design plan. No implementation has been approved yet. This document is
-for agents continuing the work after the current investigation.
+This plan supersedes the previous static-only compose design.
 
-Do **not** commit, push, branch, merge, open a PR, delete repository files, or
-apply/restore a live game unless the user explicitly asks for that specific
-operation. Keep all changes uncommitted unless separately authorized.
+### Source of truth
 
-## 1. Problem statement
+The implementation must be driven by, in this order:
 
-The current native compose path is too slow for the sample game:
+1. The bundled Ren'Py runtime's own structures and behavior.
+2. The runtime-derived manifest produced from those structures.
+3. This plan.
+4. Product requirements in `AGENTS.md` and `CONTRIBUTING.md`.
 
-- `05_composite_export_walk.rpy` simulates path-sensitive game execution and
-  has measured multi-minute runtimes even at reduced budgets.
-- `10_composite_export_batching.rpy` renders every discovered state through
-  Ren'Py's software renderer. The last default dry-run completed discovery but
-  failed in rendering with `NativeExecutionError ... timed out after 1800
-  seconds`, after retries `512 -> 256 -> 128`, total elapsed about 5,436 s.
-- The default 1,000,000-node discovery probe also failed in the render phase,
-  again showing that the bottleneck is not only discovery.
+The implementation must **not** be driven by:
 
-Do **not** "fix" this by merely lowering `MIN_RENDER_STATES_PER_BATCH`, raising
-`DEFAULT_PROCESS_TIMEOUT_SECONDS`, or retrying page sizes forever. Those hide
-the work rather than reducing it.
+- old tests,
+- old DTO shapes,
+- old fallback behavior,
+- old static/discovery behavior,
+- compatibility aliases,
+- “existing behavior” that only exists because legacy code did it that way.
 
-## 2. Objective
+Tests are written **after** behavior is implemented, from this plan and the runtime contract. If a test contradicts the new design, the test is obsolete and must be rewritten or deleted.
 
-Replace the path-sensitive CFG walk and full Ren'Py rasterization with:
+### Compatibility policy
 
-1. **Definition-driven discovery** using Ren'Py init-time registries and a
-   bounded basic-block sticky-attribute dataflow pass.
-2. **Decoupled outputs**:
-   - a deduplicated render inventory keyed only by canonical visual recipe;
-   - a per-statement rewrite table used only by the apply pass.
-3. **Hybrid rasterization**:
-   - host-side Pillow/numpy for provably static layer stacks;
-   - existing Ren'Py renderer as a fail-closed fallback for unsupported
-     displayables.
-4. **Tag-preserving apply** that keeps live script line numbers invariant and
-   preserves Ren'Py sticky attributes, `hide`, `at`, `as`, `behind`, `onlayer`,
-   and inline ATL semantics.
+There is no backward or legacy compatibility requirement.
 
-The apply pass must remain runtime-equivalent. When equivalence cannot be
-proved, the statement is `passthrough`, not guessed.
+- No manifest compatibility.
+- No DTO compatibility.
+- No config alias compatibility.
+- No old JSONL fallback compatibility.
+- No old compose-mode compatibility.
+- No old runtime-compose compatibility.
+- No old static-expression-proof compatibility.
 
-## 3. Non-goals
+When old behavior conflicts with the new design, delete the old behavior.
 
-- Removing Ren'Py entirely. A short init-time Ren'Py pass is still required to
-  capture Python-created images, real displayable trees, styles, and registry
-  state.
-- Solving arbitrary runtime Python. Dynamic callbacks, shaders, text layout,
-  movies, and custom displayables stay in the Ren'Py fallback path.
-- Expanding every theoretical attribute combination. Enumeration is bounded and
-  deduplicated by canonical recipe.
-- Changing `src/renpy_game/*`. That folder is swappable and gitignored; do not
-  bake sample-game assumptions into general logic.
-- Any git operation or live apply/restore without explicit approval.
+### Safety policy
 
-## 4. Revised architecture
+- Do not commit, push, branch, merge, or open a PR unless explicitly asked in that exact request.
+- Do not touch the live game's `.rpy` files except through the reviewed apply path.
+- Do not run apply or restore unless explicitly asked.
+- Compose output must be written only to configured output/report paths.
+- Runtime probing must run in a disposable copy/workspace.
+- Never guess pixels. Unresolved or unsupported cases become diagnostics/passthroughs.
+- Clean up temporary probe workspaces, scratch files, and stale bytecode before finishing.
+
+---
+
+## 1. Goal
+
+Replace the current host-only static compose pipeline with a runtime-backed pipeline:
+
+> Ren'Py runtime is the oracle.  
+> The host renders with Pillow only where exactness is proven.  
+> The manifest is the immutable contract between discovery, rendering, review, and apply.
+
+The pipeline must discover and inventory every sprite/composite that the game can display by reading Ren'Py's own image, layered-image, screen, and usage structures.
+
+The pipeline must support:
+
+- `layeredimage` character/background sprites,
+- screen-based CG/scene compositors,
+- literal image/expression displayables,
+- exact Ren'Py layered-image attribute resolution,
+- deterministic reachability exploration,
+- premultiplied-alpha Pillow rendering,
+- Ren'Py renderer fallback where Pillow is not provably exact,
+- generated declarations that override original image names,
+- review/apply/restore workflows adapted to the new manifest.
+
+---
+
+## 2. Verified runtime findings that define the design
+
+These were independently verified against the bundled Ren'Py 8.3.2 runtime and the sample game.
+
+### Runtime graph
+
+Ren'Py exposes the complete display graph:
+
+- `renpy.display.image.images`
+  - 469 registered images
+  - 252 `LayeredImage` objects
+  - 3,865 layers
+  - 2,682 conditions
+  - 76 groups
+  - 712 attributes
+  - 1,552 asset paths
+
+### Exact layered-image resolution
+
+`LayeredImage._duplicate(DisplayableArguments(...))` returns the exact displayable Ren'Py would show. This is the same call used by Ren'Py's own linter.
+
+The host reimplementation must reproduce this behavior exactly from manifest data, including:
+
+- `get_banned`,
+- group defaults,
+- default-fill injection,
+- `attribute_function`,
+- condition evaluation,
+- attribute replacement,
+- sticky attributes,
+- multiple applicable layers.
+
+The earlier “no eyes” failure was caused by omitting group-default injection. That class of approximation is forbidden.
+
+### Pillow exactness
+
+Pillow rendering is exact only in premultiplied-alpha space.
+
+- Ren'Py PNG export is premultiplied alpha.
+- Pillow's default straight-alpha `alpha_composite` can differ by up to `255/255`.
+- Premultiplied compositing matched Ren'Py proofs:
+  - single-layer: 0 of 1,647 pixels off,
+  - 15-layer composite: 0 of 167,957 pixels off.
+
+Renderer rule:
+
+1. Decode sources into premultiplied alpha.
+2. Composite in premultiplied space.
+3. Un-premultiply only when exporting final PNG.
+
+### Ren'Py renderer role
+
+Ren'Py software rendering is not the default producer:
+
+- 74–250 ms/composite,
+- requires a real video driver,
+- `SDL_VIDEODRIVER=dummy` produces `Invalid window`,
+- renderer is unavailable before `renpy.game.interface.start()`.
+
+Use Ren'Py rendering only as:
+
+- an oracle proof during probe/verification,
+- a fallback renderer for composites that fail the Pillow fast-path guards.
+
+### Pillow fast path guard for this game
+
+Decisive measurement:
+
+- 0 of 3,865 layers carry a transform,
+- 2 have `transform_args`,
+- 0 have `group_args`,
+- 0 have `if_all`,
+- 0 have `if_any`,
+- 0 have `if_not`.
+
+The game's layered-image composites are pure vertical stacks of same-sized full-canvas PNGs. Pillow is therefore exact for this game only when the per-composite guards pass.
+
+The guards must be per recipe, not global. Any failing guard disables Pillow for that recipe.
+
+### Two compositors
+
+The game has two visual compositors:
+
+1. `layeredimage` compositor  
+   Characters/backgrounds.
+
+2. Screen compositor  
+   The `xxx/` CG scenes are screens such as:
+
+   ```renpy
+   screen amberXS3:
+       add ...
+       if ...:
+           add ...
+   ```
+
+   There are 187 scene directories and 2,637 files in this category. A layered-image-only pipeline silently misses roughly 40% of the assets.
+
+Screens are discoverable at runtime from `renpy.display.screen.screens` and renderable via `ScreenDisplayable`.
+
+### Reachability is the hard part
+
+Raw state products are enormous:
+
+- Hazel alone: 7.3M raw states.
+- Full cast: over 100M raw states.
+
+Do not enumerate Cartesian products.
+
+Use hybrid reachability:
+
+1. runtime observation,
+2. static control-flow/dataflow candidate generation,
+3. runtime validation of candidates,
+4. deduplication by final pixel/source stack.
+
+### Generalisation guards
+
+| Signal | Compositor / action |
+|---|---|
+| `LayeredImage` objects present | Layered-image compositor; Pillow fast path if guards pass |
+| Screens with `add` statements | Screen compositor |
+| `im.Composite` / `im.Scale` in scripts | Expression evaluator or fail closed |
+| Layers with `at` / `transform_args` / geometry changes | Disable Pillow; Ren'Py renderer or unresolved |
+| Animation/frametime-dependent displayables | Fail closed unless a specific frame is proven |
+| Screen focus/input/timing dependency | Fail closed or require deterministic frame snapshot |
+
+### Version safety
+
+The probe reads Ren'Py's own structures and should work across Ren'Py 7.x–8.6.
+
+`_duplicate` is private. The emitted manifest must carry every field needed to reimplement resolution without calling private APIs at render time.
+
+---
+
+## 3. New architecture
 
 ```text
-Host CLI / Composer
-  |
-  v
-GameConfig + host ScriptIndex (existing)
-  |
-  v
-Staged Ren'Py definition extractor (init 999)
-  |     registry snapshot, LayeredImage definitions, Show/Scene AST nodes
-  v
-Guarded basic-block sticky dataflow
-  |     static / switch / passthrough rewrite records
-  |     TOP usages still contribute render-superset recipes
-  v
-Symbolic displayable recipe compiler
-  |     renderer = pillow | renpy
-  |     dedupe by canonical recipe hash
-  v
-Host Pillow compositor -------------- Ren'Py fallback renderer
-  |                                      |
-  +---------- render store / CAS --------+
-  |
-  v
-Manifest adapter (`sink.py`)
-  |
-  v
-Apply pass: generated image overrides + optional minimal line rewrites
+src/converter/compose/
+  config.py                       # new config schema; no aliases
+  errors.py                       # new error hierarchy
+  runtime_probe/                  # NEW: runs inside / against bundled Ren'Py
+    __main__.py
+    runner.py                     # disposable workspace, launch, env, limits
+    injected_probe.py             # code injected into Ren'Py process
+    extract_images.py
+    extract_screens.py
+    capture_usages.py
+    render_proofs.py
+    determinism.py                # seed/input/persistent/variant controls
+    schema.py
+  runtime_manifest/               # NEW: immutable manifest contract
+    schema.py
+    read.py
+    write.py
+    validate.py
+  resolution/                     # NEW: exact runtime-semantics reimplementation
+    layered.py
+    screens.py
+    expressions.py
+    conditions.py
+    attribute_state.py
+  reachability/                   # NEW: hybrid candidate generation
+    cfg.py
+    candidates.py
+    observations.py
+    dedupe.py
+    report.py
+  render/                         # NEW: renderer selection and rendering
+    premultiplied.py
+    pillow.py
+    renpy_renderer.py
+    guards.py
+    hashes.py
+  recipes/                        # NEW: canonical recipe identity
+    build.py
+    normalize.py
+  records/                        # rewritten for new manifest
+  apply_pass/                     # rewritten for new manifest
+  manifest/                       # rewritten for new manifest
+  review/                         # adapted; no legacy manifest fields
+  cli.py
 ```
 
-### 4.1 Critical corrections from earlier proposals
+This structure replaces the old `static/`, `fallback/`, and most of `native/`.
 
-These are not optional:
+---
 
-1. **Use guarded dataflow, not plain union.**  
-   A plain `{happy, sad}` union at a join loses the branch guard. A switch
-   rewrite is only safe when each variant has a guard that dominates the
-   rewritten statement and remains valid there.
+## 4. Runtime probe design
 
-2. **`Call` needs summaries or TOP.**  
-   "Preserve caller state unless callee modifies the tag" is unsound. Use a
-   per-label may-show/may-hide/must-def summary when provable; otherwise set
-   affected tags to `TOP` after the call.
+### 4.1 Execution model
 
-3. **TOP must not disappear from the render inventory.**  
-   `TOP -> passthrough` is correct for apply, but render recipes must still be
-   produced from declaration definitions so no possible composite is missed.
+The probe must:
 
-4. **Do not introduce `composite_id` as a new image attribute.**  
-   `image <tag> <composite_id> = ...` plus `show <tag> <composite_id>` changes
-   sticky attributes and breaks `-attr`, no-attribute `show`, and mixed
-   rewritten/passthrough sequences. Override the **original image name**
-   instead.
+1. Copy the configured game into a disposable workspace.
+2. Copy or point to the bundled Ren'Py runtime.
+3. Inject the probe before relevant game execution.
+4. Call `renpy.game.interface.start()` before any renderer-dependent proof.
+5. Extract the runtime graph.
+6. Capture usage states.
+7. Emit one runtime manifest.
+8. Tear down the workspace.
 
-5. **Keep show-level transforms out of baked recipes.**  
-   `at ...`, inline ATL, `zorder`, `as`, `behind`, and `onlayer` remain in the
-   script. Baking them into PNGs would double-apply transforms.
+Dry run semantics:
 
-6. **Do not bypass the render store/CAS.**  
-   Pillow output goes into the existing content-addressed render store and is
-   published through `sink.py`, preserving verification, dedupe, crash safety,
-   and stale-output pruning.
+- May execute the runtime probe in a disposable workspace.
+- Must not write configured output paths.
+- Must not write/rename/delete live game scripts.
+- Must not read a previous manifest.
+- Must not publish PNGs, declarations, or reports.
+- Must not run apply or restore.
 
-## 5. Data contracts
+This intentionally replaces the old “dry run is host-only and never launches Ren'Py” rule.
 
-### 5.1 Guarded sticky state
+### 4.2 Determinism controls
 
-Use dict-based structures in the Ren'Py runtime store, not host-only classes.
+The probe must support explicit control of:
 
-```text
-AttrVariant = {
-    "attrs": tuple[str, ...],
-    "guard": str | None,       # canonical symbolic predicate, or None
-}
+- RNG seed,
+- `renpy.input` responses,
+- `persistent.*` profiles,
+- language,
+- platform/variant,
+- menu choices,
+- replay/gallery entry points,
+- label entry states,
+- time-dependent values where present.
 
-TagState = frozenset[AttrVariant] | TOP
+Every manifest record must include the determinism context used to produce it.
 
-BlockState = {
-    (layer: str, tag: str): TagState,
+If a value is not controlled and can affect visuals, the record is unresolved.
+
+### 4.3 Extraction
+
+Extract from runtime:
+
+```python
+renpy.display.image.images
+renpy.display.screen.screens
+renpy.game.script
+```
+
+For each image:
+
+- name,
+- type,
+- source declaration,
+- runtime class,
+- layered-image metadata,
+- screen metadata if applicable,
+- asset paths,
+- hashes,
+- declaration line/source identity.
+
+For each `LayeredImage`:
+
+- layers,
+- groups,
+- attributes,
+- defaults,
+- conditions,
+- condition IR,
+- `attribute_function`,
+- banned-attribute inputs,
+- `transform_args`,
+- `group_args`,
+- `if_all` / `if_any` / `if_not`,
+- image sizes,
+- mode/pose data,
+- all fields required to reimplement `_duplicate`.
+
+For each screen:
+
+- screen name,
+- argument signature,
+- `add` nodes,
+- conditional branches,
+- referenced displayables,
+- state/focus/timing dependencies,
+- source identity.
+
+### 4.4 Usage capture
+
+Hooks must cover:
+
+- `show`,
+- `scene`,
+- `hide`,
+- `show screen`,
+- `hide screen`,
+- `call screen`,
+- statement boundaries for visual statements.
+
+At each visual statement, capture:
+
+- statement ID and source binding,
+- current scene lists,
+- visible tag stack including order,
+- attributes per tag,
+- active layer/zorder,
+- transform/ATL state,
+- current store projection,
+- full store fingerprint,
+- determinism context,
+- resolved displayable/provenance,
+- compositor kind.
+
+`config.show` alone is insufficient because it does not by itself prove the full visible stack after `scene`/`hide` and layer changes.
+
+### 4.5 Runtime proof
+
+For candidate states, call `LayeredImage._duplicate(...)` and record:
+
+- selected layer IDs,
+- selected asset sources,
+- resolved attributes,
+- generated displayable identity,
+- optional rendered proof hash.
+
+This proof is consumed by the host renderer validation step.
+
+---
+
+## 5. Runtime manifest contract
+
+Create a new manifest format. Do not preserve the old bundle format.
+
+Top-level shape:
+
+```json
+{
+  "schema": "renpy-compose-runtime-v1",
+  "runtime": {
+    "version": "...",
+    "executable": "...",
+    "runtime_hashes": {}
+  },
+  "game": {
+    "root": "...",
+    "script_hashes": {},
+    "asset_hashes": {},
+    "active_script_set": []
+  },
+  "determinism": {},
+  "guards": {},
+  "images": [],
+  "screens": [],
+  "usages": [],
+  "candidates": [],
+  "recipes": [],
+  "rewrites": [],
+  "diagnostics": [],
+  "stats": {}
 }
 ```
 
 Rules:
 
-- `None` guard means the variant is unconditionally possible.
-- `TOP` means "unknown attribute state; do not rewrite from this analysis".
-- Cap variants per `(layer, tag)` at `MAX_TAG_VARIANTS = 8`.
-- On union:
-  - combine by effective attribute tuple;
-  - preserve guards when identical;
-  - collapse conflicting guards to a disjunction only if it can be canonicalized;
-  - if count exceeds 8 or any incoming state is `TOP`, collapse to `TOP`.
+- All fields required unless explicitly marked nullable.
+- No “present fields” bookkeeping.
+- No compatibility aliases.
+- No optional legacy sections.
+- Every ID must be content-derived or runtime-derived and stable.
+- Every source path must be normalized and proven inside the game root.
+- Every recipe must carry renderer, size, layer stack, source hashes, and proof IDs.
+- Every rewrite must bind to an authoritative live script statement.
 
-### 5.2 Rewrite record
+### Active script set
+
+The old config lists both root `.rpy` files and `archive/*.rpy` copies. That ends.
+
+The new manifest must record exactly one active script set:
+
+- the live scripts Ren'Py actually loads,
+- mapped from runtime `.rpyc`/AST identity to editable `.rpy` files,
+- excluding archive source copies from rewrite targets.
+
+If runtime and editable source cannot be bound, fail closed.
+
+---
+
+## 6. Exact resolution layer
+
+### 6.1 Layered-image resolver
+
+Implement Ren'Py layered-image semantics from the manifest.
+
+Required behavior:
+
+- apply group defaults,
+- inject defaults before condition evaluation,
+- compute banned attributes exactly like `get_banned`,
+- apply `attribute_function`,
+- evaluate conditions from the captured store projection,
+- respect `if` / `elif` / `else`,
+- preserve multiple simultaneous layers when Ren'Py would show them,
+- preserve layer order exactly,
+- preserve size/canvas metadata,
+- produce full proof of why each layer was selected.
+
+Forbidden:
+
+- heuristic attribute guessing,
+- ignoring default injection,
+- replacing conditions with approximations,
+- dropping unknown conditions silently,
+- treating group attributes as independent when Ren'Py does not.
+
+### 6.2 Screen compositor
+
+Implement a screen compositor that consumes:
+
+- `ScreenDisplayable` structure,
+- screen arguments,
+- store projection,
+- `add` order,
+- conditional branches,
+- displayable provenance.
+
+Screens are not part of the image tag stack. They produce their own recipes and rewrites/diagnostics.
+
+If a screen depends on focus, mouse, interaction, timers, or unscripted input, fail closed.
+
+### 6.3 Expression evaluator
+
+Only literal/proven expressions are accepted.
+
+Accepted:
+
+- literal file-backed expressions,
+- literal `Image(...)`,
+- simple literal `At(...)` only when guards pass,
+- literal screen `add` sources,
+- Ren'Py-proven expression displayables.
+
+Rejected:
+
+- function calls with unknown behavior,
+- dynamic store lookup,
+- interpolated runtime paths,
+- opaque Python expressions,
+- animations without a selected frame.
+
+---
+
+## 7. Reachability strategy
+
+### 7.1 Runtime observation
+
+Run scripted playthroughs/replays with deterministic inputs to capture real reachable states.
+
+Sources:
+
+- normal playthrough,
+- replay/gallery labels,
+- save/persistent profiles,
+- menu-choice sweeps,
+- RNG seed sweeps.
+
+Runtime observation is exact but incomplete.
+
+### 7.2 Static candidate generation
+
+Use static CFG/dataflow only to propose candidates:
+
+- visual statement reachability,
+- variables affecting conditions,
+- values compared in conditions,
+- defaults and literal assignments,
+- branch joins,
+- high-fan-in labels,
+- replay entry points.
+
+Static analysis does not decide pixels and does not override runtime truth.
+
+### 7.3 Runtime validation
+
+Each candidate is replayed/resolved through the runtime oracle.
+
+Accept only if:
+
+- store state is reproducible,
+- displayable is resolved,
+- source stack is proven,
+- guards are evaluated,
+- pixel proof is generated or Pillow equivalence is proven.
+
+### 7.4 Deduplication
+
+Deduplicate by:
+
+- final source-stack identity,
+- transform identity,
+- renderer identity,
+- output size,
+- decoded pixel hash,
+- relevant store projection.
+
+Do not deduplicate only by statement ID or image name.
+
+---
+
+## 8. Rendering strategy
+
+### 8.1 Pillow fast path
+
+Enable only when all guards pass:
+
+- same-sized full-canvas sources,
+- plain vertical stack,
+- no effective layer transform,
+- no `at`,
+- no `transform_args`,
+- no `group_args`,
+- no `if_all` / `if_any` / `if_not`,
+- no scale/crop/rotation/filter,
+- no animation timing,
+- no screen interaction dependency,
+- no unresolved source path.
+
+Renderer:
+
+1. load source,
+2. convert to premultiplied RGBA,
+3. composite in premultiplied space,
+4. un-premultiply for PNG export,
+5. compute decoded pixel hash,
+6. compute byte-level PNG hash for cache/CAS.
+
+### 8.2 Ren'Py renderer fallback
+
+Used when Pillow guards fail but the runtime proof is complete.
+
+Requirements:
+
+- real video driver/window,
+- call `renpy.game.interface.start()`,
+- deterministic seed/input/state,
+- capture exact PNG proof,
+- emit renderer kind in the manifest.
+
+If the environment cannot provide a real driver, mark unresolved. Do not use `SDL_VIDEODRIVER=dummy` for rendering.
+
+### 8.3 Cache
+
+A cache may exist, but it is keyed by:
+
+- recipe identity,
+- source hashes,
+- renderer version,
+- premultiplied pipeline version,
+- runtime version,
+- guards.
+
+A cache hit still validates identity. It does not bypass guards.
+
+---
+
+## 9. Rewrite and apply strategy
+
+Apply behavior is rewritten from the new manifest.
+
+Rules:
+
+- Generated `.rpy` declarations override original image names.
+- Do not add or depend on a `composite_id` image attribute.
+- Generated declarations are deterministic and content-addressed.
+- Rewrites bind only to the active script set.
+- Apply validates manifest, source hashes, recipe proofs, and declaration bytes.
+- Apply publishes through one versioned compare-and-swap transaction.
+- Apply does not mutate live `.rpy` lines except through the generated declaration path.
+- Restore remains a sibling capability but must be adapted to the new generated declaration names/paths.
+
+Unsupported or unresolved states remain passthroughs.
+
+---
+
+## 10. CLI behavior
+
+Commands are rewritten around the new pipeline.
+
+Required commands:
 
 ```text
-RewriteRecord = {
-    "statement_id": "relative/path.rpy:line:stmt_index",
-    "kind": "static" | "switch" | "passthrough",
-    "image_name": tuple[str, ...],       # original canonical name
-    "tag": str,
-    "layer": str | None,
-    "variants": [
-        {
-            "attrs": tuple[str, ...],
-            "guard": str | None,
-            "composite_id": str,
-        },
-    ],
-    "reason": str | None,                # required for passthrough
-}
+python -m converter.compose compose [--dry-run] [--config ...]
+python -m converter.compose probe [--config ...]
+python -m converter.compose verify [--config ...]
+python -m converter.compose apply [--config ...]
+python -m converter.compose review
+python -m converter.compose restore
 ```
 
-Only `static` and `switch` records may affect generated image declarations.
-`passthrough` means the original line and original image name are left intact.
+Semantics:
 
-### 5.3 Visual recipe
+- `probe` extracts the runtime manifest only.
+- `compose` runs probe/candidate/render/publication.
+- `compose --dry-run` runs probe and validation in disposable workspace but writes no configured outputs.
+- `verify` checks manifest against runtime proofs and source hashes.
+- `apply` consumes a verified manifest only.
+- `review` uses the new manifest schema.
+- `restore` uses the new generated declaration contract.
 
-```text
-LayerStackRecipe = {
-    "recipe_id": str,                    # sha256 of canonical payload
-    "renderer": "pillow" | "renpy",
-    "size": [int, int],
-    "layers": [
-        {
-            "path": str,                 # game-relative normalized source
-            "pos": [number, number],
-            "crop": [int, int, int, int] | None,
-            "alpha": number,
-            "blend": str | None,
-        },
-    ],
-    "state_ids": [str, ...],             # canonical logical states mapped here
-    "fallback_state_id": str | None,     # for renpy renderer
-}
-```
+---
 
-Canonicalization requirements:
+## 11. Cleanup plan
 
-- normalize source paths relative to game root with safe-path validation;
-- include every visual property used by Pillow in `recipe_id`;
-- exclude show-level transforms and ATL from `layers`;
-- any unknown property forces `renderer = "renpy"`.
+This cleanup is mandatory. Do not preserve old behavior “just in case.”
 
-### 5.4 Manifest additions
+### 11.1 Delete obsolete subsystems
 
-Bump the manifest/protocol version. Suggested top-level tables:
+Delete these old areas once their replacements exist:
 
-```text
-"composites": {
-    composite_id: {
-        "tag": str,
-        "image_name": [str, ...],
-        "image_path": str,
-        "switch_branches": [...] | None,
-        "recipe_id": str,
-    },
-},
+- `src/converter/compose/static/`
+  - `discovery.py`
+  - `stage.py`
+  - `conditions.py`
+  - `expressions.py`
+  - `__init__.py`
 
-"rewrites": {
-    "relative/path.rpy:line:stmt_idx": {
-        "kind": "static" | "switch" | "passthrough",
-        "image_name": [str, ...],
-        "composite_id": str | None,
-        "reason": str | None,
-    },
-},
+  Replacement: `reachability/`, `resolution/`, `runtime_probe/`.
 
-"render_inventory": {
-    "recipe_count": int,
-    "pillow_recipes": int,
-    "renpy_states": int,
-    "deduped_states": int,
-}
-```
+- `src/converter/compose/fallback/`
+  - `probe.py`
+  - `probe_stub.py`
+  - JSONL fallback contract
+  - fallback README
 
-Keep existing summary fields where possible. Add migration tests for old
-manifests.
+  Replacement: `runtime_probe/` and `runtime_manifest/`.
 
-## 6. Repository impact map
-
-### Runtime files
-
-- `src/converter/compose/native/runtime/00_composite_export_config.rpy`
-  - add recipe/config constants and feature flag plumbing.
-- `src/converter/compose/native/runtime/01_composite_export_discovery.rpy`
-  - validate new discovery metadata and coverage flags.
-- `src/converter/compose/native/runtime/04_composite_export_branch_groups.rpy`
-  - reuse/export effective guards and branch ledgers for dataflow guards.
-- `src/converter/compose/native/runtime/05_composite_export_walk.rpy`
-  - replace path-sensitive walk with guarded basic-block dataflow.
-- `src/converter/compose/native/runtime/06_composite_export_layered.rpy`
-  - expose attribute/group resolution helpers to the dataflow and recipe compiler.
-- `src/converter/compose/native/runtime/07_composite_export_sources.rpy`
-  - extend fail-closed displayable fingerprint traversal into recipe emission.
-- `src/converter/compose/native/runtime/08_composite_export_states.rpy`
-  - emit render states, recipes, rewrite records, and TOP superset recipes.
-- `src/converter/compose/native/runtime/09_composite_export_rendering.rpy`
-  - keep unchanged as Ren'Py fallback renderer.
-- `src/converter/compose/native/runtime/10_composite_export_batching.rpy`
-  - emit recipe batches; split pillow/renpy work; keep paging for fallback.
-- `src/converter/compose/native/runtime/11_composite_export_commands.rpy`
-  - protocol command changes and JSONL records.
-- `src/converter/compose/native/runtime/composite_export.rpy`
-  - regenerate compatibility mirror after every split-runtime edit.
-
-### Host files
-
-- `src/converter/compose/native/stage.py`
-  - feature flag, recipe dispatch, Pillow compositor invocation, fallback batching.
 - `src/converter/compose/native/protocol.py`
-  - DTOs and strict validation for recipes/rewrite records.
-- `src/converter/compose/native/sink.py`
-  - adapt recipes to manifests; dedupe by recipe hash; publish via render store/CAS.
-- `src/converter/compose/native/constants.py`
-  - new caps, protocol version, feature flag names.
-- `src/converter/compose/native/config.py` or `src/converter/compose/config.py`
-  - expose `native_discovery_mode` / `native_rasterizer_mode` if config-driven.
-- `src/converter/compose/native/workspace.py`
-  - ensure staged runtime layout accepts new files; mirror checks still pass.
-- `pyproject.toml`
-  - Pillow is already present; add numpy only if matrix/color math is implemented.
-  - Use `uv add numpy`, then `uv lock`.
+  - old protocol validation,
+  - old DTO field-presence bookkeeping,
+  - legacy namespace constants.
 
-### New files
+  Replacement: `runtime_manifest/schema.py` and strict new DTOs.
 
-- `src/converter/compose/native/pillow_compositor.py`
-  - host process pool, source/image LRU, prefix composite LRU, output writing.
 - `src/converter/compose/native/recipes.py`
-  - recipe validation, canonical hashing, safe path helpers.
-- `tests/test_native_recipe_compiler.py`
-- `tests/test_pillow_compositor.py`
-- `tests/test_tag_preserving_apply.py`
+  - old recipe identity and source normalization,
+  - compatibility aliases,
+  - cache fields that only existed for the static path.
 
-### Apply files
+  Replacement: `recipes/` and `render/hashes.py`.
 
-- `src/converter/compose/apply_pass/applier.py`
-  - generate central image overrides; consume rewrite table.
-- `src/converter/compose/apply_pass/conditions.py`
-  - reuse effective guard validation.
-- `src/converter/compose/apply_pass/types.py`
-  - extend adoption types for switch/overrides.
-- `src/converter/compose/apply_pass/expression_rewrite.py`
-  - keep expression handling conservative; no invented selectors.
+- `src/converter/compose/native/sink.py`
+  - old static-to-native adaptation boundary.
 
-## 7. Implementation phases
+  Replacement: direct manifest builders.
 
-Each phase must be independently testable. Do not start the next phase until the
-current phase's exit criteria pass.
+- `src/converter/compose/expression_resolution.py`
+  - old static expression proof state machine.
 
-### Phase 0 — Guardrails and baseline
+  Replacement: `resolution/expressions.py`.
 
-Steps:
+- `src/converter/compose/displayables.py`
+  - old AST-literal-only displayable proof.
 
-1. Confirm current baseline:
-   - `uv run ruff check .`
-   - `uv run mypy src/`
-   - focused native runtime tests
-   - full pytest suite; compare against the known baseline failures, not a
-     zero-failure assumption.
-2. Add a feature flag, initially off/default legacy:
-   - `native_discovery_mode = "legacy_walk" | "definition_dataflow"`
-   - `native_rasterizer_mode = "renpy" | "hybrid"`
-3. Keep both old and new paths compiled and testable.
-4. Do not change timeout/batch-size constants to solve slowness.
+  Replacement: runtime-proven expression evaluator.
 
-Exit criteria:
+- old manifest compatibility code in:
+  - `models.py`
+  - `manifest/`
+  - `review/`
+  - `apply_pass/`
 
-- baseline recorded;
-- feature flag plumbed through config, stage, and engine config;
-- legacy path unchanged when flag is off.
+  Replacement: new manifest contract.
 
-### Phase 1 — Guarded basic-block dataflow
+### 11.2 Delete obsolete config fields
 
-Target: replace `_walk()` semantics for discovery.
+Remove from `src/converter/config.json` and `config.py`:
 
-Steps:
+- `compose_modes` and all aliases (`all`, `condition`, `layered`, `declaration`, `screen`),
+- `fallback_enabled`,
+- `fallback_command`,
+- `fallback_max_usages`,
+- `fallback_timeout_seconds`,
+- `fallback_max_output_bytes`,
+- `fallback_max_workspace_bytes`,
+- `manifest_path`,
+- path-alias compatibility data,
+- any old native protocol/schema fields,
+- duplicate root/archive script entries.
 
-1. Build a whole-program block graph from `renpy.game.script.all_stmts`.
-   - split at `Label`, `If`, `Menu`, `While`, `Jump`, `Call`, `Return`;
-   - block id = `(script, label, block_index)`;
-   - include cross-label edges for `Jump`, `Call`, and `Return`.
-2. Implement transfer functions:
-   - `Scene`: clear layer, set `(layer, tag)` to resolved attrs.
-   - `Show`: combine incoming guarded variants with explicit attrs using
-     Ren'Py's own `ImageReference` resolution.
-   - `Hide`: delete `(layer, tag)`.
-   - `-attr`: apply Ren'Py removal semantics; do not approximate.
-3. Implement merge:
-   - union guarded variants;
-   - cap at 8;
-   - collapse to `TOP` on overflow, conflicting unprovable guards, or any TOP
-     predecessor.
-4. Implement call summaries:
-   - compute `may_show`, `may_hide`, `must_def` per label;
-   - preserve state only when summary proves no relevant tag effect;
-   - otherwise set affected tags to `TOP`.
-5. Emit rewrite records:
-   - one variant -> `static`;
-   - 2..8 variants with stable, dominating, mutually exclusive guards -> `switch`;
-   - otherwise -> `passthrough` with reason.
-6. Retain branch ledger helpers from `04_composite_export_branch_groups.rpy`
-   for guard generation and effective conditions.
-7. Keep a definition-derived render superset for `TOP` and passthrough usages.
+Add fields for:
 
-Required tests:
+- runtime executable/path,
+- runtime version expectation,
+- active script set,
+- probe limits,
+- determinism profiles,
+- render cache,
+- renderer policy,
+- output/report paths.
 
-- sticky attrs across no-attribute `show`;
-- `-attr` removal;
-- `scene` clearing;
-- `hide`;
-- `if`/`menu` join with stable guards;
-- guard variable mutated before join -> passthrough;
-- call with no tag effect -> state preserved;
-- call with unknown effect -> TOP;
-- >8 variants -> TOP and render superset still emitted.
+### 11.3 Delete stale repo artifacts
 
-Exit criteria:
+Remove stale bytecode and caches under:
 
-- no path-sensitive state explosion;
-- dataflow reaches fixed point;
-- all unsafe cases are passthrough;
-- render inventory includes TOP-superset states.
+- `src/converter/compose/**/__pycache__`
+- `.ruff_cache`
+- `.mypy_cache`
+- any scratch/probe workspaces
+- generated reports/PNGs created during development
 
-### Phase 2 — Symbolic recipe compiler and pre-render dedupe
+Do not delete user game assets under `src/renpy_game/`.
 
-Target: replace "each logical state renders separately" with recipe dedupe.
+### 11.4 Delete obsolete tests
 
-Steps:
+Delete or rewrite tests that encode:
 
-1. For every render-inventory state, instantiate the displayable with Ren'Py's
-   own resolver.
-2. Traverse the resolved displayable tree.
-3. Classify fail-closed:
-   - `pillow`: file-backed static image/crop/pos/alpha stack only;
-   - `renpy`: inline ATL, shader, matrixcolor, zoom/rotate, Text, Movie,
-     DynamicDisplayable, `attribute_function`, custom subclass, unresolved
-     style/position, or any unknown.
-4. Serialize canonical `LayerStackRecipe`.
-5. Hash recipes and dedupe before any image I/O.
-6. Map all duplicate logical state ids to the same `composite_id`.
-7. Keep existing structural visual fingerprint for `renpy` recipes.
+- old static discovery,
+- old fallback protocol,
+- old manifest bundle,
+- old DTO optionality,
+- old compose modes,
+- old path aliases,
+- old expression-resolution states,
+- old dry-run purity.
 
-Required tests:
+Tests are regenerated from this plan and the runtime contract after implementation.
 
-- same pixels from different attrs -> one recipe;
-- unsupported custom displayable -> `renpy`;
-- inline ATL -> `renpy`;
-- show-level `at` excluded from baked recipe;
-- expression with dynamic resolution -> `renpy` or passthrough, never guessed;
-- recipe hash changes when any visual field changes.
+### 11.5 Rewrite documentation
 
-Exit criteria:
+Rewrite:
 
-- `render_inventory` contains only unique recipes;
-- unsupported recipes fail closed;
-- no rasterization happens in this phase.
+- `src/converter/compose/README.md`
+- `src/converter/compose/fallback/README.md` or delete it
+- `src/converter/compose/native/README.md` or delete it
 
-### Phase 3 — Host Pillow compositor
+Document:
 
-Target: new `pillow_compositor.py`.
+- runtime oracle architecture,
+- new manifest schema,
+- compositor guards,
+- premultiplied rendering,
+- reachability strategy,
+- apply/restore contract,
+- no legacy compatibility.
 
-Steps:
+---
 
-1. Accept only validated `renderer == "pillow"` recipes.
-2. Sort/group by canonical layer prefix to maximize cache hits.
-3. Use `ProcessPoolExecutor`.
-4. Worker-local bounded LRU caches:
-   - decoded RGBA source images;
-   - intermediate prefix RGBA composites.
-5. Composite with `Image.alpha_composite()`.
-6. Hash final RGBA/canonical PNG bytes.
-7. Write into the existing render store and CAS using the existing atomic
-   write helpers, not directly into final output folders.
-8. Return native candidate DTOs for `sink.py`.
+## 12. Implementation phases
 
-Required tests:
+### Phase 0 — Freeze new contracts
 
-- pixel parity against current Ren'Py renderer for supported recipes;
-- prefix cache correctness;
-- process pool determinism;
-- missing source file -> failed/unresolved candidate, no hang;
-- bounded memory under many recipes.
+Deliverables:
 
-Exit criteria:
+- This `PLAN.md` is the design source.
+- New config schema drafted.
+- New runtime manifest schema drafted.
+- New error types drafted.
+- No behavior changes yet.
 
-- pillow recipes render without launching Ren'Py;
-- output passes existing candidate validation;
-- no final publication outside existing sink flow.
+Gate:
 
-### Phase 4 — Scoped Ren'Py fallback
+- No old compatibility work is performed.
+- No tests are modified to preserve old behavior.
 
-Target: reduce fallback work dramatically.
+### Phase 1 — Runtime probe MVP
 
-Steps:
+Deliverables:
 
-1. Split batch input into pillow and renpy recipe sets.
-2. Send only `renderer == "renpy"` states to `_render_one()`.
-3. Keep existing retry/paging protocol for fallback only.
-4. Preserve fail-closed visual fingerprint and expression resolution checks.
-5. Record benchmark fields separately:
-   - pillow recipes, renpy states, reuse counts, fallback reasons.
+- disposable copy runner,
+- probe injection,
+- `renpy.game.interface.start()` handling,
+- image extraction,
+- layered-image graph extraction,
+- screen extraction,
+- guard signal extraction,
+- manifest writer.
 
-Exit criteria:
+Acceptance:
 
-- no Ren'Py child is launched when all recipes are pillow;
-- fallback batch count scales with unsupported states, not total states;
-- failed fallback states remain unresolved, never guessed.
+- Probe reports at least the independently verified categories for the sample game:
+  - 469 images,
+  - 252 `LayeredImage` objects,
+  - 3,865 layers,
+  - 2,682 conditions,
+  - 76 groups,
+  - 712 attributes,
+  - 1,552 asset paths,
+  - screen definitions from `renpy.display.screen.screens`.
 
-### Phase 5 — Tag-preserving apply
+These numbers are sanity observations for this game, not hard-coded design rules.
 
-Target: runtime-equivalent declarations and rewrites.
+### Phase 2 — Exact resolution
 
-Steps:
+Deliverables:
 
-1. Generate `game/zz_generated_composites.rpy`.
-2. For static state, override the original image name:
+- layered-image resolver,
+- default/group/banned/attribute-function/condition semantics,
+- screen compositor,
+- expression evaluator,
+- proof generation.
 
-   ```renpy
-   image eileen happy = "generated/eileen_happy.png"
-   ```
+Acceptance:
 
-3. For proven switch state, override the original image name:
+- For sampled states, host resolution selects the same layers as runtime `_duplicate`.
+- A missing default injection is treated as a correctness bug, not a minor mismatch.
 
-   ```renpy
-   image eileen happy = ConditionSwitch(
-       "guard_a", "generated/eileen_happy_a.png",
-       "True", "generated/eileen_happy_b.png",
-   )
-   ```
+### Phase 3 — Reachability
 
-4. Do **not** introduce a new `composite_id` attribute in ordinary cases.
-5. Prefer zero edits to existing `.rpy` lines.
-6. If a line rewrite is unavoidable:
-   - replace only the image spec;
-   - preserve `at`, `as`, `behind`, `onlayer`, `zorder`, `with`;
-   - preserve trailing `:` and inline ATL body lines;
-   - never add/delete lines in existing scripts.
-7. `passthrough` leaves the original line and image declaration untouched.
-8. Guard validation must reject:
-   - non-dominating guards;
-   - mutated guard variables;
-   - menus/user-choice-dependent selectors;
-   - opaque layered selections;
-   - expression usages without complete proof.
+Deliverables:
 
-Required tests:
+- runtime observation harness,
+- static CFG/dataflow candidate generator,
+- candidate validation,
+- dedupe,
+- unresolved diagnostics.
 
-- `show e happy` then `show e at right` preserves generated state;
-- `show e -happy` behaves identically;
-- `hide e` works;
-- `show e as other` preserves alias tag behavior;
-- unrewritten `show e sad` still selects original or generated state consistently;
-- no line numbers change;
-- generated declaration file is deterministic.
+Acceptance:
 
-Exit criteria:
+- No full Cartesian products.
+- Every accepted candidate has a deterministic runtime proof.
+- Every unproven candidate is reported.
 
-- static/switch cases need no risky attribute renaming;
-- ambiguous cases are passthrough;
-- mixed rewritten/passthrough sequences pass parity tests.
+### Phase 4 — Rendering
 
-### Phase 6 — Verification and rollout
+Deliverables:
 
-Steps:
+- premultiplied Pillow renderer,
+- per-recipe guard evaluator,
+- Ren'Py renderer fallback,
+- pixel/source hashes,
+- render cache.
 
-1. Run Ren'Py lint on a copied game:
+Acceptance:
 
-   ```bash
-   renpy.sh <copy_of_game_dir> lint
-   ```
+- Fast-path recipes match runtime proof exactly in decoded pixel space.
+- Straight-alpha compositing is not used anywhere in the producer path.
+- Guarded-out recipes never use Pillow.
 
-2. Visual parity:
-   - run original and rewritten copies;
-   - capture the same scenes/states;
-   - compare RGBA pixels for parity set.
-3. Run static checks:
-   - `uv run ruff check .`
-   - `uv run mypy src/`
-   - focused tests;
-   - full suite; compare with known baseline failures.
-4. Run one default dry-run with the new path and no probe patches.
-5. Only after dry-run success, consider apply on a copy.
-6. Clean up all work-created scratch logs and `.compose-native-*` workspaces.
+### Phase 5 — Publication and apply
 
-Exit criteria:
+Deliverables:
 
-- no new full-suite failures versus baseline;
-- dry-run finishes without 1800 s render timeout;
-- lint passes;
-- parity set passes;
-- no temporary artifacts left in the repository or `src/renpy_game`.
+- new records,
+- new manifest reader/writer,
+- generated declarations,
+- apply validation,
+- CAS publication,
+- restore adaptation,
+- review adaptation.
 
-## 8. Verification matrix
+Acceptance:
 
-| Area | Test type | Pass condition |
+- No generated `composite_id` attribute.
+- Original image names are overridden.
+- Unsupported states remain untouched.
+- Live scripts are never mutated outside the apply path.
+
+### Phase 6 — Full cleanup
+
+Deliverables:
+
+- delete obsolete modules listed in section 11,
+- migrate all remaining consumers,
+- remove stale configs/docs/tests,
+- remove stale caches/bytecode.
+
+Acceptance:
+
+- No import references deleted modules.
+- No documentation describes old behavior.
+- No config field exists without a current consumer.
+
+### Phase 7 — Validation
+
+Only after implementation:
+
+- write new tests from this plan,
+- run `uv run pytest -q`,
+- run `uv run ruff check .`,
+- run `uv run mypy src/`,
+- run dry-run probe/validation against the sample game,
+- run one real compose only in a disposable/copy context if output behavior must be verified.
+
+Tests do not define the design. They verify the design.
+
+---
+
+## 13. Main risks and mitigations
+
+| Risk | Impact | Mitigation |
 |---|---|---|
-| Dataflow | unit | guarded variants correct; unsafe -> TOP/passthrough |
-| Guards | unit | dominance and non-mutation enforced |
-| Calls | unit | summaries or TOP; no unsound preservation |
-| Recipes | unit | canonical hash includes all visual fields |
-| Classification | unit | unsupported displayables route to Ren'Py |
-| Pillow | parity | pixel-identical to Ren'Py renderer for supported recipes |
-| Fallback | integration | only unsupported recipes launch Ren'Py |
-| Apply | integration | original image names overridden; line numbers unchanged |
-| Mixed sequences | parity | sticky attrs, `-attr`, `hide`, `as`, `at` preserved |
-| Protocol | schema | new DTOs strict; old manifests rejected or migrated |
-| Performance | benchmark | no multi-minute discovery; no 1800 s render timeout |
+| Runtime source vs editable source mismatch | Rewrites may bind to wrong file/line | Record runtime AST identity and editable script hash; fail closed on mismatch |
+| Private `_duplicate` API drift | Resolution breaks on version change | Pin runtime version; manifest carries all fields needed without runtime |
+| Premultiplied alpha mistakes | Silent pixel differences | Premultiplied-only renderer; proof comparisons; no straight-alpha compositing |
+| Transform/filter slips through fast path | Pillow output differs from Ren'Py | Per-recipe guards; escalate to Ren'Py renderer |
+| Screens are interactive/timing-dependent | Non-deterministic recipes | Snapshot deterministic frame; fail closed on focus/input/timer dependency |
+| Reachability explosion | Millions/billions of candidates | Hybrid observation + bounded candidate generation + dedupe |
+| Missing assets | Composites impossible | Report missing-source diagnostics; never synthesize |
+| Aggressive cleanup removes needed product capability | Review/apply/restore regressions | Rewrite consumers first; delete only when no live imports remain |
+| Dry run now launches runtime | Slower and more complex | Restrict to disposable workspace; no configured writes; no manifest read |
+| Ren'Py renderer fallback needs display | CI/headless failure | Use only for rare cases; mark unresolved if no real driver exists |
 
-## 9. Operational constraints
+---
 
-- Do not terminate the nested `opencode.exe` instance used for outgoing RPM control.
-- Do not start another native stage while a probe/stage is already running.
-- Verify all native changes with dry-run/probe before apply or restore.
-- `src/renpy_game/*` is gitignored except `.gitkeep`; never commit assets.
-- `opencode.json` is auto-generated; do not treat it as static source.
-- Never commit secrets, `mise.local.toml`, `.env`, or real API keys.
-- Regenerate `composite_export.rpy` after any split-runtime edit.
-- Leave source changes uncommitted unless explicitly authorized.
+## 14. Done means
 
-## 10. Recommended execution order
-
-1. Phase 0 guardrails and flag.
-2. Phase 1 dataflow, with extensive unit tests.
-3. Phase 2 recipe compiler and dedupe.
-4. Phase 3 Pillow compositor with parity tests.
-5. Phase 4 fallback batching.
-6. Phase 5 apply redesign.
-7. Phase 6 full verification.
-
-Do not remove `05_composite_export_walk.rpy` or the old renderer path until the
-new path has passed parity and full-suite verification. Keep them as fallback
-and oracle during migration.
+- Runtime probe extracts the authoritative image/screen/usage graph.
+- Manifest is the only contract between probe, renderer, review, and apply.
+- Layered-image resolution matches Ren'Py semantics exactly.
+- Screen compositor exists and covers screen-based CG scenes.
+- Pillow renderer uses premultiplied alpha only where guards pass.
+- Ren'Py renderer fallback exists for guarded-out recipes.
+- Unresolved/unsupported cases are reported and never guessed.
+- Apply overrides original image names via generated declarations.
+- No generated `composite_id` image attribute is used.
+- Legacy static/fallback/protocol/config code is deleted.
+- Documentation reflects the runtime-oriented architecture.
+- `uv run ruff check .` passes.
+- `uv run mypy src/` passes.
+- `uv run pytest -q` passes with new tests written from this plan.
+- No commit, push, branch, merge, PR, live apply, or restore occurs without explicit approval.
