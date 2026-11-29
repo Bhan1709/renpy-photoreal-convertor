@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 from typing import Any
 
 from .atomic import (
@@ -19,23 +19,139 @@ from .atomic import (
     json_payload_digest,
     recover_transaction_journal,
 )
-from .manifest_paths import MANIFEST_CATEGORIES
+from .manifest_paths import (
+    MANIFEST_BUNDLE_JOURNAL_NAME,
+    MANIFEST_BUNDLE_OWNER_REGISTRY_NAME,
+    MANIFEST_CATEGORIES,
+    ManifestPathError,
+    resolve_category_reference,
+)
 
 BUNDLE_AUXILIARY_FILES: tuple[str, ...] = (
     "characters.json",
     "review_pending.json",
 )
-BUNDLE_JOURNAL_NAME = ".manifest-bundle.journal"
-BUNDLE_OWNER_REGISTRY_NAME = ".manifest-bundle.owners.json"
+BUNDLE_JOURNAL_NAME = MANIFEST_BUNDLE_JOURNAL_NAME
+BUNDLE_OWNER_REGISTRY_NAME = MANIFEST_BUNDLE_OWNER_REGISTRY_NAME
 
 
 class ManifestBundlePathError(AtomicWriteError):
     """Raised when a manifest path collides with a reserved bundle file."""
 
 
-_LOCKS: dict[str, Any] = {}
-_LOCKS_GUARD = threading.Lock()
-_THREAD_STATE = threading.local()
+class LockRegistry:
+    """Instance-scoped coordination for bundle and game-script locks.
+
+    A registry owns the in-process lock objects and per-thread reentrancy
+    state for one operation scope.  Pass the same registry through nested
+    bundle operations; no mutable lock registry is stored at module scope.
+    """
+
+    def __init__(self) -> None:
+        self._locks: dict[str, Any] = {}
+        self._locks_guard = threading.Lock()
+        self._thread_state = threading.local()
+
+    def _thread_lock_for(self, key: str) -> Any:
+        with self._locks_guard:
+            lock = self._locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._locks[key] = lock
+            return lock
+
+    def _thread_depths(self) -> dict[str, int]:
+        depths = getattr(self._thread_state, "depths", None)
+        if depths is None:
+            depths = {}
+            self._thread_state.depths = depths
+        return depths
+
+    @contextmanager
+    def exclusive_path_lock(
+        self,
+        lock_path: Path,
+        *,
+        timeout: float,
+        description: str,
+    ) -> Iterator[Path]:
+        """Hold one reentrant, cross-process path lock."""
+        key = _lock_key(lock_path)
+        deadline = time.monotonic() + max(0.0, timeout)
+        thread_lock = self._thread_lock_for(key)
+        try:
+            acquired_thread = thread_lock.acquire(
+                timeout=max(0.0, deadline - time.monotonic())
+            )
+        except TimeoutError as exc:
+            raise TimeoutError(
+                f"Timed out waiting for {description}: {lock_path}"
+            ) from exc
+        if not acquired_thread:
+            raise TimeoutError(f"Timed out waiting for {description}: {lock_path}")
+        depths = self._thread_depths()
+        depth = depths.get(key, 0)
+        handle: Any = None
+        acquired = False
+        try:
+            if depth == 0:
+                handle = _prepare_lock_file(lock_path)
+                while True:
+                    if _try_lock(handle, lock_path):
+                        acquired = True
+                        break
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError(
+                            f"Timed out waiting for {description}: {lock_path}"
+                        )
+                    time.sleep(min(0.05, remaining))
+            depths[key] = depth + 1
+            try:
+                yield lock_path
+            finally:
+                depths[key] = depth
+                if depth == 0:
+                    depths.pop(key, None)
+        finally:
+            if handle is not None:
+                if acquired:
+                    _unlock(handle)
+                handle.close()
+            thread_lock.release()
+
+    @contextmanager
+    def manifest_bundle_lock(
+        self,
+        manifest_index_path: str | Path,
+        *,
+        report_dir: str | Path | None = None,
+        timeout: float = 30.0,
+    ) -> Iterator[Path]:
+        """Hold an exclusive, cross-process lock for one manifest bundle."""
+        lock_path = bundle_lock_path(manifest_index_path, report_dir)
+        with self.exclusive_path_lock(
+            lock_path,
+            timeout=timeout,
+            description="manifest bundle lock",
+        ) as acquired_path:
+            yield acquired_path
+
+    @contextmanager
+    def game_script_lock(
+        self,
+        game_root: str | Path,
+        *,
+        timeout: float = 30.0,
+    ) -> Iterator[Path]:
+        """Serialize operations that mutate one live game folder."""
+        lock_path = game_script_lock_path(game_root)
+        with self.exclusive_path_lock(
+            lock_path,
+            timeout=timeout,
+            description="game script lock",
+        ) as acquired_path:
+            yield acquired_path
 
 
 def bundle_lock_path(
@@ -196,23 +312,6 @@ def _lock_key(path: Path) -> str:
     return os.path.normcase(str(path.resolve()))
 
 
-def _thread_lock_for(key: str) -> Any:
-    with _LOCKS_GUARD:
-        lock = _LOCKS.get(key)
-        if lock is None:
-            lock = threading.RLock()
-            _LOCKS[key] = lock
-        return lock
-
-
-def _thread_depths() -> dict[str, int]:
-    depths = getattr(_THREAD_STATE, "depths", None)
-    if depths is None:
-        depths = {}
-        _THREAD_STATE.depths = depths
-    return depths
-
-
 def _prepare_lock_file(path: Path) -> Any:
     path.parent.mkdir(parents=True, exist_ok=True)
     handle = path.open("a+b")
@@ -275,76 +374,23 @@ def _unlock(handle: Any) -> None:
 
 
 @contextmanager
-def _exclusive_path_lock(
-    lock_path: Path,
-    *,
-    timeout: float,
-    description: str,
-) -> Iterator[Path]:
-    """Hold one reentrant, cross-process path lock."""
-    key = _lock_key(lock_path)
-    deadline = time.monotonic() + max(0.0, timeout)
-    thread_lock = _thread_lock_for(key)
-    try:
-        acquired_thread = thread_lock.acquire(
-            timeout=max(0.0, deadline - time.monotonic())
-        )
-    except TimeoutError as exc:
-        raise TimeoutError(f"Timed out waiting for {description}: {lock_path}") from exc
-    if not acquired_thread:
-        raise TimeoutError(f"Timed out waiting for {description}: {lock_path}")
-    depths = _thread_depths()
-    depth = depths.get(key, 0)
-    handle: Any = None
-    acquired = False
-    try:
-        if depth == 0:
-            handle = _prepare_lock_file(lock_path)
-            while True:
-                if _try_lock(handle, lock_path):
-                    acquired = True
-                    break
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError(
-                        f"Timed out waiting for {description}: {lock_path}"
-                    )
-                time.sleep(min(0.05, remaining))
-        depths[key] = depth + 1
-        try:
-            yield lock_path
-        finally:
-            depths[key] = depth
-            if depth == 0:
-                depths.pop(key, None)
-    finally:
-        if handle is not None:
-            if acquired:
-                _unlock(handle)
-            handle.close()
-        thread_lock.release()
-
-
-@contextmanager
 def manifest_bundle_lock(
     manifest_index_path: str | Path,
     *,
     report_dir: str | Path | None = None,
     timeout: float = 30.0,
+    lock_registry: LockRegistry | None = None,
 ) -> Iterator[Path]:
     """Hold an exclusive, cross-process lock for one manifest bundle.
 
-    The lock is reentrant within one thread.  This lets high-level operations
-    (for example, interactive review) hold the bundle lock while calling
-    lower-level helpers that also protect their own reads and writes.  When
-    *report_dir* is supplied, all indexes in that directory share one lock
-    because they address the same category and auxiliary files.
+    Pass one :class:`LockRegistry` through nested operations to retain
+    same-thread reentrancy without module-level mutable state.
     """
-    lock_path = bundle_lock_path(manifest_index_path, report_dir)
-    with _exclusive_path_lock(
-        lock_path,
+    registry = lock_registry if lock_registry is not None else LockRegistry()
+    with registry.manifest_bundle_lock(
+        manifest_index_path,
+        report_dir=report_dir,
         timeout=timeout,
-        description="manifest bundle lock",
     ) as acquired_path:
         yield acquired_path
 
@@ -354,13 +400,13 @@ def game_script_lock(
     game_root: str | Path,
     *,
     timeout: float = 30.0,
+    lock_registry: LockRegistry | None = None,
 ) -> Iterator[Path]:
     """Serialize apply/restore operations that mutate live game scripts."""
-    lock_path = game_script_lock_path(game_root)
-    with _exclusive_path_lock(
-        lock_path,
+    registry = lock_registry if lock_registry is not None else LockRegistry()
+    with registry.game_script_lock(
+        game_root,
         timeout=timeout,
-        description="game script lock",
     ) as acquired_path:
         yield acquired_path
 
@@ -372,9 +418,10 @@ def _referenced_category_paths(
     """Return report-contained category paths referenced by an index.
 
     Recovery may authorize custom category files only when the authenticated
-    owner index names them and they resolve inside the report scope.  Relative
-    references are resolved against the index directory, which permits an
-    explicitly configured index outside the report directory.
+    owner index names them and they resolve inside the report scope.  Reference
+    parsing is shared with bundle consumers so relative separators,
+    containment, portable filename rules, and reserved-file exclusions cannot
+    drift between the two paths.
     """
     if not manifest_index_path.is_file():
         return []
@@ -388,44 +435,18 @@ def _referenced_category_paths(
     if not isinstance(raw_categories, Mapping):
         return []
 
-    report_root = report_dir.resolve()
-    excluded_targets = {
-        _comparable_path(manifest_index_path),
-        _comparable_path(bundle_journal_path(manifest_index_path, report_dir)),
-        _comparable_path(bundle_owner_registry_path(report_dir)),
-    }
     paths: list[Path] = []
-    for reference in raw_categories.values():
-        if isinstance(reference, Mapping):
-            reference = reference.get("path")
-        if not isinstance(reference, str) or not reference.strip():
-            continue
-        if "\x00" in reference:
-            continue
-
-        native = Path(reference)
-        windows = PureWindowsPath(reference)
-        if windows.drive and not windows.root:
-            continue
-        if native.anchor or windows.anchor:
-            if not native.anchor:
-                continue
-            candidate = native
-        else:
-            candidate = manifest_index_path.parent / Path(
-                reference.replace("\\", "/")
-            )
-
+    for category, reference in raw_categories.items():
         try:
-            resolved = candidate.resolve()
-        except OSError:
-            continue
-        if not resolved.is_relative_to(report_root):
-            continue
-        if (
-            resolved in excluded_targets
-            or _comparable_path(resolved) in excluded_targets
-        ):
+            resolved = resolve_category_reference(
+                reference,
+                str(category),
+                manifest_index_path,
+                report_dir,
+            )
+        except ManifestPathError:
+            # An invalid reference cannot authorize a recovery target.  Bundle
+            # consumers reject the same reference when they load the index.
             continue
         paths.append(resolved)
     return paths
@@ -497,6 +518,8 @@ def _read_bundle_owner_paths(report_dir: Path) -> set[Path]:
 def register_bundle_owner(
     manifest_index_path: str | Path,
     report_dir: str | Path,
+    *,
+    lock_registry: LockRegistry | None = None,
 ) -> None:
     """Register one index as a trusted participant in a report bundle scope.
 
@@ -508,7 +531,11 @@ def register_bundle_owner(
     reports_path = Path(report_dir).resolve()
     validate_manifest_index_path(manifest_index_path, reports_path)
     owner = _comparable_path(manifest_index_path)
-    with manifest_bundle_lock(owner, report_dir=reports_path):
+    with manifest_bundle_lock(
+        owner,
+        report_dir=reports_path,
+        lock_registry=lock_registry,
+    ):
         owners = _read_bundle_owner_paths(reports_path)
         owners.add(owner)
         atomic_write_json(
@@ -529,16 +556,20 @@ def _legacy_bundle_journal_path(manifest_index_path: Path) -> Path:
 
 
 def _journal_payload(journal_path: Path) -> Mapping[str, Any] | None:
-    """Return a journal payload when it is readable and structurally valid."""
+    """Return a readable journal payload with a supported transaction schema."""
     try:
         payload = json.loads(journal_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         return None
-    if (
-        not isinstance(payload, Mapping)
-        or type(payload.get("version")) is not int
-        or payload.get("version") != 1
-    ):
+    if not isinstance(payload, Mapping):
+        return None
+    version = payload.get("version")
+    if type(version) is not int or version not in {1, 2}:
+        return None
+    compare_and_swap = payload.get("compare_and_swap", False)
+    if not isinstance(compare_and_swap, bool):
+        return None
+    if (version == 2) != compare_and_swap:
         return None
     return payload
 
@@ -889,18 +920,24 @@ def _recover_manifest_bundle_unlocked(
 def recover_manifest_bundle(
     manifest_index_path: str | Path,
     report_dir: str | Path,
+    *,
+    lock_registry: LockRegistry | None = None,
 ) -> bool:
     """Recover an interrupted manifest publication under the bundle lock.
 
     The journal is allowed to restore only the stable bundle files and
     category files explicitly referenced by the index.  A malformed or
     unrelated journal is reported as :class:`AtomicWriteError` rather than
-    silently allowing consumers to read a mixed snapshot.  The helper is
-    reentrant, so callers may hold the bundle lock while invoking it.
+    silently allowing consumers to read a mixed snapshot.  Pass the same
+    registry when the caller already holds the bundle lock.
     """
     index_path = Path(manifest_index_path)
     validate_manifest_index_path(index_path, report_dir)
-    with manifest_bundle_lock(index_path, report_dir=report_dir):
+    with manifest_bundle_lock(
+        index_path,
+        report_dir=report_dir,
+        lock_registry=lock_registry,
+    ):
         return _recover_manifest_bundle_unlocked(index_path, report_dir)
 
 
@@ -909,6 +946,7 @@ __all__ = [
     "BUNDLE_JOURNAL_NAME",
     "BUNDLE_OWNER_REGISTRY_NAME",
     "AtomicWriteError",
+    "LockRegistry",
     "ManifestBundlePathError",
     "bundle_journal_metadata",
     "bundle_journal_path",

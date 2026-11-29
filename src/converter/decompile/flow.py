@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from rich.console import Group  # type: ignore[attr-defined]
 from rich.text import Text
@@ -25,6 +26,7 @@ from cli import (
     select,
     success,
 )
+from converter.utility.immutability import freeze_mapping, thaw_json
 
 from .config import write_config
 from .constants import CONFIG_PATH, GAME_FOLDER, RENPY_GAMES, ROOT
@@ -47,8 +49,22 @@ class DecompileRun:
     decompiled: int = 0
     config: Path | None = None
     dry_run: bool = False
-    image_categories: dict[str, Any] = field(default_factory=dict)
+    image_categories: Mapping[str, Any] = field(default_factory=dict)
     errors: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        """Copy collection inputs into deeply immutable representations."""
+        object.__setattr__(
+            self,
+            "extracted_archives",
+            tuple(self.extracted_archives),
+        )
+        object.__setattr__(self, "errors", tuple(self.errors))
+        object.__setattr__(
+            self,
+            "image_categories",
+            freeze_mapping(self.image_categories),
+        )
 
     @property
     def success(self) -> bool:
@@ -74,7 +90,10 @@ class DecompileRun:
             "decompiled": self.decompiled,
             "config": str(self.config) if self.config else None,
             "dry_run": self.dry_run,
-            "image_categories": dict(self.image_categories),
+            "image_categories": cast(
+                dict[str, Any],
+                thaw_json(self.image_categories),
+            ),
             "errors": list(self.errors),
         }
 
@@ -135,9 +154,7 @@ def prepare_game(
 
     for extraction in extracted:
         if extraction.error:
-            errors.append(
-                f"{extraction.archive.name}: {extraction.error}"
-            )
+            errors.append(f"{extraction.archive.name}: {extraction.error}")
 
     try:
         decompile_result = decompile_rpyc_files_detailed(dest)
@@ -254,7 +271,8 @@ def process_game(
             Text("Next step: compose photoreal composites", style="bold blue"),
             Text.from_markup("  [cyan]mise run compose[/cyan]"),
             Text.from_markup(
-                "[dim]Offers clean, compose, clean+compose, review, and apply.[/dim]"
+                "[dim]Offers compose, clean+compose, review, verify, apply, "
+                "and restore.[/dim]"
             ),
             Text(""),
             note,

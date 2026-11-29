@@ -1,39 +1,37 @@
-"""Record emission helpers for the compose pass.
+"""Record types used by runtime-backed compose publication.
 
-Public API
-----------
-
-    from converter.compose.records import _CompositeEmitter, _emit_record
+All records are defined by the runtime manifest schema.  This package exposes
+them for the publication layer without introducing a second DTO hierarchy.
 """
 
 from __future__ import annotations
 
-from .emitter import _CompositeEmitter
-from .record import (
-    _build_base_record,
-    _determine_family_and_path,
-    _emit_record,
-    _enrich_char_record,
-    _enrich_scene_record,
-    _loc_to_usage,
-    _normalize_layers,
-    _record_key,
-    _render_or_reuse_png,
-    _resolve_speaker_name,
-    _restore_layer_order,
+from ..runtime_manifest.schema import (
+    CandidateRecord,
+    ConditionDefinition,
+    DisplayableDescriptor,
+    ImageDefinition,
+    LayerDefinition,
+    ProofRecord,
+    RecipeLayer,
+    RecipeRecord,
+    RewriteRecord,
+    ScreenDefinition,
+    ScreenNodeDefinition,
+    UsageRecord,
 )
 
 __all__ = [
-    "_CompositeEmitter",
-    "_build_base_record",
-    "_determine_family_and_path",
-    "_emit_record",
-    "_enrich_char_record",
-    "_enrich_scene_record",
-    "_loc_to_usage",
-    "_normalize_layers",
-    "_record_key",
-    "_render_or_reuse_png",
-    "_resolve_speaker_name",
-    "_restore_layer_order",
+    "CandidateRecord",
+    "ConditionDefinition",
+    "DisplayableDescriptor",
+    "ImageDefinition",
+    "LayerDefinition",
+    "ProofRecord",
+    "RecipeLayer",
+    "RecipeRecord",
+    "RewriteRecord",
+    "ScreenDefinition",
+    "ScreenNodeDefinition",
+    "UsageRecord",
 ]

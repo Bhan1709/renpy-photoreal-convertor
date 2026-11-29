@@ -110,7 +110,8 @@ def _clean_decompile(dry_run: bool = False) -> int:
 
     if dry_run:
         info(
-            "Dry run: generated .rpy files and extracted archive directories "
+            "Dry run: generated .rpy/.rpym files, extracted archive "
+            "directories, and empty directories under the game folder "
             "would be removed."
         )
         return 0
