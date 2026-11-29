@@ -51,7 +51,9 @@ to [Semantic Versioning](https://semver.org/).
 - Compose/performance: recipe construction normalizes asset hashes and proof pixel ids once per build, evaluates guards once per stack group, and caches deterministic expression-path normalization. On the shipped manifest this reduced offline `build_recipe_records()` from 421.64s to 1.62s.
 - Compose/performance: probe staging uses a hardlink fallback when symlinks are unavailable, avoiding a multi-GB copy on Windows, and Tier 2 proof hashing uses a byte-slice RGBA conversion with the existing equivalence cross-check retained.
 - Compose/observability: probe manifests now include `stats.timings_ms` with host and in-runtime stage laps, so staging, Ren'Py boot, extraction, proof generation, usage replay, and binding work are no longer a black box.
+- Compose/progress: interactive `compose` and `probe` commands now show a checkpointed probe progress bar driven by the runtime, including proof and usage stages; redirected logs keep the existing stage timings.
 - Compose/fix: Tier 2 cache hits are verified against the runtime PNG proof using an alpha-canonical pixel hash. Lossless WebP may alter RGB bytes under fully transparent alpha; visible pixels still must match exactly, so valid cached composites are no longer rejected as pixel-proof mismatches.
+- Compose/output: generated rasters are grouped by the common parent folder of their source assets under `composites/recipes/`, with deterministic fallbacks for mixed or unsafe source paths. Recipe IDs and declaration names are unchanged.
 - Compose/cli: the interactive menu now has "Clean generated compose output", which removes only the generated composites folder after confirmation and does not run a compose. The clean-only path no longer requires `config.json`; it falls back to the default game-folder output path.
 - Decompile/fix: clean now removes generated `.rpym` files that have a `.rpymc` sibling and prunes empty directories under the game folder. Source files such as `tl/None/common.rpymc` are preserved, so `tl/None` remains while it still contains compiled translation data.
 - Compose/cleanup: a successful compose prunes proof files not referenced by the published manifest, so stale PNGs from older runs do not accumulate; referenced proofs and live scripts are never touched.
@@ -68,6 +70,7 @@ to [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- Compose/probe: literal assignments before a `show` are now read from Ren'Py 8's `PyCode.source` and captured as per-statement store projection hints, so conditional variants such as `amberOutfit = 4.1` are proved and rendered instead of always falling back to the runtime default.
 - Agent launcher: `Ctrl+C` no longer leaves the terminal (or VS Code) unresponsive when OpenCode's TUI ignores it or dies in raw console mode; the launcher stops the process tree and restores console input mode.
 - Compose/dry-run: no probe execution and no configured outputs; cached versus unrendered stacks are reported from the existing manifest.
 - Publication: expected-content checks reject observed third-party edits before replacement. Portable filesystems do not provide an indivisible compare-and-replace primitive, so an uncooperating writer can still race after the final check.

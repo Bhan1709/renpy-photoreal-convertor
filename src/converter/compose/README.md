@@ -71,6 +71,10 @@ privileges do not copy the whole game. Inside the runtime:
   `renpy.game.script.all_stmts`, including attribute-qualified statements;
 - conditions are sliced to the store/flag variables they actually depend on,
   so no Cartesian product of attributes or unrelated state is enumerated;
+- literal Python assignments immediately preceding a `show` are captured from
+  `PyCode.source` and forwarded as a store projection hint for variables the
+  image's conditions read (runtime defaults and the real displayable resolution
+  remain authoritative);
 - stacks are keyed by the hash of `(canvas_size, normalized layer stack)`
   before any renderer is invoked.
 
@@ -79,6 +83,11 @@ the host from the resolved stack and validated source hashes. Only Tier 2 stacks
 that the host cannot reproduce are rasterized into proof PNGs. No configured
 composite output is written here. The probe is an explicit command; `--dry-run`
 does not launch it.
+
+Interactive `compose` and `probe` runs show a checkpointed progress bar for the
+probe: graph extraction, proof generation, usage replay, and host-side
+validation all report into the same 0–100 display. Redirected logs still print
+the `[timing] probe` line and the detailed manifest timings.
 
 ## Phase 2: capability routing and rendering
 
@@ -102,6 +111,14 @@ that further worker fan-out would add complexity without a meaningful gain.
 On cache hits, Tier 2 output is checked against the runtime PNG proof with an
 alpha-canonical pixel hash: RGB under fully transparent alpha may differ after
 lossless WebP encoding, but every visible pixel must still match the proof.
+
+Generated rasters are grouped under `composites/recipes/<source folder>/` using
+the common parent directory of the recipe's source assets, for example
+`composites/recipes/chars/hazel/corrupt/<recipe_id>.webp`. Recipes whose layers
+come from unrelated folders fall back to the first image-name token, then to
+`_mixed`. The recipe ID remains the file name, so identities are unchanged.
+Existing flat outputs are not migrated in place; use the clean-only menu option
+or `compose --clean` before the next compose to regenerate the new layout.
 
 Failures and unsupported capabilities remain reported diagnostics. Tier 1
 output and cache entries are keyed by the normalized stack hash from phase 1;

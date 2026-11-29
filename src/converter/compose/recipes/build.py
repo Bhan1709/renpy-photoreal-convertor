@@ -506,6 +506,7 @@ def build_recipe_records(
     rewrites: list[RewriteRecord] = []
     for group in _merge_groups(groups, diagnostics):
         source_hashes = _normalized_source_hashes(asset_hashes, group.layers)
+        source_paths = tuple(layer.path for layer in group.layers)
         preliminary_id = recipe_id_for(
             group.layers,
             group.size,
@@ -529,7 +530,12 @@ def build_recipe_records(
             guards={
                 **group.guards,
                 "output_image": generated_image_relative(
-                    preliminary_id, output_dir, game_root, suffix=suffix
+                    preliminary_id,
+                    output_dir,
+                    game_root,
+                    suffix=suffix,
+                    source_paths=source_paths,
+                    image_name=group.image_name,
                 ),
                 "declaration_hash": "",
             },
@@ -569,7 +575,12 @@ def build_recipe_records(
             # second full guard evaluation for every stack group.
             final_guards = dict(evaluated)
             final_guards["output_image"] = generated_image_relative(
-                recipe_id, output_dir, game_root, suffix=suffix
+                recipe_id,
+                output_dir,
+                game_root,
+                suffix=suffix,
+                source_paths=source_paths,
+                image_name=group.image_name,
             )
             final_guards["reasons"] = _finalize_guard_reasons(
                 evaluated, preliminary_id, recipe_id

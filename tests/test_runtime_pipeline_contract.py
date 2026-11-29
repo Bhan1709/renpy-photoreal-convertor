@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 from collections.abc import Callable
 from dataclasses import replace
@@ -37,6 +38,8 @@ from converter.compose.recipes import (
     build_recipe_records,
     declaration_name_for,
     generated_declaration_text,
+    generated_image_relative,
+    source_folder_for,
 )
 from converter.compose.render import (
     composite_premultiplied,
@@ -57,7 +60,7 @@ from converter.compose.runtime_manifest.schema import (
     RuntimeManifest,
     UsageRecord,
 )
-from converter.compose.runtime_probe import ProbeRequest
+from converter.compose.runtime_probe import PROBE_PROGRESS_TOTAL, ProbeRequest
 from converter.compose.runtime_probe import runner as probe_runner
 from converter.compose.runtime_probe.runner import _link_or_copy
 
@@ -371,6 +374,55 @@ def test_declaration_names_override_original_image_names() -> None:
         declaration_name_for("hero", ("composite-id",), "a" * 64)
 
 
+def test_generated_image_relative_groups_by_source_folder(tmp_path: Path) -> None:
+    recipe_id = "a" * 64
+    game_root = tmp_path / "game"
+
+    relative = generated_image_relative(
+        recipe_id,
+        game_root / "composites",
+        game_root,
+        suffix=".webp",
+        source_paths=[
+            "chars/hazel/corrupt/armL1.png",
+            "chars/hazel/corrupt/body.png",
+        ],
+        image_name="corruptHa",
+    )
+
+    assert source_folder_for(
+        ["chars/hazel/corrupt/armL1.png", "chars/hazel/corrupt/body.png"]
+    ) == "chars/hazel/corrupt"
+    assert relative == f"composites/recipes/chars/hazel/corrupt/{recipe_id}.webp"
+
+
+def test_generated_image_relative_falls_back_for_mixed_sources(
+    tmp_path: Path,
+) -> None:
+    recipe_id = "b" * 64
+    game_root = tmp_path / "game"
+
+    mixed = generated_image_relative(
+        recipe_id,
+        game_root / "composites",
+        game_root,
+        suffix=".webp",
+        source_paths=["chars/hazel/body.png", "bgs/mess/morning.jpg"],
+        image_name="corruptHa",
+    )
+    unsafe = generated_image_relative(
+        recipe_id,
+        game_root / "composites",
+        game_root,
+        suffix=".webp",
+        source_paths=["../escape.png"],
+        image_name="",
+    )
+
+    assert mixed == f"composites/recipes/corruptHa/{recipe_id}.webp"
+    assert unsafe == f"composites/recipes/_mixed/{recipe_id}.webp"
+
+
 def test_recipe_build_produces_original_name_declarations(
     runtime_config: GameConfig,
     runtime_manifest: RuntimeManifest,
@@ -383,6 +435,9 @@ def test_recipe_build_produces_original_name_declarations(
 
     assert built.recipes[0].declaration_name == "hero smile"
     assert built.rewrites[0].declaration_name == "hero smile"
+    assert built.recipes[0].guards["output_image"] == (
+        f"composites/recipes/chars/{built.recipes[0].recipe_id}.webp"
+    )
     assert all("composite_id" not in rewrite.attributes for rewrite in built.rewrites)
     text = generated_declaration_text(built)
     # Attribute-aware proxies preserve the original name instead of replacing
@@ -774,21 +829,32 @@ def test_compose_probe_lets_runtime_harvest_authoritative_states(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     seen: list[ProbeRequest] = []
+    events: list[tuple[str, int, int]] = []
 
-    def fake_run_probe(request: ProbeRequest) -> RuntimeManifest:
+    def fake_run_probe(
+        request: ProbeRequest,
+        *,
+        progress: Callable[[str, int, int], None] | None = None,
+    ) -> RuntimeManifest:
         seen.append(request)
+        if progress is not None:
+            progress("probe", 25, PROBE_PROGRESS_TOTAL)
         return runtime_manifest
 
     monkeypatch.setattr(
         "converter.compose.compose_pass.orchestrate.run_probe", fake_run_probe
     )
 
-    Composer(runtime_config).probe(publish=False)
+    Composer(runtime_config).probe(
+        publish=False,
+        progress=lambda stage, done, total: events.append((stage, done, total)),
+    )
 
     assert len(seen) == 1
     assert seen[0].candidates == ()
     assert seen[0].harvest_ast_usages is True
     assert seen[0].scope["include_layered"] is True
+    assert events == [("probe", 25, PROBE_PROGRESS_TOTAL)]
 
 
 def test_compose_dry_run_tolerates_a_stale_manifest(
@@ -819,8 +885,15 @@ def test_compose_publishes_rendered_webp_and_manifest(
     runtime_manifest: RuntimeManifest,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_probe(_self: Composer, *, publish: bool = True) -> RuntimeManifest:
+    def fake_probe(
+        _self: Composer,
+        *,
+        publish: bool = True,
+        progress: Callable[[str, int, int], None] | None = None,
+    ) -> RuntimeManifest:
         assert publish is True
+        assert progress is not None
+        progress("probe", 50, PROBE_PROGRESS_TOTAL)
         return runtime_manifest
 
     monkeypatch.setattr(Composer, "probe", fake_probe)
@@ -830,6 +903,7 @@ def test_compose_publishes_rendered_webp_and_manifest(
         progress=lambda stage, done, total: events.append((stage, done, total))
     )
 
+    assert ("probe", 50, PROBE_PROGRESS_TOTAL) in events
     assert ("render", 0, len(runtime_manifest.recipes)) in events
     assert ("render", len(runtime_manifest.recipes), len(runtime_manifest.recipes)) in events
     assert ("prune", 1, 1) in events
@@ -991,7 +1065,12 @@ def test_host_capable_stack_renders_without_a_runtime_pixel_proof(
         recipes=(recipe,),
     )
 
-    def fake_probe(_self: Composer, *, publish: bool = True) -> RuntimeManifest:
+    def fake_probe(
+        _self: Composer,
+        *,
+        publish: bool = True,
+        progress: Callable[[str, int, int], None] | None = None,
+    ) -> RuntimeManifest:
         return manifest
 
     monkeypatch.setattr(Composer, "probe", fake_probe)
@@ -1164,6 +1243,39 @@ def test_probe_fails_closed_on_nonzero_runtime_exit(
 
     with pytest.raises(RuntimeProbeError, match="exited with status 9"):
         probe_runner.run_probe(request)
+
+
+def test_probe_forwards_runtime_progress_checkpoints(
+    runtime_config: GameConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launcher = runtime_config.runtime_base / "launcher.py"
+    launcher.write_text("# launcher\n", encoding="utf-8")
+    events: list[tuple[str, int, int]] = []
+
+    def fake_run(*_args: Any, **kwargs: Any) -> SimpleNamespace:
+        env = kwargs["env"]
+        progress_path = Path(env["RENPY_COMPOSE_PROGRESS_PATH"])
+        payload = {"completed": 37, "total": PROBE_PROGRESS_TOTAL}
+        progress_path.write_text(json.dumps(payload), encoding="utf-8")
+        return SimpleNamespace(returncode=9, stdout="out", stderr="runtime failed")
+
+    monkeypatch.setattr(probe_runner.subprocess, "run", fake_run)
+    request = ProbeRequest(
+        game_base=runtime_config.runtime_base,
+        game_dir=runtime_config.game_root,
+        launcher_name=launcher.name,
+        python_executable=runtime_config.runtime_executable,
+        active_script_set=("script.rpy",),
+    )
+
+    with pytest.raises(RuntimeProbeError, match="exited with status 9"):
+        probe_runner.run_probe(
+            request,
+            progress=lambda stage, done, total: events.append((stage, done, total)),
+        )
+
+    assert ("probe", 37, PROBE_PROGRESS_TOTAL) in events
 
 
 def test_renpy_renderer_requires_a_real_proof_artifact(

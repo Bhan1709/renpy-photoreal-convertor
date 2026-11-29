@@ -41,7 +41,6 @@ from cli import (
     info,
     is_interactive,
     kv,
-    loading,
     print_panel,
     progress_bar,
     rule,
@@ -88,10 +87,11 @@ app = create_app(
 
 
 class ComposeProgressDisplay:
-    """Turn compose stage events into a spinner and a recipe progress bar.
+    """Turn compose stage events into stage-specific progress bars.
 
-    The runtime probe has no reliable unit count, so it gets a transient
-    spinner.  Rendering knows its recipe count, so it gets a real progress bar.
+    The runtime probe publishes checkpointed progress as it extracts the graph,
+    renders proofs, replays usages, and validates bindings, so it gets a real
+    progress bar too.  Rendering uses the same display with a recipe count.
     Both are suppressed outside an interactive terminal.
     """
 
@@ -117,17 +117,21 @@ class ComposeProgressDisplay:
         if stage != self._stage:
             self._close_stage()
             self._stage = stage
-            if stage == "probe" and completed < total:
-                self._stack.enter_context(loading("Probing Ren'Py runtime..."))
-            elif stage == "render" and total > 0:
+            if stage in {"probe", "render"} and total > 0:
+                description = (
+                    "Probing Ren'Py runtime"
+                    if stage == "probe"
+                    else "Rendering composites"
+                )
+                unit = "step" if stage == "probe" else "recipe"
                 self._bar = self._stack.enter_context(
                     progress_bar(
                         total=total,
-                        desc="Rendering composites",
-                        unit="recipe",
+                        desc=description,
+                        unit=unit,
                     )
                 )
-        if stage == "render" and self._bar is not None:
+        if stage in {"probe", "render"} and self._bar is not None:
             current = getattr(self._bar, "n", 0)
             self._bar.update(max(0, completed - current))
         if completed >= total:
@@ -218,7 +222,8 @@ def probe_game(config: GameConfig, *, publish: bool = True) -> RuntimeManifest:
             config.game_root,
         ),
     )
-    manifest = run_probe(request)
+    with ComposeProgressDisplay() as display:
+        manifest = run_probe(request, progress=display)
     success(
         f"Probed {counted(len(manifest.images), 'image')}, "
         f"{counted(len(manifest.screens), 'screen')}, and "

@@ -88,6 +88,9 @@ _PYGAME = None
 _FAST_RGBA_STATE = "unverified"
 _PROOF_PNG_DIR = ""
 _PROOF_DIR = ""
+_PROGRESS_PATH = ""
+_PROGRESS_LAST = -1
+_PROGRESS_TOTAL = 100
 _ASSET_SIZES = {}  # type: dict[str, tuple[int, int]]
 _TIMER = None
 _CURRENT_CANDIDATE_ID = ""
@@ -159,6 +162,33 @@ def _sha256_text(text):
 
 def _sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def _write_progress(completed, total=None):
+    """Publish one best-effort probe checkpoint for the host progress bar."""
+
+    global _PROGRESS_LAST
+    if not _PROGRESS_PATH:
+        return
+    denominator = _PROGRESS_TOTAL if total is None else int(total)
+    if denominator <= 0:
+        return
+    percent = (int(completed) * _PROGRESS_TOTAL) // denominator
+    percent = max(0, min(percent, _PROGRESS_TOTAL))
+    if percent == _PROGRESS_LAST:
+        return
+    _PROGRESS_LAST = percent
+    try:
+        directory = os.path.dirname(_PROGRESS_PATH)
+        if directory and not os.path.isdir(directory):
+            os.makedirs(directory)
+        temporary = "%s.tmp.%d" % (_PROGRESS_PATH, os.getpid())
+        payload = {"completed": percent, "total": _PROGRESS_TOTAL}
+        with io.open(temporary, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, sort_keys=True))
+        _atomic_replace(temporary, _PROGRESS_PATH)
+    except Exception:
+        pass
 
 
 def _diagnose(message):
@@ -2852,7 +2882,7 @@ def _merge_sticky_attributes(attributes, sticky, image_name):
 
 
 def _ast_show_specs():
-    """Harvest every concrete ``show``/``scene`` combination from the AST."""
+    """Harvest concrete ``show``/``scene`` combinations and their literal store state."""
 
     specs = []
     script = getattr(renpy, "game", None)
@@ -2883,24 +2913,28 @@ def _ast_show_specs():
             for item in (getattr(ast_module, "Python", None),)
             if isinstance(item, type)
         )
-    assignments = {}
+    statement_states = []
+    active_assignments = {}
     active_attributes = {}
     for node in _to_list(parsed):
         if python_types and isinstance(node, python_types):
             code = getattr(node, "code", None)
-            if isinstance(code, str):
+            # Ren'Py 8 stores Python statements as PyCode objects whose source
+            # text lives in ``.source``.  Keep the legacy string form working.
+            source = getattr(code, "source", code)
+            if isinstance(source, str):
                 for raw_name, raw_value in re.findall(
-                    r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\r\n#]+)", code
+                    r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\r\n#]+)", source
                 ):
                     value, valid = _ast_literal(raw_value.strip())
                     if valid:
-                        values = assignments.setdefault(raw_name, [])
-                        if value not in values and len(values) < 16:
-                            values.append(value)
+                        # Last literal assignment before the next show wins.
+                        active_assignments[raw_name] = value
         if label_types and isinstance(node, label_types):
-            # Attributes do not carry across label boundaries in this
-            # linearized view of the script.
+            # Neither attributes nor literal store state can be assumed to
+            # carry across label boundaries in this linearized view.
             active_attributes = {}
+            active_assignments = {}
             continue
         if not (show_types or scene_types or hide_types):
             continue
@@ -2975,7 +3009,8 @@ def _ast_show_specs():
         except (TypeError, ValueError):
             line = 0
         specs.append((image_name, attributes, script_name, line))
-    return specs, assignments
+        statement_states.append(dict(active_assignments))
+    return specs, statement_states
 
 
 def _ast_candidate_proposals():
@@ -2983,57 +3018,51 @@ def _ast_candidate_proposals():
 
     if not _HARVEST_AST_USAGES:
         return []
-    specs, assignments = _ast_show_specs()
+    specs, statement_states = _ast_show_specs()
     seen = set()
     proposals = []
-    for image_name, attributes, script_name, line in specs:
+    for (image_name, attributes, script_name, line), statement_state in zip(
+        specs, statement_states
+    ):
         if not _scope_allows(image_name):
             continue
-        condition_names = _image_condition_names(image_name)
-        projections = [{}]
-        for name in condition_names[:16]:
-            values = assignments.get(name, ())[:16]
-            if not values:
-                continue
-            expanded = []
-            for projection in projections[:16]:
-                for value in values:
-                    candidate_projection = dict(projection)
-                    candidate_projection[name] = value
-                    if candidate_projection not in expanded:
-                        expanded.append(candidate_projection)
-            projections = expanded[:16]
-        for projection in projections[:16]:
-            digest = _canonical_hash(
-                {
-                    "compositor": "layeredimage",
-                    "image_name": image_name,
-                    "attributes": list(attributes),
-                    "store_projection": projection,
-                }
-            )
-            if digest in seen:
-                continue
-            seen.add(digest)
-            source = "{0}:{1}".format(script_name or "runtime-ast", line)
-            candidate = {
-                "candidate_id": digest,
-                "source": source,
-                "compositor": (
-                    "layeredimage"
-                    if image_name in _LAYERED_IMAGE_NAMES
-                    else "expression"
-                ),
+        condition_names = frozenset(_image_condition_names(image_name)[:16])
+        # Only the literal state established before this statement is a
+        # projection hint.  Runtime defaults and every other store variable
+        # remain authoritative during proof generation.
+        projection = {
+            name: value
+            for name, value in statement_state.items()
+            if name in condition_names
+        }
+        digest = _canonical_hash(
+            {
+                "compositor": "layeredimage",
                 "image_name": image_name,
                 "attributes": list(attributes),
                 "store_projection": projection,
-                "proof_id": None,
-                "proven": False,
-                "diagnostics": ["ast_harvested"],
             }
-            proposals.append(candidate)
-            if len(proposals) >= _MAX_CANDIDATES:
-                return proposals
+        )
+        if digest in seen:
+            continue
+        seen.add(digest)
+        source = "{0}:{1}".format(script_name or "runtime-ast", line)
+        candidate = {
+            "candidate_id": digest,
+            "source": source,
+            "compositor": (
+                "layeredimage" if image_name in _LAYERED_IMAGE_NAMES else "expression"
+            ),
+            "image_name": image_name,
+            "attributes": list(attributes),
+            "store_projection": projection,
+            "proof_id": None,
+            "proven": False,
+            "diagnostics": ["ast_harvested"],
+        }
+        proposals.append(candidate)
+        if len(proposals) >= _MAX_CANDIDATES:
+            return proposals
     return proposals
 
 
@@ -3057,7 +3086,8 @@ def _generate_all_proofs():
     if len(unique) > _MAX_CANDIDATES:
         _diagnose("candidate_limit_exceeded")
         unique = unique[:_MAX_CANDIDATES]
-    for candidate in unique:
+    _write_progress(20)
+    for index, candidate in enumerate(unique):
         if not isinstance(candidate, dict):
             continue
         compositor = str(candidate.get("compositor", "passthrough"))
@@ -3075,6 +3105,8 @@ def _generate_all_proofs():
             _failure("proof_failed", exc)
             updated = dict(candidate)
         _PROOF_CANDIDATES.append(updated)
+        _write_progress(20 + ((index + 1) * 60) // max(1, len(unique)))
+    _write_progress(80)
 
 
 def _candidate_source_location(source):
@@ -3090,7 +3122,9 @@ def _candidate_source_location(source):
 
 
 def _simulate_usages():
-    if not _PROOF_CANDIDATES:
+    targets = _PROOF_CANDIDATES[:_MAX_USAGES]
+    if not targets:
+        _write_progress(90)
         return
     context = renpy.game.context()
     previous_init = context.init_phase
@@ -3098,7 +3132,7 @@ def _simulate_usages():
     global _CURRENT_CANDIDATE_ID
     global _CURRENT_STATEMENT
     try:
-        for candidate in _PROOF_CANDIDATES[:_MAX_USAGES]:
+        for index, candidate in enumerate(targets):
             if len(_USAGES) >= _MAX_USAGES:
                 break
             candidate_id = str(candidate.get("candidate_id", ""))
@@ -3136,10 +3170,12 @@ def _simulate_usages():
                 _failure("usage_capture_failed", exc)
             finally:
                 _restore_store(saved_store)
+                _write_progress(80 + ((index + 1) * 10) // max(1, len(targets)))
     finally:
         context.init_phase = previous_init
         _CURRENT_CANDIDATE_ID = ""
         _CURRENT_STATEMENT = ("", "", 0)
+        _write_progress(90)
 
 
 def _start_renderer():
@@ -3408,6 +3444,7 @@ def _finish():
     if not output_path:
         return
     _TIMER = _StageTimer()
+    _write_progress(10)
     try:
         requested_revision = _REQUEST.get("probe_revision")
         if requested_revision != PROBE_REVISION:
@@ -3417,14 +3454,18 @@ def _finish():
         try:
             _apply_store_defaults(_REQUEST.get("store_defaults") or {})
             _TIMER.lap("store_defaults")
+            _write_progress(12)
             _IMAGES = _extract_images()
             _TIMER.lap("extract_images")
+            _write_progress(15)
             _SCREENS = _extract_screens()
             _TIMER.lap("extract_screens")
+            _write_progress(18)
         except Exception as exc:
             _failure("graph_extraction_failed", exc)
         _start_renderer()
         _TIMER.lap("renderer_start")
+        _write_progress(20)
         _generate_all_proofs()
         _TIMER.lap("generate_proofs")
         _simulate_usages()
@@ -3489,6 +3530,10 @@ def main():
     global _HARVEST_AST_USAGES
     global _PROOF_PNG_DIR
     global _PROOF_DIR
+    global _PROGRESS_PATH
+    global _PROGRESS_LAST
+    _PROGRESS_PATH = os.environ.get("RENPY_COMPOSE_PROGRESS_PATH") or ""
+    _PROGRESS_LAST = -1
     input_path = os.environ.get("RENPY_COMPOSE_PROBE_INPUT")
     output_path = os.environ.get("RENPY_COMPOSE_PROBE_OUTPUT")
     if not input_path or not output_path:
@@ -3509,6 +3554,7 @@ def main():
     _PROOF_PNG_DIR = str(_REQUEST.get("proof_png_dir") or "")
     _PROOF_DIR = str(_REQUEST.get("proof_dir") or "")
     _force_software_renderer()
+    _write_progress(8)
     _install_hooks()
     renpy.game.post_init.append(_finish)
 

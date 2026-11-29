@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import sys
 import types
 from collections.abc import Sequence
@@ -41,12 +42,23 @@ class Python:
     pass
 
 
+class PyCode:
+    def __init__(self, source: str) -> None:
+        self.source = source
+
+
 def _node(kind: type, *, line: int, imspec: Any, filename: str = "script.rpy") -> Any:
     node = kind()
     node.filename = filename
     node.linenumber = line
     node.imspec = imspec
     node.name = ("script.rpy", 1, line)
+    return node
+
+
+def _python_node(source: str, *, line: int, pycode: bool = True) -> Any:
+    node = _node(Python, line=line, imspec=())
+    node.code = PyCode(source) if pycode else source
     return node
 
 
@@ -58,6 +70,7 @@ def load_probe(
 
     monkeypatch.delenv("RENPY_COMPOSE_PROBE_INPUT", raising=False)
     monkeypatch.delenv("RENPY_COMPOSE_PROBE_OUTPUT", raising=False)
+    monkeypatch.delenv("RENPY_COMPOSE_PROGRESS_PATH", raising=False)
 
     ast_module = types.ModuleType("renpy.ast")
     ast_module.Show = Show
@@ -86,6 +99,18 @@ def load_probe(
     )
     namespace["_ACTIVE_SCRIPTS"] = ("script.rpy",)
     return namespace
+
+
+def test_probe_writes_progress_checkpoint(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    probe = load_probe(monkeypatch, [])
+    checkpoint = tmp_path / "probe-progress.json"
+    probe["_PROGRESS_PATH"] = str(checkpoint)
+    probe["_PROGRESS_LAST"] = -1
+
+    probe["_write_progress"](40)
+    payload = json.loads(checkpoint.read_text(encoding="utf-8"))
+
+    assert payload == {"completed": 40, "total": 100}
 
 
 def test_dynamic_show_expression_is_skipped_without_type_error(
@@ -124,6 +149,94 @@ def test_literal_show_expression_unwraps_the_quoted_operand(
         ("bgs/playerCabin/broken/q1BrokenEv.jpg", (), "script.rpy", 7643)
     ]
     assert not probe["_DIAGNOSTICS"]
+
+
+@pytest.mark.parametrize("pycode", [True, False])
+def test_literal_show_statement_captures_preceding_python_assignments(
+    monkeypatch: pytest.MonkeyPatch, pycode: bool
+) -> None:
+    statements = [
+        _python_node("amberOutfit = 1", line=10, pycode=pycode),
+        _python_node("amberOutfit = 4.1\namberHair = 1", line=11, pycode=pycode),
+        _node(Show, line=12, imspec=(("am", "ae6", "ab4", "am4"), [], None)),
+    ]
+    probe = load_probe(monkeypatch, statements)
+
+    specs, states = probe["_ast_show_specs"]()
+
+    assert specs == [("am", ("ae6", "ab4", "am4"), "script.rpy", 12)]
+    assert states == [{"amberOutfit": 4.1, "amberHair": 1}]
+
+
+def test_label_boundary_clears_preceding_python_assignments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    statements = [
+        _python_node("amberOutfit = 4.1", line=10),
+        _node(Label, line=11, imspec=()),
+        _node(Show, line=12, imspec=(("am",), [], None)),
+    ]
+    probe = load_probe(monkeypatch, statements)
+
+    _, states = probe["_ast_show_specs"]()
+
+    assert states == [{}]
+
+
+def test_candidate_projection_uses_only_preceding_relevant_assignments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    statements = [
+        _python_node("amberOutfit = 4.1\nunrelated = 7", line=10),
+        _node(Show, line=11, imspec=(("am", "ae6", "ab4", "am4"), [], None)),
+    ]
+    probe = load_probe(monkeypatch, statements)
+    probe["_IMAGES"] = [
+        {
+            "name": "am",
+            "kind": "layeredimage",
+            "asset_paths": (),
+            "layers": [
+                {
+                    "conditions": [
+                        {"condition": "amberOutfit == 4.1"},
+                        {"condition": "amberHair == 1"},
+                    ]
+                }
+            ],
+        }
+    ]
+    probe["_LAYERED_IMAGE_NAMES"] = {"am"}
+
+    candidates = probe["_ast_candidate_proposals"]()
+
+    assert len(candidates) == 1
+    assert candidates[0]["source"] == "script.rpy:11"
+    assert candidates[0]["store_projection"] == {"amberOutfit": 4.1}
+
+
+def test_false_literal_assignment_is_kept_as_a_projection_value(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    statements = [
+        _python_node("penelopeTiara = False", line=10),
+        _node(Show, line=11, imspec=(("pe", "pe9", "pm6"), [], None)),
+    ]
+    probe = load_probe(monkeypatch, statements)
+    probe["_IMAGES"] = [
+        {
+            "name": "pe",
+            "kind": "layeredimage",
+            "asset_paths": (),
+            "layers": [{"conditions": [{"condition": "penelopeTiara"}]}],
+        }
+    ]
+    probe["_LAYERED_IMAGE_NAMES"] = {"pe"}
+
+    candidates = probe["_ast_candidate_proposals"]()
+
+    assert len(candidates) == 1
+    assert candidates[0]["store_projection"] == {"penelopeTiara": False}
 
 
 def test_expression_displayable_unwraps_a_quoted_literal(

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from ..errors import ResolutionError
 from ..render.guards import normalize_source_path
@@ -109,14 +109,70 @@ def declaration_name_for(
     return candidate
 
 
+def _fallback_source_folder(image_name: str) -> str:
+    """Return a readable folder when source paths have no common parent."""
+
+    tokens = _TOKEN_RE.findall(str(image_name).replace("/", " "))
+    if tokens:
+        try:
+            return normalize_source_path(tokens[0], field_name="source folder")
+        except ValueError:
+            pass
+    return "_mixed"
+
+
+def source_folder_for(
+    source_paths: Iterable[str], image_name: str = ""
+) -> str:
+    """Return the common parent folder of one recipe's source assets.
+
+    Layer paths are normalized before comparison, so mixed separators and
+    ``game/`` prefixes cannot create duplicate or unsafe folders.  Recipes that
+    draw from unrelated folders fall back to the first image-name token, then
+    to ``_mixed``.
+    """
+
+    parents: list[tuple[str, ...]] = []
+    for raw in source_paths:
+        try:
+            normalized = normalize_source_path(str(raw), field_name="source folder")
+        except ValueError:
+            continue
+        parts = PurePosixPath(normalized).parent.parts
+        if not parts:
+            return _fallback_source_folder(image_name)
+        parents.append(parts)
+
+    if not parents:
+        return _fallback_source_folder(image_name)
+
+    common: list[str] = []
+    for index in range(min(len(parts) for parts in parents)):
+        token = parents[0][index]
+        if not all(parts[index] == token for parts in parents[1:]):
+            break
+        common.append(token)
+    if not common:
+        return _fallback_source_folder(image_name)
+
+    return normalize_source_path("/".join(common), field_name="source folder")
+
+
 def generated_image_relative(
     recipe_id: str,
     output_dir: str | Path,
     game_root: str | Path,
     *,
     suffix: str = ".png",
+    source_paths: Iterable[str] = (),
+    image_name: str = "",
 ) -> str:
-    """Return the safe manifest-relative path of a generated raster."""
+    """Return the safe manifest-relative path of a generated raster.
+
+    Outputs are grouped under ``recipes/<source folder>/`` so the generated
+    tree mirrors the game asset layout instead of flattening every composite
+    into one directory.
+    """
 
     root = Path(game_root).resolve()
     output = Path(output_dir).resolve()
@@ -127,7 +183,8 @@ def generated_image_relative(
     if relative == Path("."):
         relative = Path("composites")
     normalized_suffix = suffix if suffix.startswith(".") else "." + suffix
-    candidate = relative / "recipes" / f"{recipe_id}{normalized_suffix}"
+    folder = source_folder_for(source_paths, image_name)
+    candidate = relative / "recipes" / folder / f"{recipe_id}{normalized_suffix}"
     return normalize_source_path(candidate.as_posix(), field_name="generated image")
 
 
@@ -136,4 +193,5 @@ __all__ = [
     "generated_image_relative",
     "normalize_layers",
     "recipe_id_for",
+    "source_folder_for",
 ]

@@ -12,6 +12,7 @@ from .normalize import (
     generated_image_relative,
     normalize_layers,
     recipe_id_for,
+    source_folder_for,
 )
 
 __all__ = [
@@ -22,4 +23,5 @@ __all__ = [
     "normalize_layers",
     "recipe_id_for",
     "rendered_declaration_text",
+    "source_folder_for",
 ]

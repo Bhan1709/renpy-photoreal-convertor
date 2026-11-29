@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from types import SimpleNamespace
+from typing import Self
 
 from typer.testing import CliRunner
 
@@ -168,6 +169,41 @@ def test_compose_game_wires_progress_display(monkeypatch) -> None:
     assert observed["dry_run"] is False
     assert observed["clean_output"] is False
     assert callable(observed["progress"])
+
+
+def test_probe_stage_uses_a_progress_bar(monkeypatch) -> None:
+    created: list[FakeBar] = []
+
+    class FakeBar:
+        def __init__(self, **kwargs: object) -> None:
+            self.kwargs = kwargs
+            self.n = 0
+            created.append(self)
+
+        def __enter__(self) -> Self:
+            return self
+
+        def __exit__(self, *_args: object) -> bool:
+            return False
+
+        def update(self, amount: int) -> None:
+            self.n += amount
+
+    monkeypatch.setattr(compose_cli, "is_interactive", lambda: True)
+    monkeypatch.setattr(compose_cli, "progress_bar", lambda *_args, **kwargs: FakeBar(**kwargs))
+
+    with compose_cli.ComposeProgressDisplay() as display:
+        display("probe", 0, 100)
+        display("probe", 40, 100)
+        display("probe", 100, 100)
+
+    assert len(created) == 1
+    assert created[0].kwargs == {
+        "total": 100,
+        "desc": "Probing Ren'Py runtime",
+        "unit": "step",
+    }
+    assert created[0].n == 100
 
 
 def test_compose_dry_run_does_not_print_review_instructions(monkeypatch) -> None:

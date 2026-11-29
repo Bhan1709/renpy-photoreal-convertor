@@ -9,6 +9,8 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -29,6 +31,14 @@ from .schema import PROBE_REVISION, ProbeRequest
 
 _PROBE_RPY_NAME = "zz_compose_runtime_probe.rpy"
 _MANIFEST_NAME = "runtime_manifest.json"
+_PROGRESS_NAME = "probe-progress.json"
+_PROGRESS_POLL_SECONDS = 0.25
+
+PROBE_PROGRESS_TOTAL = 100
+"""Denominator used by probe progress callbacks."""
+
+ProbeProgress = Callable[[str, int, int], None]
+"""Callback receiving ``(stage, completed, total)`` during one probe run."""
 
 
 def _hash_file(path: Path) -> str:
@@ -516,12 +526,37 @@ def _keep_raw_manifest(request: ProbeRequest, output_path: Path) -> None:
         pass
 
 
-def run_probe(request: ProbeRequest) -> RuntimeManifest:
+def _read_probe_progress(path: Path) -> tuple[int, int] | None:
+    """Read one runtime progress checkpoint without failing the probe."""
+
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        completed = int(payload["completed"])
+        total = int(payload["total"])
+    except (
+        OSError,
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        KeyError,
+        TypeError,
+        ValueError,
+    ):
+        return None
+    if total <= 0:
+        return None
+    return max(0, min(completed, total)), total
+
+
+def run_probe(
+    request: ProbeRequest,
+    progress: ProbeProgress | None = None,
+) -> RuntimeManifest:
     """Run one probe and return its validated, source-bound manifest.
 
     ``request.manifest_path`` is optional so a dry run can validate the runtime
     graph without publishing a configured artifact.  When it is present, only
-    the enriched validated manifest is written, atomically.
+    the enriched validated manifest is written, atomically.  ``progress``
+    receives ``("probe", completed, total)`` checkpoints while renpy runs.
     """
     request = replace(request, source_bindings=_source_bindings(request))
     timings_ms: dict[str, float] = {}
@@ -533,7 +568,19 @@ def run_probe(request: ProbeRequest) -> RuntimeManifest:
         timings_ms[name] = round((now - mark) * 1000.0, 2)
         mark = now
 
+    last_reported = (0, PROBE_PROGRESS_TOTAL)
+
+    def report(completed: int, total: int = PROBE_PROGRESS_TOTAL) -> None:
+        nonlocal last_reported
+        value = (max(0, min(completed, total)), total)
+        if value == last_reported:
+            return
+        last_reported = value
+        if progress is not None:
+            progress("probe", value[0], value[1])
+
     _lap("source_bindings")
+    report(2)
     temp_root = request.workspace_root or Path(tempfile.gettempdir())
     temp_root.mkdir(parents=True, exist_ok=True)
 
@@ -544,13 +591,16 @@ def run_probe(request: ProbeRequest) -> RuntimeManifest:
         workspace = Path(temp_name)
         input_path, target_game = _prepare_workspace(request, workspace)
         _lap("workspace_prep")
+        report(5)
         output_path = workspace / _MANIFEST_NAME
+        progress_path = workspace / _PROGRESS_NAME
 
         env = os.environ.copy()
         env.pop("SDL_VIDEODRIVER", None)
         env.setdefault("RENPY_RENDERER", "sw")
         env["RENPY_COMPOSE_PROBE_INPUT"] = str(input_path)
         env["RENPY_COMPOSE_PROBE_OUTPUT"] = str(output_path)
+        env["RENPY_COMPOSE_PROGRESS_PATH"] = str(progress_path)
         env["RENPY_SEARCHPATH"] = str(target_game)
         env["RENPY_PATH_TO_SAVES"] = str(workspace / "saves")
 
@@ -563,18 +613,32 @@ def run_probe(request: ProbeRequest) -> RuntimeManifest:
                 )
             launcher = launchers[0].name
         command = [str(_runtime_python(request, workspace)), launcher]
+
+        def poll_progress() -> None:
+            checkpoint = _read_probe_progress(progress_path)
+            if checkpoint is not None:
+                report(checkpoint[0], checkpoint[1])
+
         try:
-            completed = subprocess.run(
-                command,
-                cwd=str(workspace),
-                env=env,
-                capture_output=True,
-                text=True,
-                timeout=request.timeout_seconds,
-                check=False,
-            )
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                future = executor.submit(
+                    subprocess.run,
+                    command,
+                    cwd=str(workspace),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=request.timeout_seconds,
+                    check=False,
+                )
+                while not future.done():
+                    poll_progress()
+                    time.sleep(_PROGRESS_POLL_SECONDS)
+                completed = future.result()
         except (OSError, subprocess.SubprocessError) as exc:
             raise RuntimeProbeError(f"could not launch Ren'Py: {exc}") from exc
+        poll_progress()
+        report(90)
         _lap("renpy_launch")
 
         if completed.returncode != 0:
@@ -611,6 +675,7 @@ def run_probe(request: ProbeRequest) -> RuntimeManifest:
             ) from exc
 
         _lap("manifest_parse")
+        report(92)
         fatal = _fatal_diagnostics(raw_manifest)
         if fatal:
             raise RuntimeProbeError(
@@ -637,6 +702,7 @@ def run_probe(request: ProbeRequest) -> RuntimeManifest:
             )
 
         _lap("manifest_validation")
+        report(94)
         required = _proven_sources(raw_manifest)
         _verify_workspace_bindings(
             request,
@@ -644,20 +710,24 @@ def run_probe(request: ProbeRequest) -> RuntimeManifest:
             _referenced_sources(raw_manifest),
         )
         _lap("binding_verification")
+        report(96)
         manifest = _enrich_manifest(request, raw_manifest, required)
         _lap("manifest_enrichment")
+        report(98)
         try:
             validate_runtime_manifest(manifest)
         except ManifestError as exc:
             _keep_raw_manifest(request, output_path)
             raise RuntimeProbeError(f"enriched runtime manifest is invalid: {exc}") from exc
         _lap("final_validation")
+        report(99)
 
         manifest = _with_timings(manifest, timings_ms)
         if request.manifest_path is not None:
             request.manifest_path.parent.mkdir(parents=True, exist_ok=True)
             write_runtime_manifest(request.manifest_path, manifest)
         _lap("manifest_write")
+        report(100)
         if request.keep_workspace:
             kept = temp_root / (workspace.name + "-kept")
             if kept.exists():
@@ -666,4 +736,10 @@ def run_probe(request: ProbeRequest) -> RuntimeManifest:
         return _with_timings(manifest, timings_ms)
 
 
-__all__ = ["PROBE_REVISION", "ProbeRequest", "run_probe"]
+__all__ = [
+    "PROBE_PROGRESS_TOTAL",
+    "PROBE_REVISION",
+    "ProbeProgress",
+    "ProbeRequest",
+    "run_probe",
+]

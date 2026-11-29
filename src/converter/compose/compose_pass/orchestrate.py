@@ -37,7 +37,7 @@ from ..render.hashes import decoded_alpha_canonical_hash, decoded_pixel_hash
 from ..render.pillow import render_pillow
 from ..render.renpy_renderer import render_renpy, validate_runtime_proof
 from ..runtime_manifest.schema import CandidateRecord, RecipeRecord, RuntimeManifest
-from ..runtime_probe import ProbeRequest, run_probe
+from ..runtime_probe import PROBE_PROGRESS_TOTAL, ProbeRequest, run_probe
 from .verify import verify_runtime_manifest
 
 ComposeProgress = Callable[[str, int, int], None]
@@ -88,7 +88,12 @@ class Composer:
     def __init__(self, config: GameConfig) -> None:
         self.config = config
 
-    def probe(self, *, publish: bool = True) -> RuntimeManifest:
+    def probe(
+        self,
+        *,
+        publish: bool = True,
+        progress: ComposeProgress | None = None,
+    ) -> RuntimeManifest:
         """Run one authoritative runtime probe driven by real script states."""
         paths = self.config.resolved_paths()
         # The runtime harvests actual show/scene statements from
@@ -132,7 +137,7 @@ class Composer:
                 self.config.game_root,
             ),
         )
-        return run_probe(request)
+        return run_probe(request, progress=progress)
 
     def _proof_directory(self) -> Path:
         """Return the directory that holds the runtime proof artifacts."""
@@ -174,12 +179,12 @@ class Composer:
             report("plan", 1, 1)
             return plan
 
-        report("probe", 0, 1)
+        report("probe", 0, PROBE_PROGRESS_TOTAL)
         _print_stage_start("probe")
         probe_started = time.monotonic()
-        manifest = self.probe(publish=True)
+        manifest = self.probe(publish=True, progress=progress)
         _print_elapsed("probe", probe_started)
-        report("probe", 1, 1)
+        report("probe", PROBE_PROGRESS_TOTAL, PROBE_PROGRESS_TOTAL)
 
         report("recipes", 0, 1)
         _print_stage_start("recipes")
