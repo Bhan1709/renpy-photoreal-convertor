@@ -1,13 +1,7 @@
-"""Apply pass orchestration subpackage.
-
-Public API
-----------
-
-    from converter.compose.apply_pass import Applier
-"""
+"""Apply pass for runtime-derived compose manifests."""
 
 from __future__ import annotations
 
-from .applier import Applier
+from .applier import Applier, ApplyResult
 
-__all__ = ["Applier"]
+__all__ = ["Applier", "ApplyResult"]

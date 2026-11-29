@@ -1,30 +1,26 @@
-"""Single interactive entry point for composing photoreal composites.
-
-Flow:
-
-1. **Menu** — clean previous output, compose, clean and compose, review
-   composites, apply composites, or restore the original game files.
-2. **After composing** — choose to review now or exit, with the manual review
-   steps printed either way.
+"""CLI for the runtime-backed compose pipeline.
 
 Usage::
 
-    python -m converter.compose                  # interactive menu
-    python -m converter.compose clean            # remove previous compose output
-    python -m converter.compose compose          # compose only (no apply)
-    python -m converter.compose clean-compose    # clean output, then compose
-    python -m converter.compose review           # review scene character associations + unmapped speakers
-    python -m converter.compose apply            # adopt composites into live .rpy scripts
-    python -m converter.compose restore          # recover the live game folder from source, keep composites
+    python -m converter.compose              # interactive menu
+    python -m converter.compose compose [--dry-run]
+    python -m converter.compose probe
+    python -m converter.compose verify
+    python -m converter.compose apply
+    python -m converter.compose review
+    python -m converter.compose restore
 
-Run from the repository root.
+Dry runs never launch the runtime probe; they only discover candidates and
+inspect the render cache.  They never publish outputs or touch live scripts.
 """
 
 from __future__ import annotations
 
-import shutil
 import sys
+from contextlib import ExitStack
 from pathlib import Path
+from types import TracebackType
+from typing import Any, Self, cast
 
 import typer
 from rich.console import Group, RenderableType
@@ -37,6 +33,7 @@ from cli import (
     SLATE,
     Choice,
     command,
+    confirm,
     console,
     counted,
     create_app,
@@ -46,58 +43,105 @@ from cli import (
     kv,
     loading,
     print_panel,
+    progress_bar,
     rule,
     select,
-    substep,
     success,
     warning,
 )
 
-from ..decompile.constants import CONFIG_PATH
+from ..decompile.constants import CONFIG_PATH, GAME_FOLDER
 from ..restore import restore_compose_from_source
-from ..utility.manifest_bundle import (
-    game_script_lock,
-    manifest_bundle_lock,
-    recover_manifest_bundle,
-)
 from .apply_pass import Applier
-from .compose_pass import Composer
-from .config import GameConfig, load_config
-from .errors import ConfigError
-from .manifest import ManifestWriter
-from .review_instructions import manual_scene_instructions, manual_speaker_instructions
+from .compose_pass import (
+    Composer,
+    DryRunReport,
+    VerificationResult,
+    clean_generated_output,
+    clean_generated_output_dir,
+    verify_runtime_manifest,
+)
+from .config import PROJECT_ROOT, GameConfig, load_config
+from .errors import (
+    ApplyError,
+    ComposeError,
+    ConfigError,
+    ManifestError,
+    RuntimeProbeError,
+    VerificationError,
+)
+from .manifest import load_runtime_manifest
+from .reachability import collect_store_defaults
+from .review import review as review_manifest
+from .runtime_manifest.schema import CandidateRecord, RuntimeManifest
+from .runtime_probe import ProbeRequest, run_probe
 
-app = create_app("Create, review, and apply photoreal composites for a Ren'Py game.")
-
-ACTION_CLEAN = "clean"
-ACTION_COMPOSE = "compose"
-ACTION_CLEAN_COMPOSE = "clean-compose"
-ACTION_REVIEW = "review"
-ACTION_APPLY = "apply"
-ACTION_RESTORE = "restore"
-ACTION_QUIT = "quit"
-
-ACTIONS = (
-    ACTION_CLEAN,
-    ACTION_COMPOSE,
-    ACTION_CLEAN_COMPOSE,
-    ACTION_REVIEW,
-    ACTION_APPLY,
-    ACTION_RESTORE,
+app = create_app(
+    "Create, verify, review, and apply photoreal composites.",
+    invoke_without_command=True,
 )
 
 
 # --------------------------------------------------------------------------- #
-# Shared operations (also used by converter.pipeline)                          #
+# Shared operations                                                            #
 # --------------------------------------------------------------------------- #
 
 
-def _print_missing_config_guidance(config_path: Path) -> int:
-    """Explain how to create a missing game configuration."""
-    info(f"No game configuration was found at {config_path}.")
-    info("Next step: decompile the game to create the configuration.")
-    command("mise run decompile")
-    return 0
+class ComposeProgressDisplay:
+    """Turn compose stage events into a spinner and a recipe progress bar.
+
+    The runtime probe has no reliable unit count, so it gets a transient
+    spinner.  Rendering knows its recipe count, so it gets a real progress bar.
+    Both are suppressed outside an interactive terminal.
+    """
+
+    def __init__(self) -> None:
+        self._stack = ExitStack()
+        self._stage: str | None = None
+        self._bar: Any | None = None
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc_value: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def __call__(self, stage: str, completed: int, total: int) -> None:
+        if not is_interactive():
+            return
+        if stage != self._stage:
+            self._close_stage()
+            self._stage = stage
+            if stage == "probe" and completed < total:
+                self._stack.enter_context(loading("Probing Ren'Py runtime..."))
+            elif stage == "render" and total > 0:
+                self._bar = self._stack.enter_context(
+                    progress_bar(
+                        total=total,
+                        desc="Rendering composites",
+                        unit="recipe",
+                    )
+                )
+        if stage == "render" and self._bar is not None:
+            current = getattr(self._bar, "n", 0)
+            self._bar.update(max(0, completed - current))
+        if completed >= total:
+            self._close_stage()
+
+    def close(self) -> None:
+        """Close any active spinner or progress bar."""
+        self._close_stage()
+        self._stack.close()
+
+    def _close_stage(self) -> None:
+        self._bar = None
+        self._stage = None
+        self._stack.close()
 
 
 def load_game_config(config_path: Path) -> GameConfig | None:
@@ -110,192 +154,119 @@ def load_game_config(config_path: Path) -> GameConfig | None:
         return None
 
 
-def clean_output(config: GameConfig) -> None:
-    """Remove previously generated composites (PNGs and report manifests)."""
-    paths = config.resolved_paths()
-    output_dir = paths["output_dir"]
-    index_path = paths["manifest_index_path"]
-    with (
-        manifest_bundle_lock(index_path, report_dir=paths["report_dir"]),
-        game_script_lock(config.game_root),
-    ):
-        recover_manifest_bundle(index_path, paths["report_dir"])
-        if output_dir.exists():
-            with loading("Removing previous composite output..."):
-                shutil.rmtree(output_dir)
-            success(f"Removed previous composite output: {output_dir}")
-        else:
-            info(f"No previous composite output was found at {output_dir}.")
-
-
 def compose_game(
     config: GameConfig,
     *,
     dry_run: bool = False,
     clean: bool = False,
-) -> None:
-    """Run the compose pass and write the split category manifests."""
+) -> RuntimeManifest | DryRunReport:
+    """Run probe-free planning or full resolution, rendering, and publication."""
     rule("Creating composites")
-    if clean and dry_run:
-        info("Dry run: previous composite output was not removed.")
-    elif clean:
-        substep("Removing previous composite output", last=True)
-        clean_output(config)
-
-    manifest = Composer(config).compose(dry_run=dry_run, clean_output=clean)
-    composite_count = counted(len(manifest.composites_list), "composite")
     if dry_run:
-        info(f"Dry run: {composite_count} would be created.")
+        info("Dry run: inspecting candidates and the render cache only.")
+    with ComposeProgressDisplay() as display:
+        result = Composer(config).compose(
+            dry_run=dry_run,
+            clean_output=clean,
+            progress=display,
+        )
+    if dry_run:
+        report = cast(DryRunReport, result)
+        info(
+            f"Dry run found {counted(len(report.candidates), 'candidate')}: "
+            f"{counted(len(report.cached_stacks), 'cached stack')} and "
+            f"{counted(len(report.unrendered_stacks), 'unrendered stack')}. "
+            "No configured output was written."
+        )
+        return report
+    manifest = cast(RuntimeManifest, result)
+    declaration_count = sum(
+        1
+        for recipe in manifest.recipes
+        if recipe.renderer in {"pillow", "renpy"} and recipe.declaration_name
+    )
+    success(
+        f"Created {counted(len(manifest.recipes), 'recipe')} and "
+        f"{counted(declaration_count, 'generated declaration')}."
+    )
+    return manifest
+
+
+def probe_game(config: GameConfig, *, publish: bool = True) -> RuntimeManifest:
+    """Run the runtime probe and optionally publish its manifest."""
+    rule("Probing Ren'Py runtime")
+    paths = config.resolved_paths()
+    # Runtime AST harvesting from all_stmts is authoritative; host-side
+    # global permutations are only used by the probe-free preview.
+    candidates: tuple[CandidateRecord, ...] = ()
+    request = ProbeRequest(
+        game_base=config.runtime_base,
+        game_dir=config.game_root,
+        manifest_path=paths["manifest_path"] if publish else None,
+        workspace_root=config.probe_workspace_root,
+        python_executable=config.runtime_executable,
+        launcher_name=config.launcher_name,
+        timeout_seconds=config.probe_timeout_seconds,
+        max_usages=config.probe_max_usages,
+        max_candidates=config.probe_max_candidates,
+        max_output_bytes=config.probe_max_output_bytes,
+        determinism=dict(config.determinism),
+        active_script_set=config.active_script_set,
+        candidates=candidates,
+        store_defaults=collect_store_defaults(
+            config.active_script_set,
+            config.game_root,
+        ),
+    )
+    manifest = run_probe(request)
+    success(
+        f"Probed {counted(len(manifest.images), 'image')}, "
+        f"{counted(len(manifest.screens), 'screen')}, and "
+        f"{counted(len(manifest.usages), 'usage')}."
+    )
+    return manifest
+
+
+def verify_game(config: GameConfig) -> VerificationResult:
+    """Verify the published runtime manifest against the live source tree."""
+    rule("Verifying runtime manifest")
+    manifest = load_runtime_manifest(config.resolved_paths()["manifest_path"])
+    result = verify_runtime_manifest(manifest, config)
+    if result.ok:
+        success("Runtime manifest verification passed.")
     else:
-        success(f"Created {composite_count}.")
-
-
-def _compose_action(
-    config_path: Path,
-    *,
-    dry_run: bool,
-    clean: bool,
-) -> int:
-    """Load the config, compose, and offer review."""
-    config = load_game_config(config_path)
-    if config is None:
-        return 1
-
-    compose_game(config, dry_run=dry_run, clean=clean)
-    return post_compose(config, config_path, dry_run=dry_run)
-
-
-def pending_review(config: GameConfig) -> tuple[list[str], list[str]]:
-    """Return ``(unresolved_scenes, unmapped_speakers)`` from the pending report."""
-    pending = ManifestWriter.load_pending_review(config)
-    return pending.get("scenes", []), pending.get("unmapped_speakers", [])
-
-
-def print_review_instructions(config: GameConfig, config_path: Path) -> None:
-    """Print a boxed guide for resolving pending scene and speaker reviews."""
-    scenes, speakers = pending_review(config)
-    if not scenes and not speakers:
-        return
-
-    reports_dir = config.resolved_paths()["report_dir"]
-    pending_path = reports_dir / "review_pending.json"
-    review_cmd = f'python -m converter.compose.review compose-review "{config_path}"'
-
-    summary = Table.grid(expand=False, padding=(0, 2))
-    summary.add_column(style=SLATE, no_wrap=True)
-    summary.add_column(style=CYAN, overflow="fold")
-    summary.add_row(
-        Text("Scenes without character associations"),
-        Text(counted(len(scenes), "scene composite")),
-    )
-    summary.add_row(
-        Text("Unmapped speakers"),
-        Text(counted(len(speakers), "speaker")),
-    )
-    summary.add_row(Text("Pending review file"), Text(str(pending_path)))
-
-    recommended = Table.grid(expand=False, padding=(0, 2))
-    recommended.add_column(style=CYAN, overflow="fold")
-    recommended.add_column(style=SLATE, overflow="fold")
-    recommended.add_row(
-        Text("mise run compose"),
-        Text("Open the menu and choose 'Review character and speaker mappings'."),
-    )
-
-    direct_command = Table.grid(expand=False, padding=(0, 2))
-    direct_command.add_column(style=CYAN, overflow="fold")
-    direct_command.add_row(Text(review_cmd))
-
-    apply_command = Table.grid(expand=False, padding=(0, 2))
-    apply_command.add_column(style=CYAN, overflow="fold")
-    apply_command.add_row(Text("mise run compose apply"))
-
-    content: list[RenderableType] = [
-        Text("Summary", style="bold"),
-        summary,
-        Text(""),
-        Text("Recommended action", style="bold"),
-        Text("Resolve the remaining items interactively."),
-        recommended,
-        Text(""),
-        Text("Direct command", style="bold"),
-        Text("Run the review command directly if you prefer not to use the menu."),
-        direct_command,
-    ]
-
-    if scenes:
-        heading, instructions = manual_scene_instructions(reports_dir)
-        content.extend([Text(""), Text(heading, style="bold"), *instructions])
-
-    if speakers:
-        heading, instructions = manual_speaker_instructions(reports_dir)
-        content.extend([Text(""), Text(heading, style="bold"), *instructions])
-
-    content.extend(
-        [
-            Text(""),
-            Text("After review", style="bold"),
-            Text("Apply the reviewed composites to the game scripts:"),
-            apply_command,
-        ]
-    )
-
-    print_panel(Group(*content), title="Review required", style=MAUVE)
+        warning(
+            f"Runtime manifest verification failed with "
+            f"{counted(len(result.diagnostics), 'diagnostic')}."
+        )
+        for diagnostic in result.diagnostics:
+            console.print(f"  - {diagnostic}")
+    return result
 
 
 def apply_game(config: GameConfig) -> int:
-    """Adopt composites into live ``.rpy`` scripts.
-
-    Refuses to run while scene composites still lack a character association,
-    because that would emit composites with unknown speakers.  The pending
-    check and script mutation share one bundle lock so a concurrent review
-    cannot publish new pending work between them.
-    """
-    paths = config.resolved_paths()
-    with manifest_bundle_lock(
-        paths["manifest_index_path"],
-        report_dir=paths["report_dir"],
-    ):
-        if not ManifestWriter.has_composite_manifest(config):
-            info("No composites are available to apply.")
-            info("Next step: create the composites before applying them.")
-            command("mise run compose")
-            return 0
-
-        pending = ManifestWriter.load_pending_review(config)
-        scenes = pending.get("scenes", [])
-        speakers = pending.get("unmapped_speakers", [])
-        if scenes:
-            pending_path = paths["report_dir"] / "review_pending.json"
-            warning(
-                "Apply blocked: character associations are still missing for "
-                f"{counted(len(scenes), 'scene composite')}.\n"
-                f"Resolve them in {pending_path}, then run compose again.\n"
-                "The live game scripts were not changed."
-            )
-            return 1
-        if speakers:
-            warning(
-                f"Unmapped speakers remaining: {counted(len(speakers), 'speaker')}.\n"
-                "Review them with 'mise run compose' if the composites look incorrect."
-            )
-
-        rule("Applying composites to game scripts")
-        Applier(config).apply()
-        success("Applied composites to the live .rpy scripts.")
-        return 0
+    """Publish verified generated declarations without editing live scripts."""
+    try:
+        result = Applier(config).apply()
+    except (ApplyError, VerificationError, OSError) as exc:
+        error(f"Apply failed: {exc}")
+        return 1
+    rule("Applying generated declarations")
+    kv("Declaration", str(result.declaration_path))
+    kv("SHA-256", result.declaration_sha256)
+    success(f"Published {counted(result.recipe_count, 'generated image')}.")
+    return 0
 
 
 def restore_game(config_path: Path, *, dry_run: bool) -> int:
-    """Restore the live game folder from the original source, keeping composites.
-
-    Reads ``config.json`` (``source_path`` + ``game_folder``) and recovers the
-    live ``game`` folder from the original source, overwriting apply-modified
-    files while preserving ``game_folder/composites``.
-    """
+    """Restore the live game folder from the original source, keeping output."""
     rule("Restoring game files from source")
     kv("Config", str(config_path))
-    results = restore_compose_from_source(config_path, dry_run=dry_run)
+    try:
+        results = restore_compose_from_source(config_path, dry_run=dry_run)
+    except Exception as exc:  # noqa: BLE001
+        error(f"Restore failed: {exc}")
+        return 1
     if not results:
         info("No files needed restoring.")
         return 0
@@ -308,245 +279,288 @@ def restore_game(config_path: Path, *, dry_run: bool) -> int:
     return 0
 
 
-def review_composites(config_path: Path) -> int:
-    """Run the interactive scene/speaker review."""
-    from .review.interactive import review
-
-    return review(str(config_path))
-
-
-# --------------------------------------------------------------------------- #
-# Interactive flow                                                            #
-# --------------------------------------------------------------------------- #
-
-
-def post_compose(
-    config: GameConfig,
-    config_path: Path,
-    *,
-    dry_run: bool,
-) -> int:
-    """Offer to review after composing, and print the manual review steps."""
-    print_review_instructions(config, config_path)
-    rule("Dry run complete" if dry_run else "Composites ready for review")
-
-    if dry_run:
-        info("Dry run: no files were written, so the review prompt was skipped.")
-        return 0
-
-    if not is_interactive():
-        info(
-            "No interactive terminal detected. Review later with "
-            "'mise run compose review'."
-        )
-        return 0
-
-    choice = select(
-        "What would you like to do next?",
-        choices=[
-            Choice(
-                title="Review composites now",
-                value=ACTION_REVIEW,
-                shortcut_key="r",
-            ),
-            Choice(
-                title="Exit for now (review and apply later)",
-                value=ACTION_QUIT,
-                shortcut_key="x",
-            ),
-        ],
-        default=ACTION_REVIEW,
-        use_shortcuts=True,
+def print_review_instructions(config: GameConfig, config_path: Path) -> None:
+    """Print the read-only runtime-manifest review summary."""
+    del config_path
+    summary = Table.grid(expand=False, padding=(0, 2))
+    summary.add_column(style=SLATE, no_wrap=True)
+    summary.add_column(style=CYAN, overflow="fold")
+    paths = config.resolved_paths()
+    summary.add_row(Text("Manifest"), Text(str(paths["manifest_path"])))
+    summary.add_row(Text("Report"), Text(str(paths["report_path"])))
+    summary.add_row(
+        Text("Apply command"), Text("python -m converter.compose apply")
     )
-    if choice is None or choice == ACTION_QUIT:
+    content: list[RenderableType] = [
+        Text("Runtime manifest review", style="bold"),
+        summary,
+        Text(""),
+        Text(
+            "Unproven candidates remain passthroughs. Generated declarations "
+            "override original image names and never add composite_id."
+        ),
+    ]
+    print_panel(Group(*content), title="Review", style=MAUVE)
+
+
+# --------------------------------------------------------------------------- #
+# Commands                                                                     #
+# --------------------------------------------------------------------------- #
+
+
+def _require_config(config_path: Path) -> GameConfig | None:
+    if not config_path.is_file():
+        info(f"No game configuration was found at {config_path}.")
+        command("mise run decompile")
+        return None
+    return load_game_config(config_path)
+
+
+def _clean_compose_output(config_path: Path) -> None:
+    """Clean generated compose output, even when config.json is unavailable."""
+
+    if config_path.is_file():
+        loaded = load_game_config(config_path)
+        if loaded is not None:
+            clean_generated_output(loaded)
+            return
         info(
-            "You can review later with 'mise run compose review' and apply with "
-            "'mise run compose apply'."
+            "The game configuration could not be loaded; using the default "
+            "compose output folder."
+        )
+    clean_generated_output_dir(PROJECT_ROOT / GAME_FOLDER)
+
+
+def _compose_menu(config_path: Path) -> int:
+    """Run the interactive menu used by the decompile flow handoff."""
+
+    if not is_interactive():
+        info(
+            "No interactive terminal detected. "
+            "Run 'python -m converter.compose compose' when ready."
         )
         return 0
 
-    return review_composites(config_path)
-
-
-def interactive(config_path: Path, *, dry_run: bool) -> int:
-    """Show the compose action menu and run the selected action."""
-    if not config_path.is_file():
-        return _print_missing_config_guidance(config_path)
-
-    if not is_interactive():
-        error("The interactive compose menu requires an interactive terminal.")
-        info(
-            "Choose an action instead: clean, compose, clean-compose, review, "
-            "apply, or restore."
-        )
-        info("Example: python -m converter.compose clean-compose")
-        return 1
-
-    config = load_game_config(config_path)
-    if config is None:
-        return 1
-
-    rule(f"Compose: {config.name}")
-    kv("Config", str(config_path))
-
     choice = select(
-        "Choose an action",
+        "Compose menu",
         choices=[
             Choice(
-                title="Clean previous composite output",
-                value=ACTION_CLEAN,
+                title="Compose (probe, render, publish)",
+                value="compose",
                 shortcut_key="c",
             ),
             Choice(
-                title="Compose new composites (game scripts stay unchanged)",
-                value=ACTION_COMPOSE,
-                shortcut_key="n",
+                title="Clean + compose",
+                value="clean",
+                shortcut_key="l",
             ),
             Choice(
-                title="Clean output, then compose",
-                value=ACTION_CLEAN_COMPOSE,
-                shortcut_key="a",
+                title="Clean generated compose output",
+                value="clean-output",
+                shortcut_key="o",
             ),
             Choice(
-                title="Review character and speaker mappings",
-                value=ACTION_REVIEW,
+                title="Review runtime manifest",
+                value="review",
                 shortcut_key="r",
             ),
             Choice(
-                title="Apply reviewed composites to game scripts",
-                value=ACTION_APPLY,
-                shortcut_key="p",
+                title="Verify manifest",
+                value="verify",
+                shortcut_key="v",
             ),
             Choice(
-                title="Restore original game files (keep composites)",
-                value=ACTION_RESTORE,
-                shortcut_key="s",
+                title="Apply generated declarations",
+                value="apply",
+                shortcut_key="a",
             ),
-            Choice(title="Exit", value=ACTION_QUIT, shortcut_key="x"),
+            Choice(
+                title="Restore live game folder",
+                value="restore",
+                shortcut_key="t",
+            ),
+            Choice(title="Exit", value="quit", shortcut_key="x"),
         ],
-        default=ACTION_COMPOSE,
+        default="compose",
         use_shortcuts=True,
     )
-    if choice is None or choice == ACTION_QUIT:
-        info("Cancelled. The compose action was not started.")
+    if choice is None or choice == "quit":
+        info("Exiting the compose menu.")
         return 0
 
-    if choice == ACTION_CLEAN:
-        clean_output(config)
+    if choice == "apply" and not confirm(
+        "Apply generated declarations to the live game folder?", default=False
+    ):
+        return 0
+    if choice == "restore" and not confirm(
+        "Restore the live game folder from the original source?", default=False
+    ):
+        return 0
+    if choice == "clean-output" and not confirm(
+        "Remove generated compose output without touching live scripts?", default=False
+    ):
         return 0
 
-    if choice == ACTION_COMPOSE:
-        return _compose_action(
-            config_path,
-            dry_run=dry_run,
-            clean=False,
-        )
+    if choice == "clean-output":
+        try:
+            _clean_compose_output(config_path)
+        except Exception as exc:  # noqa: BLE001
+            error(f"{choice} failed: {exc}")
+            return 1
+        success("Generated compose output removed.")
+        return 0
 
-    if choice == ACTION_CLEAN_COMPOSE:
-        return _compose_action(
-            config_path,
-            dry_run=dry_run,
-            clean=True,
-        )
-
-    if choice == ACTION_REVIEW:
-        return review_only(config_path)
-
-    if choice == ACTION_APPLY:
-        return apply_action(config, dry_run=dry_run)
-
-    return restore_game(config_path, dry_run=dry_run)
-
-
-def review_only(config_path: Path) -> int:
-    """Run the interactive review and point at the follow-up apply step."""
-    if not is_interactive():
-        error("The interactive review requires an interactive terminal.")
-        info("Run the review in a terminal with 'mise run compose review'.")
+    loaded = _require_config(config_path)
+    if loaded is None:
         return 1
 
-    return review_composites(config_path)
-
-
-def apply_action(config: GameConfig, *, dry_run: bool) -> int:
-    """Run the apply pass, unless this is a dry run."""
-    if dry_run:
-        info("Dry run: the apply step was skipped.")
-        return 0
-    return apply_game(config)
-
-
-# --------------------------------------------------------------------------- #
-# Typer command                                                               #
-# --------------------------------------------------------------------------- #
-
-
-def run_action(action: str, config_path: Path, *, dry_run: bool) -> int:
-    """Run one action without the menu (used by non-interactive invocations)."""
-    if not config_path.is_file():
-        return _print_missing_config_guidance(config_path)
-
-    config = load_game_config(config_path)
-    if config is None:
+    try:
+        if choice in {"compose", "clean"}:
+            manifest = compose_game(
+                loaded,
+                dry_run=False,
+                clean=choice == "clean",
+            )
+            print_review_instructions(loaded, config_path)
+            return 0 if getattr(manifest, "schema", "") else 1
+        if choice == "review":
+            return review_manifest(config_path)
+        if choice == "verify":
+            return 0 if verify_game(loaded).ok else 1
+        if choice == "apply":
+            return apply_game(loaded)
+        if choice == "restore":
+            return restore_game(config_path, dry_run=False)
+    except Exception as exc:  # noqa: BLE001
+        error(f"{choice} failed: {exc}")
         return 1
+    return 2
 
-    rule("Compose")
-    kv("Config", str(config_path))
 
-    if action == ACTION_CLEAN:
-        clean_output(config)
-        return 0
+@app.callback()
+def _compose_root(
+    ctx: typer.Context,
+    config: Path = typer.Option(CONFIG_PATH, "--config"),  # noqa: B008
+) -> None:
+    """Open the interactive menu when no compose subcommand is given."""
 
-    if action in (ACTION_COMPOSE, ACTION_CLEAN_COMPOSE):
-        return _compose_action(
-            config_path,
-            dry_run=dry_run,
-            clean=action == ACTION_CLEAN_COMPOSE,
-        )
-
-    if action == ACTION_REVIEW:
-        return review_only(config_path)
-
-    if action == ACTION_APPLY:
-        return apply_action(config, dry_run=dry_run)
-
-    return restore_game(config_path, dry_run=dry_run)
+    ctx.ensure_object(dict)["config"] = config
+    if ctx.invoked_subcommand is not None:
+        return
+    raise typer.Exit(_compose_menu(config))
 
 
 @app.command()
-def main(
-    action: str | None = typer.Argument(
-        None,
-        help=(
-            "Action to run without the menu: clean, compose, clean-compose, "
-            "review, apply, or restore. Omit for the interactive menu."
-        ),
-    ),
-    config: Path = typer.Option(  # noqa: B008
-        CONFIG_PATH,
-        "--config",
-        help="Path to the game configuration created by decompile.",
-    ),
-    dry_run: bool = typer.Option(
-        False,
-        "--dry-run",
-        help="Preview the compose and apply steps without writing any files.",
-    ),
+def compose(
+    config: Path = typer.Option(CONFIG_PATH, "--config"),  # noqa: B008
+    dry_run: bool = typer.Option(False, "--dry-run"),
+    clean: bool = typer.Option(False, "--clean"),
 ) -> None:
-    """Create, review, and apply photoreal composites for a Ren'Py game."""
-    if action is None:
-        raise typer.Exit(interactive(config, dry_run=dry_run))
+    """Probe, render, and publish composites."""
+    loaded = _require_config(config)
+    if loaded is None:
+        raise typer.Exit(1)
+    try:
+        manifest = compose_game(loaded, dry_run=dry_run, clean=clean)
+    except (ComposeError, RuntimeProbeError, ManifestError) as exc:
+        error(f"Compose failed: {exc}")
+        raise typer.Exit(1) from exc
+    if dry_run:
+        raise typer.Exit(0)
+    print_review_instructions(loaded, config)
+    raise typer.Exit(0 if getattr(manifest, "schema", "") else 1)
 
+
+@app.command()
+def probe(
+    config: Path = typer.Option(CONFIG_PATH, "--config"),  # noqa: B008
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Run the runtime probe and publish only the runtime manifest."""
+    loaded = _require_config(config)
+    if loaded is None:
+        raise typer.Exit(1)
+    try:
+        probe_game(loaded, publish=not dry_run)
+    except (ComposeError, RuntimeProbeError, ManifestError) as exc:
+        error(f"Probe failed: {exc}")
+        raise typer.Exit(1) from exc
+    raise typer.Exit(0)
+
+
+@app.command()
+def verify(
+    config: Path = typer.Option(CONFIG_PATH, "--config"),  # noqa: B008
+) -> None:
+    """Verify a runtime manifest against source hashes and proofs."""
+    loaded = _require_config(config)
+    if loaded is None:
+        raise typer.Exit(1)
+    try:
+        result = verify_game(loaded)
+    except (ComposeError, ManifestError) as exc:
+        error(f"Verify failed: {exc}")
+        raise typer.Exit(1) from exc
+    raise typer.Exit(0 if result.ok else 1)
+
+
+@app.command()
+def apply(
+    config: Path = typer.Option(CONFIG_PATH, "--config"),  # noqa: B008
+) -> None:
+    """Publish verified generated declarations into the live game folder."""
+    loaded = _require_config(config)
+    if loaded is None:
+        raise typer.Exit(1)
+    raise typer.Exit(apply_game(loaded))
+
+
+@app.command()
+def review(
+    config: Path = typer.Option(CONFIG_PATH, "--config"),  # noqa: B008
+) -> None:
+    """Print the read-only runtime-manifest review report."""
+    loaded = _require_config(config)
+    if loaded is None:
+        raise typer.Exit(1)
+    raise typer.Exit(review_manifest(config))
+
+
+@app.command()
+def restore(
+    config: Path = typer.Option(CONFIG_PATH, "--config"),  # noqa: B008
+    dry_run: bool = typer.Option(False, "--dry-run"),
+) -> None:
+    """Restore the live game folder from the original source."""
+    raise typer.Exit(restore_game(config, dry_run=dry_run))
+
+
+def run_action(action: str, config_path: Path, *, dry_run: bool = False) -> int:
+    """Compatibility entry point for callers that used positional actions."""
+    loaded = _require_config(config_path)
+    if loaded is None:
+        return 1
     normalized = action.strip().lower()
-    if normalized not in ACTIONS:
-        error(
-            f"Unknown action '{action}'.\n"
-            f"Choose one of: {', '.join(ACTIONS)}.\n"
-            "Omit the action to open the interactive menu."
-        )
-        raise typer.Exit(2)
-
-    raise typer.Exit(run_action(normalized, config, dry_run=dry_run))
+    try:
+        if normalized == "compose":
+            compose_game(loaded, dry_run=dry_run)
+            return 0
+        if normalized == "probe":
+            probe_game(loaded, publish=not dry_run)
+            return 0
+        if normalized == "verify":
+            return 0 if verify_game(loaded).ok else 1
+        if normalized == "apply":
+            return apply_game(loaded)
+        if normalized == "review":
+            return review_manifest(config_path)
+        if normalized == "restore":
+            return restore_game(config_path, dry_run=dry_run)
+    except ComposeError as exc:
+        error(f"{normalized} failed: {exc}")
+        return 1
+    error(f"Unknown action: {action}")
+    return 2
 
 
 if __name__ == "__main__":

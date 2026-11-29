@@ -7,43 +7,72 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+> **Current-state note:** compose is being rebuilt as an inverted two-phase
+> pipeline. Phase 1 performs in-Ren'Py runtime introspection with no pixel
+> rendering: it resolves displayables with `_duplicate()`, walks displayable
+> trees into normalized layer stacks, harvests `Show`/`Scene` combinations from
+> `renpy.game.script.all_stmts`, slices conditions by their dependencies, and
+> deduplicates by `(canvas_size, normalized layer stack)` hash before rendering.
+> Phase 2 is a deterministic capability router that renders only unique stacks:
+> Tier 1 uses a host NumPy/Pillow compositor (premultiplied/uint blending,
+> integer offsets/crop/alpha/zoom, WebP, `ProcessPoolExecutor`, cache by stack
+> hash); Tier 2 uses a targeted Ren'Py proof renderer for transforms/ATL,
+> matrixcolor, movie, text, and Live2D, cached by the runtime proof's byte hash.
+> Host-capable stacks skip the expensive runtime pixel proof; the probe records
+> `proof_sha256` when it does write a proof so recipe construction need not
+> re-read and re-hash every PNG. Adoption publishes attribute-aware
+> generated `DynamicDisplayable` lookup proxies with fallback to the original
+> displayable. The manifest is `renpy-compose-runtime-v2` at probe revision
+> `renpy-runtime-probe-v14`; config is schema `3` with a single `capability`
+> policy. `--dry-run` is probe-free and reports cached versus unrendered stacks.
+> No real Ren'Py runtime is available in CI, so there is no bootable end-to-end
+> probe/render fixture.
+
 ### Added
 
-- Compose: durable native discovery, pixel-render, and byte-level PNG CAS caches under `<output_dir>/.compose-native-cache/`, with fingerprint-based discovery reuse and safe invalidation.
-- Compose: optional persistent native worker with workspace-local job/result isolation, schema-2 identity validation, and automatic one-shot fallback.
-- Compose: configurable global native state and optional-variant budgets, with mandatory CFG overflow reported explicitly and optional variants truncated deterministically.
-- `docs/codebase/` — codebase knowledge documentation (stack, structure, architecture, conventions, integrations, testing, concerns)
-- `.github/copilot-instructions.md` — pointer to `AGENTS.md`
-- `.github/agents/spec-conformance.agent.md` and `.github/agents/blast-radius.agent.md` — reviewer agents
-- `.github/workflows/ci.yml` — ruff + mypy checks on pull requests and pushes
-- `.github/ISSUE_TEMPLATE/` — bug report and feature request forms
-- `.github/PULL_REQUEST_TEMPLATE.md` — pull request template
+- Compose/introspection: resolve resolved displayable trees inside the bundled Ren'Py runtime, harvest `Show`/`Scene` usage combinations from `renpy.game.script.all_stmts`, and slice conditions by the variables they depend on instead of enumerating attribute products.
+- Compose/dedupe: identify unique stacks by the hash of `(canvas_size, normalized layer stack)` before any renderer is invoked.
+- Compose/render: deterministic capability router with two tiers — host NumPy/Pillow compositing (premultiplied/uint blending, integer offsets/crop/alpha/zoom, WebP, `ProcessPoolExecutor`, stack-hash cache) and targeted Ren'Py proofs for transforms/ATL, matrixcolor, movie, text, and Live2D. Worker count and cache settings from config are wired into rendering.
+- Compose/apply: generated attribute-aware `DynamicDisplayable` lookup proxies fall back to the original displayable, so dynamic `show eileen sad` keeps working without rewriting live `.rpy` lines or adding a `composite_id` attribute.
+- Compose/dry-run: probe-free reporting of cached versus unrendered unique stacks; no Ren'Py process is launched and no configured output is written.
+- Compose/contract: `renpy-compose-runtime-v2` manifest, `renpy-runtime-probe-v14` probe revision, config schema `3` with one `capability` policy, WebP output, and strict rejection of obsolete fields and legacy compatibility sections.
+- `docs/codebase/` — codebase knowledge documentation (stack, structure, architecture, conventions, integrations, testing, concerns).
+- `.github/copilot-instructions.md` — pointer to `AGENTS.md`.
+- `.github/agents/spec-conformance.agent.md` and `.github/agents/blast-radius.agent.md` — reviewer agents.
+- `.github/workflows/ci.yml` — ruff + mypy checks on pull requests and pushes.
+- `.github/ISSUE_TEMPLATE/` — bug report and feature request forms.
+- `.github/PULL_REQUEST_TEMPLATE.md` — pull request template.
 
 ### Changed
 
-- Compose: native pages now stream as complete schema-2 JSONL (header, candidates, footer) and are validated through a disk-backed spool before any candidate is adapted, reducing host memory use while retaining pagination, CFG, diagnostics, and batch-identity checks.
-- Compose: native workspaces now copy scripts and assets independently and reject linked archive members, so staged Ren'Py code cannot write through a shared inode into the live game tree.
-- Compose: native child processes now receive an explicit platform/locale environment instead of inheriting host API keys, tokens, Python import paths, and unrelated Ren'Py settings.
-- Compose: native discovery now builds one image-tag/AST map per child, hoists condition assignments per layered image, prioritizes condition variants before synthetic inventory, and adapts candidates one batch at a time.
-- Compose: rendered PNGs are published through an atomic hard-link-then-move or copy-then-move path while preserving shared render/CAS sources; the native pixel `content_hash` remains manifest identity and encoded-byte SHA-256 identifies CAS objects.
-- Compose: successful compose/apply publications now prune only unreferenced regular PNGs in valid generated-image layouts, after reloading and digest-verifying the published manifest bundle and retaining live-script references.
-- Compose: split manifest bundles now publish atomically with relative category references, versioned SHA-256 integrity metadata, report-directory-wide locking, one report-scoped durable crash-recovery journal, a report-scoped authenticated owner registry, and single-transaction interactive review updates.
-- Compose: removed the exclusion-pattern workflow. Script/image exclusion prompts, syncing, and filtering are gone; compose stages and scans every live script in the game folder, so deleting a script from that folder is all that is needed. Generated `config.json` no longer contains an `exclusion` block.
+- Compose: replaced render-first probing with runtime introspection followed by capability-based rendering of unique stacks only.
+- Compose: rendering policy is now the single `capability` policy; output format is WebP and render workers/cache are wired from config. Both tiers use the configured `ProcessPoolExecutor` worker count (default 4), and composition prints per-stage timings even when the interactive progress bar is suppressed.
+- Compose/performance: host-capable stacks no longer render or write a runtime pixel proof; Tier 2 proofs carry `proof_sha256`, Tier 2 output is cached by that byte hash, and recipe construction reuses it instead of re-reading every PNG.
+- Compose/performance: recipe construction normalizes asset hashes and proof pixel ids once per build, evaluates guards once per stack group, and caches deterministic expression-path normalization. On the shipped manifest this reduced offline `build_recipe_records()` from 421.64s to 1.62s.
+- Compose/performance: probe staging uses a hardlink fallback when symlinks are unavailable, avoiding a multi-GB copy on Windows, and Tier 2 proof hashing uses a byte-slice RGBA conversion with the existing equivalence cross-check retained.
+- Compose/observability: probe manifests now include `stats.timings_ms` with host and in-runtime stage laps, so staging, Ren'Py boot, extraction, proof generation, usage replay, and binding work are no longer a black box.
+- Compose/fix: Tier 2 cache hits are verified against the runtime PNG proof using an alpha-canonical pixel hash. Lossless WebP may alter RGB bytes under fully transparent alpha; visible pixels still must match exactly, so valid cached composites are no longer rejected as pixel-proof mismatches.
+- Compose/cli: the interactive menu now has "Clean generated compose output", which removes only the generated composites folder after confirmation and does not run a compose. The clean-only path no longer requires `config.json`; it falls back to the default game-folder output path.
+- Decompile/fix: clean now removes generated `.rpym` files that have a `.rpymc` sibling and prunes empty directories under the game folder. Source files such as `tl/None/common.rpymc` are preserved, so `tl/None` remains while it still contains compiled translation data.
+- Compose/cleanup: a successful compose prunes proof files not referenced by the published manifest, so stale PNGs from older runs do not accumulate; referenced proofs and live scripts are never touched.
+- Compose/resolution: `_duplicate` resolution and displayable-tree walking supply normalized stacks and canvas sizes to the dedupe hash; runtime-resolved identity is authoritative.
+- Compose/apply: generated declarations are lookup proxies with original-displayable fallback instead of plain image-name overrides.
+- Core: numpy and Pillow are production dependencies of the Tier 1 compositor; Pillow also remains in decompile image classification.
+- Documentation: README, compose README, codebase docs, and this changelog now describe the v2 two-phase architecture; superseded plan documents and the offline prototype are removed.
+
+### Removed
+
+- Superseded planning docs and the untracked offline composite prototype; documentation no longer refers to them.
+- Superseded compose modules and compatibility paths; no alternate renderer policies or manifest compatibility layers remain.
+- Manifest compatibility aliases, split bundles, JSONL fallbacks, legacy renderer policies, and benchmark reports.
 
 ### Fixed
 
-- Compose: native streaming now rejects incomplete, trailing, mixed legacy/streaming, malformed, wrong-coordinate, and wrong-worker-identity result files before candidate adaptation; error envelopes carry the same validated identity, and native mode aliases and omitted/empty compatibility defaults are normalized consistently.
-- Compose: persistent-worker submissions now use unique counter/nonce tokens, stale queue/result files are cleared on worker restart, stale completion markers cannot satisfy a newer job, and progress files must remain inside the disposable workspace.
-- Compose: stale-image pruning and global generated-path replacement now share one live-script boundary that includes Ren'Py `*_ren.py` translation modules; apply now rejects a downgraded bundle before live mutation, and post-commit pruning failures are reported without implying that the published bundle was rolled back.
-- Compose: native cache and PNG publication now reject linked cache paths, verify cached pixel/byte identity, validate PNG signatures and dimensions, preserve existing targets on copy failure, and keep shared render/CAS sources intact.
-- Compose: report-journal recovery now authenticates outside owner indexes through a report-scoped registry; journal metadata alone can no longer expand the set of files a recovery may modify. Legacy sibling journals also cannot reinterpret the hidden shared journal or owner registry as recoverable indexes, and resolved path aliases cannot bypass peer-index exclusions. Same-participant recovery still accepts canonical targets through a parent-directory alias, while malformed legacy journal names are ignored instead of aborting recovery.
-- Compose/restore: the hidden journal and owner-registry paths are reserved from manifest-index and owner registration, including resolved aliases; publishers and consumers reject those collisions before reading or mutating the bundle.
-- Compose/restore: manifest-derived live script/composite paths, archive members, and pending-state paths now reject absolute, drive-qualified, parent-traversing, and symlink-escaping targets before reading, replacing, moving, or deleting files. Generated-image references are restricted to generated image roots and cannot delete report or rejected-item files. Legacy absolute category references remain readable, but cannot authorize recovery writes outside the report scope.
-- Compose: atomic bundle rollback now records each potentially replaced target before replacement, so asynchronous interruption cannot leave a mixed bundle without recovery state.
-- Compose: rejected scene images and speaker records are finalized only after the review bundle commits, so a failed transaction cannot remove an image still referenced by the old manifest or leave a false rejection record.
-- Compose: native result files are isolated inside disposable workspaces, stale results are cleared before every attempt, and returned batch identity and render references are validated before use.
-- Compose: native condition and render diagnostics now retain candidate, image, and usage context and are deduplicated by contextual identity.
-- Agent launcher: `Ctrl+C` no longer leaves the terminal (or VS Code) unresponsive when OpenCode's TUI ignores it or dies in raw console mode. The launcher now waits interruptibly, stops the whole OpenCode process tree, restores the console input mode, and handles `Ctrl+Break` as a forced interrupt.
-- Compose: native rendering now shows one progress bar for all batches, using the actual total reported by the Ren'Py runtime instead of `?`, with a spinner while the runtime enumerates states. Batch status updates in place on the bar instead of printing a new line per batch.
-- Compose: native batches now render slices of one frozen state list, so the total stays constant and states cannot be skipped or duplicated across batches. The cache interns shared usage lists so it stays small and loads quickly.
-- CLI progress bars: the bar now repaints only when its data changes, so external terminal output (such as mise's interrupt notice) cannot leave a duplicate bar behind. The compose bar also clears itself on close and prints one final summary on success.
+- Agent launcher: `Ctrl+C` no longer leaves the terminal (or VS Code) unresponsive when OpenCode's TUI ignores it or dies in raw console mode; the launcher stops the process tree and restores console input mode.
+- Compose/dry-run: no probe execution and no configured outputs; cached versus unrendered stacks are reported from the existing manifest.
+- Publication: expected-content checks reject observed third-party edits before replacement. Portable filesystems do not provide an indivisible compare-and-replace primitive, so an uncooperating writer can still race after the final check.
+
+### Known limitations
+
+- No real Ren'Py runtime is available in CI; tests use strict manifest fixtures and mocked boundaries, with no E2E introspection, Tier 2 render, or interactive review coverage.
+- Tier 2 rendering still requires a real video driver; capability-fallback stacks can remain unresolved in headless environments.

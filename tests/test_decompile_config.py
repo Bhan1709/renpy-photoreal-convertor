@@ -1,4 +1,4 @@
-"""Tests for the decompile-generated game configuration."""
+"""Strict decompile config generation and preservation."""
 
 from __future__ import annotations
 
@@ -7,78 +7,77 @@ from pathlib import Path
 
 import pytest
 
+from converter.decompile import (
+    CATEGORY_FOLDER_PATTERNS,
+    COPY_EXTENSIONS,
+    COPY_FILENAMES,
+    IMAGE_EXTENSIONS,
+)
+from converter.decompile import config as config_module
 from converter.decompile.config import load_config, write_config
 from converter.decompile.extract import ArchiveExtraction
 
 
-def test_write_config_preserves_user_controlled_fields(tmp_path: Path) -> None:
+def test_write_config_preserves_only_runtime_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(config_module, "PROJECT_ROOT", tmp_path)
     game_folder = tmp_path / "game"
     game_folder.mkdir()
     (game_folder / "script.rpy").write_text("label start:\n    pass\n", encoding="utf-8")
+    (game_folder / "archive").mkdir()
+    (game_folder / "archive" / "script.rpy").write_text("stale\n", encoding="utf-8")
 
     config_path = tmp_path / "config.json"
     config_path.write_text(
         json.dumps(
             {
                 "schema": 1,
-                "game_folder": "old/game",
                 "compose_modes": ["cfg"],
-                "special_speakers": ["narrator", "player"],
-                "player_folder": "player",
-                "player_aliases": ["you", "y"],
                 "path_aliases": {"chars/a/a.png": "chars/a/b.png"},
-                "non_character_folders": ["props"],
-                "game_defaults": {"month": 6},
+                "probe": {"max_candidates": 17},
+                "determinism_profiles": {"custom": {"seed": 9}},
+                "render": {"policy": "unresolved-only"},
                 "output_dir": "custom/composites",
                 "report_dir": "custom/reports",
-                "manifest_index_path": "custom/reports/manifest_index.json",
+                "runtime_manifest_path": "custom/reports/manifest.json",
+                "declaration_path": "game/zz_generated_composites.rpy",
+                "report_path": "custom/reports/report.json",
             }
         ),
         encoding="utf-8",
     )
 
-    extraction = ArchiveExtraction(
-        archive=game_folder / "archive.rpa",
-        extracted_folder=game_folder / "archive",
-        files_extracted=1,
-    )
-    categories = {
-        "classification_method": "folder_based",
-        "image_categories": {
-            "bg": "archive/bgs",
-            "char": "archive/chars",
-            "gui": "archive/gui",
-            "scene": "archive/xxx",
-        },
-    }
-
     written = write_config(
         game_folder,
         source_game="Example",
         source_path=tmp_path / "runtime",
-        extracted_archives=[extraction],
-        image_categories=categories,
+        extracted_archives=[
+            ArchiveExtraction(
+                archive=game_folder / "archive.rpa",
+                extracted_folder=game_folder / "archive",
+                files_extracted=1,
+            )
+        ],
+        image_categories={"classification_method": "folder_based"},
         config_path=config_path,
     )
 
     payload = json.loads(written.read_text(encoding="utf-8"))
-    assert payload["game_folder"] == str(game_folder)
-    assert payload["compose_modes"] == ["cfg"]
-    assert payload["special_speakers"] == ["narrator", "player"]
-    assert payload["player_folder"] == "player"
-    assert payload["player_aliases"] == ["you", "y"]
-    assert payload["path_aliases"] == {"chars/a/a.png": "chars/a/b.png"}
-    assert payload["non_character_folders"] == ["props"]
-    assert payload["game_defaults"] == {"month": 6}
+    assert payload["schema"] == 3
+    assert payload["active_script_set"] == ["script.rpy"]
+    assert payload["probe"]["max_candidates"] == 17
+    assert "default" in payload["determinism_profiles"]
+    assert payload["determinism_profiles"]["custom"] == {"seed": 9}
+    assert payload["render"]["policy"] == "unresolved-only"
     assert payload["output_dir"] == "custom/composites"
     assert payload["report_dir"] == "custom/reports"
-    assert payload["manifest_index_path"] == "custom/reports/manifest_index.json"
-    assert payload["extracted_archives"] == [
-        {
-            "archive": "archive.rpa",
-            "extracted_folder": "archive",
-        }
-    ]
+    assert payload["runtime_manifest_path"] == "custom/reports/manifest.json"
+    assert payload["declaration_path"] == "game/zz_generated_composites.rpy"
+    assert payload["report_path"] == "custom/reports/report.json"
+    for obsolete in ("compose_modes", "path_aliases", "extracted_archives"):
+        assert obsolete not in payload
     assert not list(config_path.parent.glob("*.tmp"))
 
 
@@ -90,22 +89,49 @@ def test_load_config_returns_empty_dict_for_non_object_json(tmp_path: Path) -> N
 
 
 def test_write_config_keeps_existing_file_when_serialisation_fails(
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    monkeypatch.setattr(config_module, "PROJECT_ROOT", tmp_path)
     game_folder = tmp_path / "game"
     game_folder.mkdir()
     config_path = tmp_path / "config.json"
     original = '{"existing": true}\n'
     config_path.write_text(original, encoding="utf-8")
 
+    def fail_dump(*_args: object, **_kwargs: object) -> None:
+        raise TypeError("cannot serialise config")
+
+    monkeypatch.setattr(config_module.json, "dump", fail_dump)
     with pytest.raises(TypeError):
         write_config(
             game_folder,
             source_game="Example",
             source_path=tmp_path / "runtime",
-            image_categories={"invalid": {1, 2}},
             config_path=config_path,
         )
 
     assert config_path.read_text(encoding="utf-8") == original
     assert not list(config_path.parent.glob("*.tmp"))
+
+
+def test_exported_extension_sets_are_read_only() -> None:
+    assert ".rpy" in COPY_EXTENSIONS
+    assert "_ren.py" in COPY_FILENAMES
+    assert ".png" in IMAGE_EXTENSIONS
+
+    with pytest.raises(AttributeError):
+        COPY_EXTENSIONS.add(".txt")
+    with pytest.raises(AttributeError):
+        COPY_FILENAMES.add("other.py")
+    with pytest.raises(AttributeError):
+        IMAGE_EXTENSIONS.add(".gif")
+
+
+def test_exported_category_patterns_are_read_only() -> None:
+    assert "bgs" in CATEGORY_FOLDER_PATTERNS["bg"]
+
+    with pytest.raises(TypeError):
+        CATEGORY_FOLDER_PATTERNS["bg"] = frozenset({"backgrounds"})
+    with pytest.raises(AttributeError):
+        CATEGORY_FOLDER_PATTERNS["bg"].add("backdrop")

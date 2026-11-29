@@ -1,17 +1,28 @@
-"""Compose pass orchestration subpackage.
-
-Compose v2 delegates extraction and rendering to the native Ren'Py stage
-(:mod:`converter.compose.native.stage`).  There is no separate v1 static
-pipeline; compose v2 is the only compose path.
+"""Runtime-backed compose orchestration.
 
 Public API
 ----------
 
-    from converter.compose.compose_pass import Composer
+    from converter.compose.compose_pass import Composer, verify_runtime_manifest
 """
 
 from __future__ import annotations
 
-from .orchestrate import Composer
+from .orchestrate import (
+    ComposeProgress,
+    Composer,
+    DryRunReport,
+    clean_generated_output,
+    clean_generated_output_dir,
+)
+from .verify import VerificationResult, verify_runtime_manifest
 
-__all__ = ["Composer"]
+__all__ = [
+    "ComposeProgress",
+    "Composer",
+    "DryRunReport",
+    "VerificationResult",
+    "clean_generated_output",
+    "clean_generated_output_dir",
+    "verify_runtime_manifest",
+]

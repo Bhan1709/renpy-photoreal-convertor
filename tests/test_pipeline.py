@@ -1,4 +1,4 @@
-"""Tests for the unified decompile-to-compose pipeline."""
+"""End-to-end pipeline orchestration regressions."""
 
 from __future__ import annotations
 
@@ -23,7 +23,6 @@ def _successful_run(*, dry_run: bool = False) -> DecompileRun:
         image_categories={},
         errors=(),
     )
-
 
 def test_default_pipeline_uses_canonical_preparation_and_refreshed_config(
     tmp_path: Path, monkeypatch
@@ -64,7 +63,6 @@ def test_default_pipeline_uses_canonical_preparation_and_refreshed_config(
     assert prepared == [(renpy_games, destination, config_path)]
     assert composed == [expected_config]
 
-
 def test_default_pipeline_dry_run_does_not_compose(tmp_path: Path, monkeypatch) -> None:
     monkeypatch.setattr(
         pipeline,
@@ -82,7 +80,6 @@ def test_default_pipeline_dry_run_does_not_compose(tmp_path: Path, monkeypatch) 
     code = pipeline.run_pipeline(dry_run=True)
 
     assert code == 0
-
 
 def test_default_pipeline_composes_the_config_returned_by_preparation(
     tmp_path: Path, monkeypatch
@@ -120,7 +117,6 @@ def test_default_pipeline_composes_the_config_returned_by_preparation(
     assert code == 0
     assert loaded_paths == [prepared_config]
 
-
 def test_pipeline_reports_compose_failure(monkeypatch) -> None:
     expected_config = SimpleNamespace(name="Example")
 
@@ -149,7 +145,6 @@ def test_pipeline_reports_compose_failure(monkeypatch) -> None:
 
     assert code == 1
 
-
 def test_compose_only_dry_run_does_not_print_review_instructions(monkeypatch) -> None:
     expected_config = SimpleNamespace(name="Example")
 
@@ -166,7 +161,6 @@ def test_compose_only_dry_run_does_not_print_review_instructions(monkeypatch) ->
     code = pipeline.run_pipeline(compose_only=True, dry_run=True)
 
     assert code == 0
-
 
 def test_compose_only_does_not_run_decompile(monkeypatch) -> None:
     expected_config = SimpleNamespace(name="Example")
@@ -196,7 +190,6 @@ def test_compose_only_does_not_run_decompile(monkeypatch) -> None:
     assert code == 0
     assert composed == [expected_config]
 
-
 def test_apply_only_dry_run_does_not_apply(monkeypatch) -> None:
     expected_config = SimpleNamespace(name="Example")
     monkeypatch.setattr(pipeline, "load_config", lambda _path: expected_config)
@@ -212,7 +205,6 @@ def test_apply_only_dry_run_does_not_apply(monkeypatch) -> None:
 
     assert code == 0
 
-
 def test_pipeline_modes_are_mutually_exclusive(monkeypatch) -> None:
     monkeypatch.setattr(
         pipeline,
@@ -225,3 +217,26 @@ def test_pipeline_modes_are_mutually_exclusive(monkeypatch) -> None:
     code = pipeline.run_pipeline(compose_only=True, apply_only=True)
 
     assert code == 2
+
+
+# --- compose-only pipeline baseline ---
+def test_compose_only_pipeline_uses_the_existing_config(monkeypatch) -> None:
+    expected_config = SimpleNamespace(name="Example")
+    composed: list[Any] = []
+
+    monkeypatch.setattr(pipeline, "load_config", lambda _path: expected_config)
+    monkeypatch.setattr(
+        pipeline,
+        "compose_game",
+        lambda config, **_kwargs: composed.append(config),
+    )
+    monkeypatch.setattr(
+        pipeline,
+        "print_review_instructions",
+        lambda *_args, **_kwargs: None,
+    )
+
+    result = pipeline.run_pipeline(compose_only=True)
+
+    assert result == 0
+    assert composed == [expected_config]

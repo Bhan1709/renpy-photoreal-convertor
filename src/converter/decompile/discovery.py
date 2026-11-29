@@ -2,26 +2,30 @@
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from pathlib import Path
 
 from cli import error
 
 from .constants import GAME_FOLDER, RENPY_GAMES, ROOT
 
-# Cache for the located game folder relative path (kept for backward
-# compatibility so other subpackages can still query it).
-_game_folder_rel_path: Path | None = None
+# Keep the legacy cache API while isolating values between concurrent tasks
+# and threads.  A ContextVar stores the path in the current execution context
+# instead of leaking one game's location into unrelated work in the process.
+_game_folder_rel_path: ContextVar[Path | None] = ContextVar(
+    "converter_decompile_game_folder_rel_path",
+    default=None,
+)
 
 
 def set_game_folder_rel_path(rel_path: Path) -> None:
-    r"""Cache the relative path of the \game folder for other subpackages."""
-    global _game_folder_rel_path
-    _game_folder_rel_path = rel_path
+    r"""Cache the relative path of the \game folder in the current context."""
+    _game_folder_rel_path.set(rel_path)
 
 
 def get_game_folder_rel_path() -> Path | None:
-    r"""Get the cached relative path of the \game folder."""
-    return _game_folder_rel_path
+    r"""Get the context-local relative path of the \game folder."""
+    return _game_folder_rel_path.get()
 
 
 def find_game_folder(

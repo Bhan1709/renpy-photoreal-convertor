@@ -9,6 +9,7 @@ live file.
 from __future__ import annotations
 
 import os
+import unicodedata
 from pathlib import Path, PureWindowsPath
 
 
@@ -19,6 +20,79 @@ class UnsafePathError(ValueError):
 _GENERATED_IMAGE_STATUS_DIRS = frozenset({"static", "dynamic_review"})
 _GENERATED_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
 _RESERVED_OUTPUT_DIRS = frozenset({"reports", "rejected"})
+_WINDOWS_INVALID_COMPONENT_CHARS = frozenset('<>:"|?*')
+_WINDOWS_RESERVED_DEVICE_NAMES = frozenset(
+    {
+        "CON",
+        "PRN",
+        "AUX",
+        "NUL",
+        "CLOCK$",
+        "CONIN$",
+        "CONOUT$",
+        *(f"COM{number}" for number in range(1, 10)),
+        *(f"LPT{number}" for number in range(1, 10)),
+        "COM¹",
+        "COM²",
+        "COM³",
+        "LPT¹",
+        "LPT²",
+        "LPT³",
+    }
+)
+
+
+def _is_control_character(character: str) -> bool:
+    """Return whether *character* is forbidden in a portable filename."""
+    codepoint = ord(character)
+    return codepoint < 0x20 or codepoint == 0x7F
+
+
+def _validate_portable_component(component: str, *, field_name: str) -> None:
+    """Validate one path component against Windows filename rules.
+
+    The rules are deliberately applied to POSIX paths as well.  A bundle
+    authored on POSIX must not become a device, alternate-data stream, or
+    differently-spelled path when copied to Windows.
+    """
+    if not component or component in {".", ".."}:
+        raise UnsafePathError(f"Unsafe {field_name}: {component!r}")
+    if any(_is_control_character(character) for character in component):
+        raise UnsafePathError(f"Unsafe {field_name}: {component!r}")
+    if any(character in _WINDOWS_INVALID_COMPONENT_CHARS for character in component):
+        raise UnsafePathError(f"Unsafe {field_name}: {component!r}")
+    if component.endswith((".", " ")):
+        raise UnsafePathError(f"Unsafe {field_name}: {component!r}")
+
+    # Device names are reserved with or without an extension (``CON.txt``
+    # has the same device semantics as ``CON`` on Windows).
+    stem = component.split(".", 1)[0].casefold()
+    if stem in _WINDOWS_RESERVED_DEVICE_NAMES:
+        raise UnsafePathError(f"Unsafe {field_name}: {component!r}")
+
+
+def _portable_components(value: str | Path) -> tuple[str, ...]:
+    """Return normalized, non-empty components for collision comparison."""
+    raw = os.fspath(value)
+    if not isinstance(raw, str):  # pragma: no cover - os.fspath contract
+        raise TypeError("path must be a string or path-like object")
+    normalized = raw.replace("\\", "/")
+    return tuple(
+        unicodedata.normalize("NFC", component).casefold()
+        for component in normalized.split("/")
+        if component not in {"", "."}
+    )
+
+
+def portable_path_key(value: str | Path) -> tuple[str, ...]:
+    """Return a case-folded Unicode key for portable path comparisons.
+
+    The key is intentionally independent of the host filesystem's case
+    sensitivity.  It catches aliases such as ``Home.png``/``home.png`` and
+    Unicode-normalization equivalents before they can be published in one
+    transaction.
+    """
+    return _portable_components(value)
 
 
 def safe_relative_path(value: str | Path, *, field_name: str = "path") -> Path:
@@ -48,6 +122,44 @@ def safe_relative_path(value: str | Path, *, field_name: str = "path") -> Path:
         or ".." in native.parts
     ):
         raise UnsafePathError(f"Unsafe {field_name}: {raw!r}")
+    for component in native.parts:
+        _validate_portable_component(component, field_name=field_name)
+    return native
+
+
+def validate_portable_path(
+    value: str | Path,
+    *,
+    field_name: str = "path",
+) -> Path:
+    """Validate a path's components while allowing an absolute path.
+
+    Absolute paths are useful for legacy manifest bundles, but their
+    components still need to be portable.  A drive-qualified path is accepted
+    only when the host can represent it as an absolute path; otherwise it is
+    rejected rather than being silently reinterpreted as a relative name.
+    """
+    raw = os.fspath(value)
+    if not isinstance(raw, str):  # pragma: no cover - os.fspath contract
+        raise TypeError("path must be a string or path-like object")
+    if not raw.strip() or "\x00" in raw:
+        raise UnsafePathError(f"Unsafe {field_name}: {raw!r}")
+    normalized = raw.replace("\\", "/")
+    native = Path(normalized)
+    windows = PureWindowsPath(normalized)
+    if windows.drive and not windows.is_absolute():
+        raise UnsafePathError(f"Unsafe {field_name}: {raw!r}")
+    if windows.is_absolute() and not native.is_absolute():
+        raise UnsafePathError(f"Unsafe {field_name}: {raw!r}")
+    if native.anchor:
+        # The anchor is platform syntax, not a filename component.
+        components = native.parts[1:] if native.parts else ()
+    else:
+        components = native.parts
+    for component in components:
+        if component in {".", ""}:
+            continue
+        _validate_portable_component(component, field_name=field_name)
     return native
 
 
@@ -218,10 +330,12 @@ def resolve_game_output_path(
 __all__ = [
     "UnsafePathError",
     "game_script_relative_path",
+    "portable_path_key",
     "resolve_absolute_under_root",
     "resolve_game_output_path",
     "resolve_game_script_path",
     "resolve_under_root",
     "safe_relative_path",
     "validate_generated_image_relative",
+    "validate_portable_path",
 ]

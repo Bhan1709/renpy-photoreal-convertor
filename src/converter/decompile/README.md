@@ -137,7 +137,9 @@ Backward-compatible wrapper returning a single-element list of
 
 #### `set_game_folder_rel_path(rel_path)` / `get_game_folder_rel_path()`
 Cache / retrieve the relative path of the `\game` folder for other
-subpackages.
+subpackages. The value is scoped to the current execution context (for
+example, an async task or thread), so concurrent decompile runs cannot
+overwrite one another's cached path.
 
 ### Staging
 
@@ -216,7 +218,9 @@ Backward-compatible entry point: processes the first game found.
 
 #### `restore_decompile(target_folder, *, dry_run=False)`
 Undo a previous decompile: removes generated `.rpy` files with a `.rpyc`
-sibling, and removes extracted archive directories.
+sibling, generated `.rpym` files with a `.rpymc` sibling, and removes extracted
+archive directories. Empty directories under the target are pruned; the target
+folder itself and link-like directories are left alone.
 
 **Returns:** `dict[str, str]` mapping path → status.
 
@@ -358,7 +362,7 @@ extract_rpa_file(Path("src/renpy_game/my_game/archive.rpa"))
 # Extracted to: src/renpy_game/my_game/archive/
 ```
 
-### Pattern 4: Use cached path in other modules
+### Pattern 4: Use the context-local cached path in other modules
 ```python
 from converter.decompile import get_game_folder_rel_path, prepare_game
 

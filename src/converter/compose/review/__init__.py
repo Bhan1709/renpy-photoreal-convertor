@@ -1,14 +1,9 @@
-"""Review utilities for scene character association and speaker resolution.
-
-Public API
-----------
-
-    from converter.compose.review import review, chars_list, compose_review
-"""
+"""Runtime manifest review package."""
 
 from __future__ import annotations
 
-from .cli import chars_list, compose_review, main
+from .cli import main
 from .interactive import review
+from .report import manifest_review_report
 
-__all__ = ["chars_list", "compose_review", "main", "review"]
+__all__ = ["main", "manifest_review_report", "review"]

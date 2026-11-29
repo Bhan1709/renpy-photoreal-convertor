@@ -7,7 +7,10 @@ import os
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
+
+PROJECT_ROOT = Path(__file__).resolve().parents[3]
 
 from cli import success, warning
 
@@ -16,23 +19,51 @@ from .extract import ArchiveExtraction
 from .scan import scan_source_files
 
 PRESERVED_CONFIG_FIELDS = (
-    "compose_modes",
-    "native_max_total_states",
-    "native_max_total_variants",
-    "native_persistent_worker",
-    "native_cache_enabled",
-    "special_speakers",
-    "player_folder",
-    "player_aliases",
-    "path_aliases",
-    "non_character_folders",
-    "game_defaults",
+    "runtime_version",
+    "launcher_name",
+    "probe",
+    "determinism_profiles",
+    "active_determinism_profile",
+    "render",
     "output_dir",
     "report_dir",
-    "manifest_index_path",
-    "manifest_path",
+    "runtime_manifest_path",
     "declaration_path",
     "report_path",
+)
+
+DEFAULT_PROBE: Mapping[str, object] = MappingProxyType(
+    {
+        "timeout_seconds": 300.0,
+        "max_usages": 20000,
+        "max_candidates": 512,
+        "max_output_bytes": 64 * 1024 * 1024,
+        "workspace_root": None,
+    }
+)
+DEFAULT_DETERMINISM_PROFILES: Mapping[str, Mapping[str, object]] = MappingProxyType(
+    {
+        "default": {
+            "seed": 1,
+            "language": "english",
+            "platform": "windows",
+            "variant": None,
+            "input_responses": [],
+            "menu_choices": [],
+            "persistent": {},
+            "label_entries": [],
+        }
+    }
+)
+DEFAULT_RENDER: Mapping[str, object] = MappingProxyType(
+    {
+        "policy": "capability",
+        "cache_enabled": True,
+        "workers": 4,
+        "output_format": "webp",
+        "blend_policy": "premultiplied",
+        "strict_proofs": True,
+    }
 )
 
 
@@ -93,6 +124,19 @@ def _write_json_atomic(config_path: Path, payload: Mapping[str, Any]) -> None:
             temporary_path.unlink(missing_ok=True)
 
 
+def _project_relative(path: Path) -> str:
+    """Return one path relative to the repository root with forward slashes."""
+    absolute = path if path.is_absolute() else (PROJECT_ROOT / path)
+    return os.path.relpath(absolute.resolve(), PROJECT_ROOT).replace("\\", "/")
+
+
+def _runtime_executable(runtime_base: Path) -> Path | None:
+    """Find the bundled Python interpreter for one Ren'Py project."""
+    candidates = sorted((runtime_base / "lib").glob("py3-*/python.exe"))
+    candidates.extend(sorted((runtime_base / "lib").glob("py3-*/python")))
+    return candidates[0] if candidates else None
+
+
 def write_config(
     game_folder: Path,
     source_game: str,
@@ -101,34 +145,77 @@ def write_config(
     image_categories: dict | None = None,
     config_path: Path = CONFIG_PATH,
 ) -> Path:
-    r"""Write ``config.json`` for the discovered game files.
+    """Write the strict runtime compose configuration.
 
-    The config records every discovered ``.rpy`` and ``_ren.py`` file, the
-    extracted ``.rpa`` archive folders, and the image category naming map.
-    User-controlled compose settings already present in the file are preserved
-    so a decompile rerun does not silently reset them.
+    Decompile records only the live root script set.  Extracted archive copies
+    are never rewrite targets.  Obsolete compose fields are dropped instead of
+    being carried forward.
     """
+    del extracted_archives, image_categories
     source_files = scan_source_files(game_folder)
-    archive_metadata = [
-        _archive_metadata(entry, game_folder)
-        for entry in (extracted_archives or [])
-        if not isinstance(entry, ArchiveExtraction) or entry.success
+    active_scripts = [
+        relative
+        for relative in source_files["rpy"] + source_files["ren_py"]
+        if "/" not in relative
     ]
+    runtime_base = source_path if source_path.is_dir() else game_folder.parent
+    executable = _runtime_executable(runtime_base)
+    launchers = sorted(runtime_base.glob("*.py"))
+
+    preserved = _preserved_fields(config_path)
+    probe = dict(DEFAULT_PROBE)
+    probe.update(preserved.get("probe") or {})
+    profiles = dict(DEFAULT_DETERMINISM_PROFILES)
+    profiles.update(preserved.get("determinism_profiles") or {})
+    render = dict(DEFAULT_RENDER)
+    render.update(preserved.get("render") or {})
 
     config: dict[str, Any] = {
-        **_preserved_fields(config_path),
-        "schema": 1,
-        "game_folder": str(game_folder),
+        "schema": 3,
         "source_game": source_game,
-        "source_path": str(source_path),
-        "rpy_files": source_files["rpy"],
-        "ren_py_files": source_files["ren_py"],
-        "extracted_archives": archive_metadata,
-        "image_categories": image_categories or {},
+        "game_folder": _project_relative(game_folder),
+        "source_path": _project_relative(source_path),
+        "runtime_base": _project_relative(runtime_base),
+        "runtime_executable": (
+            _project_relative(executable) if executable is not None else ""
+        ),
+        "runtime_version": preserved.get("runtime_version", ""),
+        "launcher_name": preserved.get(
+            "launcher_name", launchers[0].name if launchers else ""
+        ),
+        "active_script_set": active_scripts,
+        "probe": probe,
+        "determinism_profiles": profiles,
+        "active_determinism_profile": preserved.get(
+            "active_determinism_profile", "default"
+        ),
+        "render": render,
+        "output_dir": preserved.get(
+            "output_dir", _project_relative(game_folder / "composites")
+        ),
+        "report_dir": preserved.get(
+            "report_dir", _project_relative(game_folder / "composites" / "reports")
+        ),
+        "runtime_manifest_path": preserved.get(
+            "runtime_manifest_path",
+            _project_relative(
+                game_folder / "composites" / "reports" / "runtime_manifest.json"
+            ),
+        ),
+        "declaration_path": preserved.get(
+            "declaration_path",
+            _project_relative(game_folder / "zz_generated_composites.rpy"),
+        ),
+        "report_path": preserved.get(
+            "report_path",
+            _project_relative(
+                game_folder / "composites" / "reports" / "compose_report.json"
+            ),
+        ),
     }
 
     _write_json_atomic(config_path, config)
-    success(f"Created the game configuration: {config_path}")
+    success(f"Created the runtime compose configuration: {config_path}")
     return config_path
 
 

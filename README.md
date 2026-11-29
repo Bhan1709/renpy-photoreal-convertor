@@ -9,9 +9,12 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 - **Decompile** Ren'Py `.rpyc`/`.rpymc` scripts to readable `.rpy` source
 - **Extract** Ren'Py `.rpa`/`.rpi` archive files into directory structures
 - **Cache** game folder relative paths for use by other converter subpackages
-- **Compose** photorealistic composites from game assets and adopt them into live scripts
-- **Apply** composite tags into Ren'Py scripts (with runtime `ConditionSwitch` fallbacks)
-- **Restore** modified `.rpy` files from archives
+- **Introspect** the game inside the bundled Ren'Py runtime: resolve displayables with `_duplicate()`, walk displayable trees, harvest `Show`/`Scene` combinations from `renpy.game.script.all_stmts`, and slice conditions by the variables they actually depend on — no pixel rendering in this phase
+- **Deduplicate** by a hash of `(canvas_size, normalized layer stack)` before any render is attempted
+- **Render** only unique stacks through a deterministic capability router: Tier 1 uses a host NumPy/Pillow compositor (premultiplied/uint blending, integer offsets/crop/alpha/zoom, WebP, `ProcessPoolExecutor`, cache by stack hash); Tier 2 uses a targeted Ren'Py proof renderer for transforms/ATL/matrixcolor/movie/text/Live2D
+- **Adopt** composites through attribute-aware generated `DynamicDisplayable` lookup proxies that fall back to the original displayable, so dynamic `show eileen sad` keeps working
+- **Dry-run** without probing: report cached versus unrendered stacks, write no configured outputs, and touch no live script
+- **Restore** modified `.rpy` and safe `*_ren.py` files through a journaled archive transaction or staged, junction-safe source-tree publication
 - **Integrated** with `mise + uv` project management
 - **Extracted files** preserved alongside `.rpa` files for easier path mapping
 
@@ -111,23 +114,27 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
    mise run compose
    ```
 
-   Compose is the single entry point: it offers clean, compose, clean+compose,
-   review, apply, and restore. Compose scans every script physically present in
-   the game folder; remove unwanted scripts from that folder to drop them from
-   the pass. Restore can be run via the compose CLI: `python -m converter.compose restore` (equivalently
-   choose "Restore original game files (keep composites)" in the interactive menu),
-   which recovers the live game folder from the original source while keeping the
-   generated composites.
+   Compose is an inverted two-phase pipeline. First, an in-Ren'Py probe performs
+   introspection only: it resolves displayables, walks their trees, harvests
+   `Show`/`Scene` combinations, slices conditions, and deduplicates stacks by
+   hash — it renders no pixels. Second, the host-side capability router renders
+   only unique stacks: the NumPy/Pillow compositor handles integer geometry,
+   crop/alpha/zoom, premultiplied/uint blending and WebP output with cached
+   results and parallel workers; a targeted Ren'Py renderer proves the few
+   stacks that need transforms, ATL, matrixcolor, movie, text, or Live2D.
 
-   Advanced (explicit actions / pipeline flags):
+   `compose --dry-run` is probe-free: it reads the existing manifest and reports
+   which unique stacks are cached and which remain unrendered.
+
+   Explicit commands:
 
    ```bash
-   # Skip the menu with an explicit action
-   python -m converter.compose clean
-   python -m converter.compose clean-compose
-   python -m converter.compose review
+   python -m converter.compose compose [--dry-run] [--clean]
+   python -m converter.compose probe
+   python -m converter.compose verify
    python -m converter.compose apply
-   python -m converter.compose restore
+   python -m converter.compose review
+   python -m converter.compose restore [--dry-run]
 
    # Full pipeline: stage → decompile → compose (apply deferred)
    # The source game is not modified; compose uses the config from this run.
@@ -148,7 +155,7 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 ├── .agents/
 │   └── skills/              # git‑commit, context‑map, gh‑attach skill definitions
 ├── src/
-│   ├── agent/               # OpenCode orchestration (top-level `agent` module)
+│   ├── agent/               # OpenCode orchestration (top-level `agent` package)
 │   │   ├── __init__.py
 │   │   ├── __main__.py      # python -m agent <profile>
 │   │   ├── cli.py           # profile launcher, proxy, Ollama/NVIDIA integration
@@ -159,45 +166,41 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 │   │   ├── Modelfiles/      # Ollama Modelfiles (qwen3vl128, qwen3vl64, …)
 │   │   ├── nvidia_proxy.py  # rate‑limit reverse proxy for NVIDIA APIs
 │   │   └── README.md        # agent subpackage documentation
-│   ├── converter/           # Ren'Py conversion toolkit (top-level `converter` module)
+│   ├── cli/                 # Shared CLI presentation and interaction helpers
+│   ├── converter/           # Ren'Py conversion toolkit (top-level `converter` package)
 │   │   ├── __init__.py      # Entry point (main())
 │   │   ├── pipeline.py      # End-to-end staged decompile → compose pipeline
-│   │   ├── config.json      # Decompile-generated GameConfig (src/converter/config.json)
+│   │   ├── config.json      # Decompile-generated GameConfig (schema 3)
 │   │   ├── py.typed
-│   │   ├── utility/         # Shared progress, atomic-write, lock, journal, and manifest-path utilities
+│   │   ├── utility/         # Atomic publication, scoped locks, manifest paths, safe-path rules
 │   │   ├── decompile/       # Ren'Py decompile/extract subpackage
-│   │   │   ├── __init__.py
-│   │   │   ├── decompile.py # Core logic + CLI entry point
 │   │   │   ├── config.py    # write_config, load_config
-│   │   │   ├── constants.py
-│   │   │   ├── discovery.py # find_game_folder, find_game_folders
+│   │   │   ├── discovery.py # Context-local game-folder discovery
 │   │   │   ├── extract.py   # extract_rpa_file
 │   │   │   ├── flow.py      # prepare_game, process_game, process_all_games
-│   │   │   ├── restore.py   # restore_decompile
 │   │   │   ├── scan.py
 │   │   │   ├── staging.py
 │   │   │   └── README.md    # This subpackage documentation
-│   │   ├── compose/         # Compose/review/apply subpackage
-│   │   │   ├── __init__.py
-│   │   │   ├── cli.py       # Command-line entry point
-│   │   │   ├── config.py    # GameConfig + load_config
-│   │   │   ├── composer.py  # Compose pass orchestration
-│   │   │   ├── applier.py   # Apply pass orchestration
-│   │   │   ├── manifest.py  # Per-category manifest read/write
-│   │   │   ├── models.py    # Typed domain models
-│   │   │   ├── parser.py    # Ren'Py script parsing
-│   │   │   ├── resolver.py  # Asset path resolution
-│   │   │   ├── conditions.py
-│   │   │   ├── compositor.py
-│   │   │   ├── character_associator.py
-│   │   │   ├── emitter.py
-│   │   │   ├── record.py
-│   │   │   ├── regexp.py
-│   │   │   └── README.md    # This subpackage documentation
-│   │   └── restore/         # Restore .rpy files from archive.rpa
+│   │   ├── compose/         # Two-phase compose: introspect → route → render → adopt
+│   │   │   ├── cli.py       # compose / probe / verify / apply / review / restore
+│   │   │   ├── config.py    # Strict GameConfig (schema 3, policy `capability`)
+│   │   │   ├── errors.py    # Compose error hierarchy
+│   │   │   ├── models.py    # Immutable domain models
+│   │   │   ├── runtime_probe/   # Disposable workspace + injected Ren'Py introspection probe
+│   │   │   ├── runtime_manifest/ # Strict `renpy-compose-runtime-v2` schema, read/write/validate
+│   │   │   ├── reachability/ # Show/Scene harvesting, condition slicing, stack dedupe
+│   │   │   ├── resolution/   # `_duplicate` resolution and displayable-tree walking
+│   │   │   ├── render/       # Tier 1 host compositor, Tier 2 Ren'Py renderer, hashes
+│   │   │   ├── recipes/      # Canonical stack identity and generated declarations
+│   │   │   ├── compose_pass/ # Introspection/routing/render orchestration and verify
+│   │   │   ├── apply_pass/   # Generated-declaration publication
+│   │   │   ├── manifest/     # Runtime manifest loading
+│   │   │   ├── review/       # Read-only manifest review
+│   │   │   └── README.md     # This subpackage documentation
+│   │   └── restore/         # Journaled archive and staged source-tree restoration
 │   │       ├── __init__.py
 │   │       ├── errors.py
-│   │       └── restore.py   # restore_rpy_files, restore_from_manifest
+│   │       └── restore.py
 │   └── renpy_game/          # User places Ren'Py games here (gitignored except .gitkeep)
 │       ├── CampMourningWood-0.25.0.1-pc/
 │       │   └── game/
@@ -211,10 +214,28 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 
 ## 🔧 Pipeline Overview
 
-1. **Decompile** `.rpyc` files and extract `.rpa` archives using the `src/converter/decompile/` subpackage (writes `src/converter/config.json`)
-2. **Create composites** from different components (backgrounds, GUI, characters, scenes) using the `src/converter/compose/` subpackage
-3. **Adopt composites** into live Ren'Py scripts (rewrite `show`/`scene` statements, emit `ConditionSwitch` wrappers, write `composite_images.rpy`)
-4. **(Optional) Restore** modified `.rpy` files from the archive using the `src/converter/restore/` subpackage
+1. **Decompile** `.rpyc` files and extract `.rpa` archives using the `src/converter/decompile/` subpackage (writes `src/converter/config.json`, schema 3).
+2. **Introspect in the runtime** in `src/converter/compose/`. The injected probe
+   resolves displayables through `_duplicate()`, walks displayable trees into
+   normalized layer stacks, harvests `Show`/`Scene` combinations from
+   `renpy.game.script.all_stmts`, slices conditions by their dependencies, and
+   deduplicates by `(canvas_size, normalized layer stack)` hash. It renders no
+   pixels and emits one strict `renpy-compose-runtime-v2` manifest with probe
+   revision `renpy-runtime-probe-v14`.
+3. **Route and render** unique stacks only. The single `capability` policy
+   selects the deterministic router: Tier 1 composites supported integer
+   geometry, crop/alpha/zoom and premultiplied/uint blends in numpy + Pillow,
+   writes WebP, uses `ProcessPoolExecutor` with configured workers, and caches
+   by stack hash. Tier 2 asks the targeted Ren'Py proof renderer for
+   transforms/ATL, matrixcolor, movie, text, and Live2D. Anything else is
+   reported as an unresolved stack, never guessed.
+4. **Adopt composites** by verifying the manifest and publishing generated
+   attribute-aware `DynamicDisplayable` lookup proxies in
+   `game/zz_generated_composites.rpy` plus an adoption report in one
+   compare-and-swap transaction. The proxies fall back to the original
+   displayable, so dynamic image tags and attributes keep working; live `.rpy`
+   lines are untouched and no `composite_id` is added.
+5. **(Optional) Restore** modified `.rpy` and safe `*_ren.py` files using `src/converter/restore/`: archive members are restored in one journaled compare-and-swap transaction, while source-tree recovery uses staged, junction-safe directory publication.
 
 All stages are config-driven via `src/converter/config.json`; none require a `--game` argument.
 
@@ -222,30 +243,21 @@ All stages are config-driven via `src/converter/config.json`; none require a `--
 
 ### Compose Subpackage (`src/converter/compose/`)
 
-New generalized subpackage for building photoreal composites from Ren'Py game assets:
+The compose subpackage is organized around a strict runtime manifest and a capability router:
 
-- **`GameConfig` / `load_config`** — Game-specific config loaded from decompile-generated `src/converter/config.json`
-- **`Composer.compose()`** — Scans `.rpy` scripts for layeredimage/screen/image declarations, composites referenced PNGs, writes per-category manifests
-- **`Applier.apply()`** — Rewrites `show`/`scene` statements to composite tags, emits runtime `ConditionSwitch` wrappers, declares composites in `composite_images.rpy`
-- **`ManifestWriter`** — Publishes per-category manifests (`manifest_bg.json`, …) + `manifest_index.json` in one locked, journaled transaction with relative category references and per-category SHA-256 digests
-- **`restore_rpy_files()` / `restore_from_manifest()`** — Revert modified `.rpy` files from `archive.rpa` (in `converter/restore`)
+- **`GameConfig` / `load_config`** — strict schema-3 config with the active script set, runtime executable/base, probe limits, the single `capability` policy, output format, workers/cache settings, and output/report paths. Obsolete fields are rejected, not aliased.
+- **`runtime_probe/`** — copies active scripts and required runtime files into a disposable workspace, injects the probe, resolves displayables, walks trees, harvests `Show`/`Scene` statements and condition dependencies, and emits one `renpy-compose-runtime-v2` manifest. No pixels are rendered in this phase.
+- **`runtime_manifest/`** — strict v2 schema, reader, writer, and validator. IDs are stable and content-derived; there are no aliases, split bundles, or optional legacy sections.
+- **`reachability/` / `resolution/`** — `Show`/`Scene` harvesting from `renpy.game.script.all_stmts`, condition dependency slicing, `_duplicate` resolution, displayable-tree walking, and deduplication by `(canvas_size, normalized layer stack)` hash.
+- **`render/` / `recipes/`** — deterministic capability routing, the Tier 1 numpy/Pillow compositor (premultiplied/uint blending, integer offsets/crop/alpha/zoom, WebP, `ProcessPoolExecutor`, stack-hash cache), the Tier 2 targeted Ren'Py proof renderer, hashes, and canonical stack identity.
+- **`Composer.compose()`** — runs introspection, routing, rendering, and publication. `--dry-run` performs no probe and writes no configured outputs; it reports cached versus unrendered unique stacks.
+- **`Applier.apply()`** — verifies the manifest, then publishes attribute-aware generated `DynamicDisplayable` lookup proxies and an adoption report in one compare-and-swap transaction. Proxies fall back to the original displayable; live `.rpy` lines are untouched.
+- **`review/` / `restore/`** — read-only manifest review and sibling game-folder restoration that keeps generated composites.
 
-The manifest bundle uses a report-directory-wide cross-process lock and one
-report-scoped durable rollback journal shared by every index in that report
-directory. A report-scoped owner registry authenticates the index that owns a
-pending journal, so metadata alone cannot authorize recovery writes. The hidden
-journal and owner-registry filenames are reserved, including resolved path
-aliases, and cannot be configured as an index or registered owner. Versioned
-indexes require the category digests
-stored in `manifest_index.json`; consumers verify them before reading category
-data, so an interrupted publication is
-detected and recovered instead of being treated as a valid mixed snapshot.
-Interactive review decisions publish their category, character, pending-review,
-and index changes as one transaction; rejected assets and records are finalized
-only after that commit succeeds. Manifest-, archive-, and pending-state-derived
-live paths are containment-checked before they can read, replace, move, or
-delete files, and generated-image references cannot target report/rejection
-files.
+Publication rejects a third-party change observed by its expected-content
+checks. Filesystem replacement is not a cross-platform compare-and-swap
+primitive, so an uncooperating writer can still mutate a target in the final
+interval between the last check and `os.replace`.
 
 See `src/converter/compose/README.md` for full documentation.
 
@@ -254,7 +266,7 @@ See `src/converter/compose/README.md` for full documentation.
 New subpackage for handling Ren'Py script decompilation and RPA archive extraction:
 
 - **`find_game_folder()`** - Locates the first `\game` folder under `src\renpy_game\`; `find_game_folders()` is a backward-compatible single-game wrapper
-- **`get_game_folder_rel_path()` / `set_game_folder_rel_path()`** - Reusable path caching for other subpackages
+- **`get_game_folder_rel_path()` / `set_game_folder_rel_path()`** - Context-local path caching for other subpackages
 - **`decompile_rpyc_files()` / `decompile_rpyc_file()`** - Decompile `.rpyc`/`.rpymc` scripts using rpa-toolkit
 - **`extract_rpa_file()`** - Extract `.rpa` archives into a directory alongside the archive, preserving relative path structure
 - **`prepare_game()`** - Canonical workflow: stage → extract → decompile → scan → write config, without modifying the source game
@@ -308,7 +320,7 @@ extract_rpa_file(Path("src/renpy_game/my_game/archive.rpa"))
 ```python
 from converter.decompile import get_game_folder_rel_path, prepare_game
 
-result = prepare_game()  # Stages the game and caches the staged path
+result = prepare_game()  # Stages the game and caches the path in this context
 cached = get_game_folder_rel_path()
 if cached:
     game_dir = f"src/{cached}"
@@ -324,11 +336,11 @@ from converter.compose.apply_pass import Applier
 
 config = load_config("src/converter/config.json")
 
-# 1. Compose → manifest + PNGs (the compose pass publishes the manifest)
+# 1. Compose → introspect, route, render unique stacks, publish WebP + v2 manifest
 manifest = Composer(config).compose(dry_run=False)
 
-# 2. Apply → adopt composites into live scripts
-manifest, report = Applier(config).apply()
+# 2. Apply → publish generated lookup proxies (live scripts are not edited)
+result = Applier(config).apply()
 ```
 
 ## Testing
@@ -339,14 +351,21 @@ Run the automated suite with:
 mise run test
 ```
 
-CI runs the same pytest suite together with Ruff and mypy. The current tests
-cover decompile/config/pipeline boundaries; native rendering, review, apply,
-and restore remain follow-up integration-test work.
+CI runs the same pytest suite together with Ruff and mypy. Tests cover the
+strict v2 manifest schema and validation, config parsing, the compose contract
+(stack dedupe, capability routing, host compositing, generated declarations,
+apply), decompile/config flow, path safety, atomic publication, transactional
+restore, CLI behavior, and operation-scoped module-state guards. Tests use
+strict manifest fixtures and mocked boundaries; **no real Ren'Py runtime is
+available in CI**, so there is no bootable end-to-end probe/render fixture.
+Tests must not read or write `src/renpy_game/`.
 
 ## 🚧 Roadmap
 
 - [x] **Add decompilation utilities** for `.rpyc`/`.rpa` extraction ✅
 - [x] **Add compose/apply subpackage** for photoreal composites ✅
+- [x] **Invert compose into runtime introspection + capability-based rendering** ✅
+- [ ] Add a synthetic Ren'Py runtime fixture so Tier 2 rendering can be exercised in CI
 - [ ] Integrate ComfyUI local API driver
 - [ ] Provide example workflow JSON for ComfyUI
 - [ ] Expand Modelfiles for additional context sizes and models

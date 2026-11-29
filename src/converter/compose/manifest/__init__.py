@@ -1,30 +1,27 @@
-"""Manifest read/write for the compose pass.
+"""Runtime manifest access for compose and its consumers.
 
-Public API
-----------
-
-    from converter.compose.manifest import ManifestWriter, KNOWN_FAMILIES
-    from converter.compose.manifest import CHARACTERS_FILE
+There is no split category bundle, legacy index, or pending-review DTO.  The
+runtime manifest is read and written atomically as a single strict JSON object.
 """
 
 from __future__ import annotations
 
-from .writer import (
-    CHARACTERS_FILE,
-    KNOWN_FAMILIES,
-    ManifestWriter,
-    _load_characters,
-    _save_characters,
-    _seed_characters,
-    resolve_category_manifest_paths,
+from ..runtime_manifest import (
+    MANIFEST_SCHEMA,
+    RuntimeManifest,
+    load_runtime_manifest,
+    write_runtime_manifest,
+)
+from ..runtime_manifest.validate import (
+    validate_runtime_manifest,
+    validate_runtime_manifest_payload,
 )
 
 __all__ = [
-    "CHARACTERS_FILE",
-    "KNOWN_FAMILIES",
-    "ManifestWriter",
-    "_load_characters",
-    "_save_characters",
-    "_seed_characters",
-    "resolve_category_manifest_paths",
+    "MANIFEST_SCHEMA",
+    "RuntimeManifest",
+    "load_runtime_manifest",
+    "validate_runtime_manifest",
+    "validate_runtime_manifest_payload",
+    "write_runtime_manifest",
 ]

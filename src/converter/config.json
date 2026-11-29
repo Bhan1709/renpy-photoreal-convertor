@@ -1,37 +1,13 @@
 {
-  "compose_modes": [
-    "cfg",
-    "conditions"
-  ],
-  "native_max_total_states": 100000,
-  "native_max_total_variants": 250000,
-  "native_persistent_worker": true,
-  "native_cache_enabled": true,
-  "schema": 1,
-  "game_folder": "src\\renpy_game\\game",
+  "schema": 3,
   "source_game": "CampMourningWood-0.25.0.1-pc",
-  "source_path": "src\\renpy_game\\CampMourningWood-0.25.0.1-pc",
-  "rpy_files": [
-    "archive/cabins.rpy",
-    "archive/camp.rpy",
-    "archive/characters.rpy",
-    "archive/deniseEvents.rpy",
-    "archive/dnd.rpy",
-    "archive/eventReplays.rpy",
-    "archive/gui.rpy",
-    "archive/intro.rpy",
-    "archive/lauraSocial.rpy",
-    "archive/nightCycle.rpy",
-    "archive/options.rpy",
-    "archive/patReward.rpy",
-    "archive/quests.rpy",
-    "archive/screens.rpy",
-    "archive/script.rpy",
-    "archive/social.rpy",
-    "archive/socialHazel.rpy",
-    "archive/socialJane.rpy",
-    "archive/work.rpy",
-    "archive/xxx.rpy",
+  "game_folder": "src/renpy_game/game",
+  "source_path": "src/renpy_game/CampMourningWood-0.25.0.1-pc",
+  "runtime_base": "src/renpy_game/CampMourningWood-0.25.0.1-pc",
+  "runtime_executable": "src/renpy_game/CampMourningWood-0.25.0.1-pc/lib/py3-windows-x86_64/python.exe",
+  "runtime_version": "8.3.2",
+  "launcher_name": "CampMourningWood.py",
+  "active_script_set": [
     "cabins.rpy",
     "camp.rpy",
     "characters.rpy",
@@ -53,20 +29,44 @@
     "work.rpy",
     "xxx.rpy"
   ],
-  "ren_py_files": [],
-  "extracted_archives": [
-    {
-      "archive": "archive.rpa",
-      "extracted_folder": "archive"
+  "probe": {
+    "timeout_seconds": 14400.0,
+    "max_usages": 40000,
+    "max_candidates": 12000,
+    "max_output_bytes": 536870912,
+    "workspace_root": null
+  },
+  "determinism_profiles": {
+    "default": {
+      "seed": 1,
+      "language": "english",
+      "platform": "windows",
+      "variant": null,
+      "input_responses": [],
+      "menu_choices": [],
+      "persistent": {},
+      "label_entries": []
     }
-  ],
-  "image_categories": {
-    "classification_method": "folder_based",
-    "image_categories": {
-      "bg": "archive/bgs",
-      "char": "archive/chars",
-      "gui": "archive/gui",
-      "scene": "archive/xxx"
+  },
+  "active_determinism_profile": "default",
+  "render": {
+    "policy": "capability",
+    "cache_enabled": true,
+    "workers": 4,
+    "output_format": "webp",
+    "blend_policy": "premultiplied",
+    "strict_proofs": true,
+    "cache_dir": "src/renpy_game/game/composites/cache",
+    "scope": {
+      "include_layered": true,
+      "background_prefixes": [
+        "bgs/"
+      ]
     }
-  }
+  },
+  "output_dir": "src/renpy_game/game/composites",
+  "report_dir": "src/renpy_game/game/composites/reports",
+  "runtime_manifest_path": "src/renpy_game/game/composites/reports/runtime_manifest.json",
+  "declaration_path": "src/renpy_game/game/zz_generated_composites.rpy",
+  "report_path": "src/renpy_game/game/composites/reports/compose_report.json"
 }
