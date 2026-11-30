@@ -15,6 +15,7 @@ from ..render.guards import normalize_source_path
 from ..render.hashes import memoized_sha256_file, sha256_bytes
 from ..runtime_manifest.schema import RecipeRecord, RuntimeManifest, canonical_hash
 from ..runtime_manifest.validate import validate_runtime_manifest
+from .validation_receipt import probe_inputs_fingerprint, receipt_is_current
 
 
 def _resolve_asset(root: Path, relative: str) -> Path | None:
@@ -268,6 +269,19 @@ def verify_runtime_manifest(
         diagnostics.append(
             "manifest validation mode does not match the configured mode"
         )
+
+    receipt = manifest.guards.get("condition_switch_validation")
+    if isinstance(receipt, Mapping):
+        accepted = receipt.get("accepted") is True
+        current = receipt_is_current(receipt, probe_inputs_fingerprint(config))
+        checks["validation_receipt"] = not accepted or current
+        if accepted and not current:
+            diagnostics.append(
+                "accepted condition switch validation receipt is stale or incomplete"
+            )
+    else:
+        checks["validation_receipt"] = False
+        diagnostics.append("manifest has no condition switch validation receipt")
 
     identity_mismatches = [
         recipe.recipe_id

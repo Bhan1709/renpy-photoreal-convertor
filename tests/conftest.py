@@ -127,6 +127,15 @@ def _manifest(
         guards={
             "renderer_policy": "capability",
             "validation_mode": "validate",
+            "condition_switch_validation": {
+                "accepted": False,
+                "validation_mode": "validate",
+                "probe_inputs_fingerprint": digest(b"probe-inputs"),
+                "validated_stack_hashes": (),
+                "proof_backed_host_matches": 0,
+                "mismatches": 0,
+                "outcomes": {},
+            },
         },
         images=(
             ImageDefinition(

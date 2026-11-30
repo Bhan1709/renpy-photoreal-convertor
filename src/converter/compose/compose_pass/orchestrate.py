@@ -25,7 +25,6 @@ from ...utility.atomic import (
     AtomicWriteError,
     atomic_write_bytes_files,
     atomic_write_json,
-    json_payload_digest,
 )
 from ...utility.immutability import JsonValue, thaw_json
 from ..character_manifest import build_character_manifest, write_character_manifest
@@ -46,6 +45,11 @@ from ..render.pillow import render_pillow
 from ..render.renpy_renderer import render_renpy, validate_runtime_proof
 from ..runtime_manifest.schema import CandidateRecord, RecipeRecord, RuntimeManifest
 from ..runtime_probe import PROBE_PROGRESS_TOTAL, ProbeRequest, run_probe
+from .validation_receipt import (
+    build_validation_receipt,
+    previous_validation_receipt,
+    probe_inputs_fingerprint,
+)
 from .verify import verify_runtime_manifest
 
 ComposeProgress = Callable[[str, int, int], None]
@@ -149,6 +153,13 @@ class Composer:
                 self.config.game_root,
             ),
         )
+        fingerprint = probe_inputs_fingerprint(self.config)
+        previous = _load_previous_manifest(paths["manifest_path"]) if publish else None
+        request = replace(
+            request,
+            validation_fingerprint=fingerprint,
+            validation_receipt=previous_validation_receipt(previous, fingerprint),
+        )
         return run_probe(request, progress=progress)
 
     def _proof_directory(self) -> Path:
@@ -175,6 +186,7 @@ class Composer:
             if progress is not None:
                 progress(stage, completed, total)
 
+        paths = self.config.resolved_paths()
         run_started = time.monotonic()
         report("clean", 0, 1)
         clean_started = time.monotonic()
@@ -243,6 +255,19 @@ class Composer:
             rewrites=published_rewrites,
             diagnostics=published.diagnostics + tuple(diagnostics),
         )
+        fingerprint = probe_inputs_fingerprint(self.config)
+        receipt = build_validation_receipt(
+            render_outcomes,
+            self.config,
+            fingerprint,
+            previous_validation_receipt(
+                _load_previous_manifest(paths["manifest_path"]), fingerprint
+            ),
+        )
+        completed = replace(
+            completed,
+            guards={**completed.guards, "condition_switch_validation": receipt},
+        )
 
         report("verify", 0, 1)
         verify_started = time.monotonic()
@@ -270,7 +295,6 @@ class Composer:
 
         report("publish", 0, 1)
         publish_started = time.monotonic()
-        paths = self.config.resolved_paths()
         paths["manifest_path"].parent.mkdir(parents=True, exist_ok=True)
         paths["character_manifest_path"].parent.mkdir(parents=True, exist_ok=True)
         paths["report_dir"].mkdir(parents=True, exist_ok=True)
@@ -750,16 +774,6 @@ class Composer:
                 "proof_mismatches",
             )
         }
-        condition_switch_outcomes = {
-            key: _json_int(outcomes[key])
-            for key in (
-                "condition_switch_proof_backed_host_matches",
-                "condition_switch_host_only_renders",
-                "condition_switch_renpy_proof_transcodes",
-                "condition_switch_unresolved",
-                "condition_switch_proof_mismatches",
-            )
-        }
         return {
             "runtime": {
                 "version": manifest.runtime.version,
@@ -791,21 +805,11 @@ class Composer:
                 "validation_mode": self.config.validation_mode,
                 "outcomes": validation_outcomes,
             },
-            "condition_switch_validation": {
-                "accepted": False,
-                "validation_mode": self.config.validation_mode,
-                "probe_inputs_fingerprint": _validation_fingerprint(manifest),
-                "validated_stack_hashes": _json_string_tuple(
-                    outcomes["condition_switch_validated_stacks"]
-                ),
-                "proof_backed_host_matches": _json_int(
-                    outcomes["condition_switch_proof_backed_host_matches"]
-                ),
-                "mismatches": _json_int(
-                    outcomes["condition_switch_proof_mismatches"]
-                ),
-                "outcomes": condition_switch_outcomes,
-            },
+            "condition_switch_validation": dict(
+                cast(Mapping[str, JsonValue], manifest.guards.get(
+                    "condition_switch_validation", {}
+                ))
+            ),
             "diagnostics": tuple(manifest.diagnostics),
             "verification": dict(verification),
             "declaration_path": str(self.config.resolved_paths()["declaration_path"]),
@@ -884,29 +888,6 @@ def _new_render_outcomes() -> dict[str, JsonValue]:
         "condition_switch_proof_mismatches": 0,
         "condition_switch_validated_stacks": (),
     }
-
-
-def _validation_fingerprint(manifest: RuntimeManifest) -> str:
-    """Return the proof-receipt fingerprint for the current manifest bindings.
-
-    Phase 4 expands this into the full probe-validity input class.  Phase 1a
-    already binds validation mode, determinism, scripts, runtime hashes, and
-    the render guards so a validation receipt cannot be replayed under a
-    different routing policy.
-    """
-
-    payload: dict[str, JsonValue] = {
-        "determinism": dict(manifest.determinism),
-        "runtime_hashes": dict(manifest.runtime.runtime_hashes),
-        "script_hashes": dict(manifest.game.script_hashes),
-        "renderer_policy": manifest.guards.get("renderer_policy", "capability"),
-        "strict_proofs": manifest.guards.get("strict_proofs", True),
-        "validation_mode": manifest.determinism.get(
-            "validation_mode",
-            manifest.guards.get("validation_mode", "validate"),
-        ),
-    }
-    return json_payload_digest(cast(dict[str, Any], thaw_json(payload)))
 
 
 def _decoded_hash_bytes(payload: bytes) -> str:
@@ -1165,6 +1146,17 @@ def _renpy_proof_artifact(recipe: RecipeRecord, config: GameConfig) -> Path | No
             f"recipe {recipe.recipe_id} proof artifact escapes the game folder: {raw}"
         ) from exc
     return candidate
+
+
+def _load_previous_manifest(path: Path) -> RuntimeManifest | None:
+    """Load the prior manifest when it is present and structurally usable."""
+
+    if not path.is_file():
+        return None
+    try:
+        return load_runtime_manifest(path)
+    except (OSError, ValueError, TypeError, ComposeError):
+        return None
 
 
 def _proof_directory(config: GameConfig) -> Path:

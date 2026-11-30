@@ -55,6 +55,8 @@ class ProbeRequest:
     strict_proofs: bool = True
     renderer_policy: str = "capability"
     validation_mode: str = "validate"
+    validation_receipt: Mapping[str, JsonValue] = field(default_factory=dict)
+    validation_fingerprint: str = ""
     scope: Mapping[str, JsonValue] = field(default_factory=dict)
     character_map: Mapping[str, JsonValue] = field(default_factory=dict)
     harvest_ast_usages: bool = True
@@ -81,6 +83,9 @@ class ProbeRequest:
         object.__setattr__(self, "determinism", _freeze_json_mapping(self.determinism))
         object.__setattr__(self, "guards", _freeze_json_mapping(self.guards))
         object.__setattr__(self, "profile", _freeze_json_mapping(self.profile))
+        object.__setattr__(
+            self, "validation_receipt", _freeze_json_mapping(self.validation_receipt)
+        )
         object.__setattr__(
             self, "source_bindings", _freeze_string_mapping(self.source_bindings)
         )
@@ -130,6 +135,8 @@ class ProbeRequest:
             "strict_proofs": self.strict_proofs,
             "renderer_policy": self.renderer_policy,
             "validation_mode": self.validation_mode,
+            "validation_receipt": thaw_json(self.validation_receipt),
+            "validation_fingerprint": self.validation_fingerprint,
             "scope": thaw_json(self.scope),
             "character_map": thaw_json(self.character_map),
             "harvest_ast_usages": self.harvest_ast_usages,
