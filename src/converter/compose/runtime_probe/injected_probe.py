@@ -65,6 +65,7 @@ _RENDERER_POLICY = "capability"
 _VALIDATION_MODE = "validate"
 _VALIDATION_RECEIPT = {}  # type: dict[str, object]
 _VALIDATION_FINGERPRINT = ""
+_PROBE_INPUTS = {}  # type: dict[str, object]
 _VALIDATION_RECEIPT_KEYS = frozenset(
     (
         "accepted",
@@ -4538,6 +4539,7 @@ def _build_manifest():
         }
     guards["condition_switch_validation"] = receipt
     return {
+        "probe_inputs": dict(_PROBE_INPUTS),
         "runtime": {
             "version": str(getattr(renpy, "version", "unknown")),
             "executable": str(
@@ -4681,6 +4683,7 @@ def main():
     global _VALIDATION_MODE
     global _VALIDATION_RECEIPT
     global _VALIDATION_FINGERPRINT
+    global _PROBE_INPUTS
     global _MAX_USAGES
     global _MAX_CANDIDATES
     global _SCOPE
@@ -4714,6 +4717,10 @@ def main():
         dict(supplied_receipt) if isinstance(supplied_receipt, dict) else {}
     )
     _VALIDATION_FINGERPRINT = str(_REQUEST.get("validation_fingerprint") or "")
+    supplied_probe_inputs = _REQUEST.get("probe_inputs") or {}
+    _PROBE_INPUTS = (
+        dict(supplied_probe_inputs) if isinstance(supplied_probe_inputs, dict) else {}
+    )
     _reset_validation_outcomes()
     _MAX_USAGES = int(_REQUEST.get("max_usages", MAX_USAGES))
     _MAX_CANDIDATES = int(_REQUEST.get("max_candidates", MAX_CANDIDATES))

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import time
 from collections.abc import Callable, Mapping
@@ -44,12 +45,18 @@ from ..render.hashes import decoded_alpha_canonical_hash, decoded_pixel_hash
 from ..render.pillow import render_pillow
 from ..render.pygame_blend import BLEND_PIPELINE_VERSION
 from ..render.renpy_renderer import render_renpy, validate_runtime_proof
-from ..runtime_manifest.schema import CandidateRecord, RecipeRecord, RuntimeManifest
+from ..runtime_manifest.schema import (
+    CandidateRecord,
+    RecipeRecord,
+    RuntimeManifest,
+    canonical_hash,
+)
 from ..runtime_probe import PROBE_PROGRESS_TOTAL, ProbeRequest, run_probe
 from .validation_receipt import (
     build_validation_receipt,
+    manifest_probe_inputs,
     previous_validation_receipt,
-    probe_inputs_fingerprint,
+    probe_inputs_fingerprint_from_contract,
 )
 from .verify import verify_runtime_manifest
 
@@ -105,6 +112,7 @@ class Composer:
         *,
         publish: bool = True,
         progress: ComposeProgress | None = None,
+        probe_inputs: Mapping[str, JsonValue] | None = None,
     ) -> RuntimeManifest:
         """Run one authoritative runtime probe driven by real script states."""
         paths = self.config.resolved_paths()
@@ -114,6 +122,11 @@ class Composer:
         # them here would flood the bounded runtime proof pass.
         candidates: tuple[CandidateRecord, ...] = ()
         proof_dir: Path | None = None
+        contract = (
+            manifest_probe_inputs(self.config)
+            if probe_inputs is None
+            else dict(probe_inputs)
+        )
         if publish:
             # The runtime's own bytes are the ground truth for a composite,
             # so the probe writes them into the real game folder and the
@@ -141,6 +154,7 @@ class Composer:
             strict_proofs=self.config.strict_proofs,
             renderer_policy=self.config.renderer_policy,
             validation_mode=self.config.validation_mode,
+            probe_inputs=contract,
             scope={
                 "include_layered": self.config.render_scope.include_layered,
                 "background_prefixes": tuple(
@@ -154,7 +168,7 @@ class Composer:
                 self.config.game_root,
             ),
         )
-        fingerprint = probe_inputs_fingerprint(self.config)
+        fingerprint = probe_inputs_fingerprint_from_contract(contract)
         previous = _load_previous_manifest(paths["manifest_path"]) if publish else None
         request = replace(
             request,
@@ -167,6 +181,35 @@ class Composer:
         """Return the directory that holds the runtime proof artifacts."""
 
         return _proof_directory(self.config)
+
+    def _reusable_manifest(
+        self,
+        probe_inputs: Mapping[str, JsonValue],
+    ) -> RuntimeManifest | None:
+        """Return a verified prior manifest when both input sets are unchanged.
+
+        Probe validity and mutable asset bytes are separate contract fields.
+        Reuse requires both to match, so an asset edit can never leave a
+        rewritten manifest pointing at proofs captured from the old bytes.
+        """
+
+        previous = _load_previous_manifest(
+            self.config.resolved_paths()["manifest_path"]
+        )
+        if previous is None:
+            return None
+        if dict(previous.probe_inputs) != dict(probe_inputs):
+            return None
+        if not any(
+            recipe.renderer in {"pillow", "renpy"} and recipe.declaration_name
+            for recipe in previous.recipes
+        ):
+            return None
+        if not verify_runtime_manifest(
+            previous, self.config, expected_probe_inputs=probe_inputs
+        ).ok:
+            return None
+        return previous
 
     def compose(
         self,
@@ -208,11 +251,20 @@ class Composer:
             report("plan", 1, 1)
             return plan
 
+        probe_inputs = manifest_probe_inputs(self.config)
+        reusable = self._reusable_manifest(probe_inputs)
         report("probe", 0, PROBE_PROGRESS_TOTAL)
         _print_stage_start("probe")
         probe_started = time.monotonic()
-        manifest = self.probe(publish=True, progress=progress)
-        _print_elapsed("probe", probe_started)
+        probe_reused = reusable is not None
+        if reusable is not None:
+            manifest = reusable
+            _print_elapsed("probe (reused)", probe_started)
+        else:
+            manifest = self.probe(
+                publish=True, progress=progress, probe_inputs=probe_inputs
+            )
+            _print_elapsed("probe", probe_started)
         report("probe", PROBE_PROGRESS_TOTAL, PROBE_PROGRESS_TOTAL)
 
         report("recipes", 0, 1)
@@ -256,7 +308,7 @@ class Composer:
             rewrites=published_rewrites,
             diagnostics=published.diagnostics + tuple(diagnostics),
         )
-        fingerprint = probe_inputs_fingerprint(self.config)
+        fingerprint = probe_inputs_fingerprint_from_contract(probe_inputs)
         receipt = build_validation_receipt(
             render_outcomes,
             self.config,
@@ -267,12 +319,15 @@ class Composer:
         )
         completed = replace(
             completed,
+            probe_inputs=probe_inputs,
             guards={**completed.guards, "condition_switch_validation": receipt},
         )
 
         report("verify", 0, 1)
         verify_started = time.monotonic()
-        result = verify_runtime_manifest(completed, self.config)
+        result = verify_runtime_manifest(
+            completed, self.config, expected_probe_inputs=probe_inputs
+        )
         if not result.ok:
             raise ComposeError(
                 "compose verification failed before publication:\n"
@@ -285,12 +340,23 @@ class Composer:
         _print_stage_start("prune")
         prune_started = time.monotonic()
         pruned, pruned_bytes = prune_stale_proof_artifacts(self.config, completed)
+        cache_pruned, cache_pruned_bytes = prune_stale_render_cache(
+            self.config, completed
+        )
         _print_elapsed("prune", prune_started)
+        extra_diagnostics = []
         if pruned:
+            extra_diagnostics.append(
+                f"pruned_stale_proofs:{pruned}:{pruned_bytes}"
+            )
+        if cache_pruned:
+            extra_diagnostics.append(
+                f"pruned_stale_render_cache:{cache_pruned}:{cache_pruned_bytes}"
+            )
+        if extra_diagnostics:
             completed = replace(
                 completed,
-                diagnostics=completed.diagnostics
-                + (f"pruned_stale_proofs:{pruned}:{pruned_bytes}",),
+                diagnostics=completed.diagnostics + tuple(extra_diagnostics),
             )
         report("prune", 1, 1)
 
@@ -304,7 +370,10 @@ class Composer:
             paths["character_manifest_path"], build_character_manifest(completed)
         )
         compose_report = self._build_report(
-            completed, result.to_dict(), render_outcomes
+            completed,
+            result.to_dict(),
+            render_outcomes,
+            probe_reused=probe_reused,
         )
         atomic_write_json(
             paths["report_path"], cast(dict[str, Any], thaw_json(compose_report))
@@ -769,6 +838,8 @@ class Composer:
         manifest: RuntimeManifest,
         verification: Mapping[str, JsonValue],
         render_outcomes: Mapping[str, JsonValue] | None = None,
+        *,
+        probe_reused: bool = False,
     ) -> dict[str, JsonValue]:
         """Build the non-authoritative compose report."""
         declaration = generated_declaration_text(manifest)
@@ -823,6 +894,8 @@ class Composer:
                 "version": manifest.runtime.version,
                 "executable": manifest.runtime.executable,
             },
+            "probe_reused": probe_reused,
+            "probe_inputs": dict(manifest.probe_inputs),
             "counts": {
                 "images": len(manifest.images),
                 "screens": len(manifest.screens),
@@ -1085,11 +1158,11 @@ def _recipe_cache_path(
 ) -> Path | None:
     """Return the content-addressed cache path for one rendered recipe.
 
-    Tier 1 keys on the resolved stack hash plus the host blend contract
-    version; Tier 2 keys on the byte hash of the runtime proof.  A compositor
-    change must not reuse pixels rendered by the previous arithmetic, even
-    when the resolved stack hash is unchanged.  Keeping the namespaces
-    separate prevents a stack hash from colliding with a Tier 2 proof hash.
+    Tier 1 keys on the resolved stack hash, the source-byte hashes, and the
+    host blend contract version; Tier 2 keys on the byte hash of the runtime
+    proof.  A compositor or asset change must not reuse pixels rendered from
+    different inputs.  Keeping the namespaces separate prevents a stack hash
+    from colliding with a Tier 2 proof hash.
     """
 
     if recipe.renderer == "renpy":
@@ -1098,9 +1171,15 @@ def _recipe_cache_path(
             return cache_dir / "renpy" / f"{digest}{suffix}"
         return None
     if _is_digest(recipe.stack_hash):
+        source_key = canonical_hash(
+            {"source_hashes": tuple(sorted(recipe.source_hashes.items()))}
+        )
         return (
             cache_dir
-            / f"{recipe.stack_hash}-blend{BLEND_PIPELINE_VERSION}{suffix}"
+            / (
+                f"{recipe.stack_hash}-{source_key}-"
+                f"blend{BLEND_PIPELINE_VERSION}{suffix}"
+            )
         )
     return None
 
@@ -1278,6 +1357,79 @@ def prune_stale_proof_artifacts(
     return removed, removed_bytes
 
 
+_TIER1_CACHE_STEM = re.compile(
+    r"^[0-9a-f]{64}-[0-9a-f]{64}-blend[0-9]+$"
+)
+_TIER2_CACHE_STEM = re.compile(r"^[0-9a-f]{64}$")
+
+
+def prune_stale_render_cache(
+    config: GameConfig,
+    manifest: RuntimeManifest,
+) -> tuple[int, int]:
+    """Delete render-cache artifacts no longer named by ``manifest``.
+
+    Both tiers are content-addressed, so unreferenced artifacts are safe to
+    remove across manifests.  Only regular files with the current tier naming
+    convention are eligible; link-like entries, journals, foreign files, and
+    anything outside the game folder are skipped.  The returned pair is
+    ``(files removed, bytes removed)``.
+    """
+
+    root = config.game_root.resolve()
+    cache = config.resolved_paths()["cache_dir"].resolve()
+    if not cache.is_dir():
+        return 0, 0
+    if cache == root or not cache.is_relative_to(root):
+        raise ComposeError(
+            f"refusing to prune render cache outside the game folder: {cache}"
+        )
+
+    suffix = ".webp" if config.output_format == "webp" else ".png"
+    referenced: set[Path] = set()
+    for recipe in manifest.recipes:
+        path = _recipe_cache_path(recipe, cache, suffix)
+        if path is not None:
+            referenced.add(path)
+
+    def link_like(path: Path) -> bool:
+        return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+
+    removed = 0
+    removed_bytes = 0
+    tier2_dir = cache / "renpy"
+    for current, dirnames, filenames in os.walk(cache, followlinks=False):
+        current_path = Path(current)
+        dirnames[:] = [
+            name for name in dirnames if not link_like(current_path / name)
+        ]
+        for name in filenames:
+            candidate = current_path / name
+            try:
+                if candidate.suffix != suffix or link_like(candidate):
+                    continue
+                if not candidate.is_file():
+                    continue
+                resolved = candidate.resolve()
+                if resolved in referenced or not resolved.is_relative_to(cache):
+                    continue
+                if current_path == cache:
+                    valid_name = _TIER1_CACHE_STEM.fullmatch(candidate.stem) is not None
+                elif current_path == tier2_dir:
+                    valid_name = _TIER2_CACHE_STEM.fullmatch(candidate.stem) is not None
+                else:
+                    continue
+                if not valid_name:
+                    continue
+                size = candidate.stat().st_size
+                candidate.unlink()
+            except (OSError, ValueError):
+                continue
+            removed += 1
+            removed_bytes += size
+    return removed, removed_bytes
+
+
 def _remove_generated_path(path: Path) -> None:
     """Remove one generated file, symlink, or directory tree."""
 
@@ -1365,6 +1517,7 @@ __all__ = [
     "clean_generated_output_dir",
     "clean_render_cache",
     "prune_stale_proof_artifacts",
+    "prune_stale_render_cache",
     "verify_runtime_manifest",
     "write_json_report",
 ]

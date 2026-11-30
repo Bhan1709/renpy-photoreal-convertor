@@ -31,11 +31,15 @@ from converter.compose.compose_pass.orchestrate import (
     clean_generated_output_dir,
     clean_render_cache,
     prune_stale_proof_artifacts,
+    prune_stale_render_cache,
 )
 from converter.compose.compose_pass.validation_receipt import (
+    asset_inputs_fingerprint,
     build_validation_receipt,
+    manifest_probe_inputs,
     previous_validation_receipt,
     probe_inputs_fingerprint,
+    probe_validity_fingerprint,
     receipt_is_current,
 )
 from converter.compose.compose_pass.verify import verify_runtime_manifest
@@ -84,6 +88,7 @@ from converter.compose.runtime_manifest.schema import (
     RecipeRecord,
     RuntimeManifest,
     UsageRecord,
+    canonical_hash,
 )
 from converter.compose.runtime_manifest.validate import validate_runtime_manifest
 from converter.compose.runtime_probe import PROBE_PROGRESS_TOTAL, ProbeRequest
@@ -1457,10 +1462,20 @@ def test_tier_one_render_cache_includes_blend_contract_version(
     )
 
     path = _recipe_cache_path(recipe, Path("cache"), ".webp")
+    source_key = canonical_hash(
+        {"source_hashes": tuple(sorted(recipe.source_hashes.items()))}
+    )
 
     assert path == (
-        Path("cache") / f"{stack_hash}-blend{BLEND_PIPELINE_VERSION}.webp"
+        Path("cache")
+        / f"{stack_hash}-{source_key}-blend{BLEND_PIPELINE_VERSION}.webp"
     )
+
+    changed_asset = replace(
+        recipe,
+        source_hashes={"chars/base.png": "cd" * 32},
+    )
+    assert _recipe_cache_path(changed_asset, Path("cache"), ".webp") != path
 
     monkeypatch.setattr(
         compose_orchestrate,
@@ -1648,6 +1663,7 @@ def test_compose_publishes_rendered_webp_and_manifest(
         *,
         publish: bool = True,
         progress: Callable[[str, int, int], None] | None = None,
+        probe_inputs: dict[str, object] | None = None,
     ) -> RuntimeManifest:
         assert publish is True
         assert progress is not None
@@ -1687,6 +1703,119 @@ def test_compose_publishes_rendered_webp_and_manifest(
     assert paths["character_manifest_path"].is_file()
     assert paths["report_path"].is_file()
     assert not paths["declaration_path"].exists()
+
+
+def test_compose_reuses_a_verified_manifest_when_inputs_are_unchanged(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def fake_probe(
+        _self: Composer,
+        *,
+        publish: bool = True,
+        progress: Callable[[str, int, int], None] | None = None,
+        probe_inputs: dict[str, object] | None = None,
+    ) -> RuntimeManifest:
+        nonlocal calls
+        calls += 1
+        if progress is not None:
+            progress("probe", 50, PROBE_PROGRESS_TOTAL)
+        return runtime_manifest
+
+    monkeypatch.setattr(Composer, "probe", fake_probe)
+    first = Composer(runtime_config).compose()
+    assert calls == 1
+    assert isinstance(first, RuntimeManifest)
+
+    def fail_probe(*_args: object, **_kwargs: object) -> RuntimeManifest:
+        raise AssertionError("unchanged inputs must reuse the probe manifest")
+
+    monkeypatch.setattr(Composer, "probe", fail_probe)
+    second = Composer(runtime_config).compose()
+
+    assert calls == 1
+    assert isinstance(second, RuntimeManifest)
+    assert dict(second.probe_inputs) == manifest_probe_inputs(runtime_config)
+    report = json.loads(
+        runtime_config.resolved_paths()["report_path"].read_text(encoding="utf-8")
+    )
+    assert report["probe_reused"] is True
+    assert report["probe_inputs"] == manifest_probe_inputs(runtime_config)
+
+
+def test_compose_reprobes_and_invalidates_cache_after_asset_change(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+    runtime_manifest_factory: ManifestFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls = 0
+
+    def initial_probe(
+        _self: Composer,
+        *,
+        publish: bool = True,
+        progress: Callable[[str, int, int], None] | None = None,
+        probe_inputs: dict[str, object] | None = None,
+    ) -> RuntimeManifest:
+        nonlocal calls
+        calls += 1
+        return runtime_manifest
+
+    monkeypatch.setattr(Composer, "probe", initial_probe)
+    first = Composer(runtime_config).compose()
+    assert isinstance(first, RuntimeManifest)
+    old_cache = _recipe_cache_path(
+        first.recipes[0], runtime_config.resolved_paths()["cache_dir"], ".webp"
+    )
+    assert old_cache is not None
+
+    replacement = Image.new("RGBA", (2, 2), (200, 100, 50, 255))
+    asset = runtime_config.game_root / "chars" / "base.png"
+    proof = runtime_config.game_root / "runtime-proofs" / "proof-1.png"
+    replacement.save(asset)
+    replacement.save(proof)
+    script_hash = _sha((runtime_config.game_root / "script.rpy").read_bytes())
+    asset_hash = _sha(asset.read_bytes())
+    reset_file_hash_cache()
+    fresh = runtime_manifest_factory(
+        script_hash=script_hash,
+        asset_hash=asset_hash,
+        game_root=runtime_config.game_root,
+        probe_inputs=dict(manifest_probe_inputs(runtime_config)),
+    )
+
+    def changed_probe(
+        _self: Composer,
+        *,
+        publish: bool = True,
+        progress: Callable[[str, int, int], None] | None = None,
+        probe_inputs: dict[str, object] | None = None,
+    ) -> RuntimeManifest:
+        nonlocal calls
+        calls += 1
+        return fresh
+
+    monkeypatch.setattr(Composer, "probe", changed_probe)
+    second = Composer(runtime_config).compose()
+
+    assert calls == 2
+    assert isinstance(second, RuntimeManifest)
+    new_cache = _recipe_cache_path(
+        second.recipes[0], runtime_config.resolved_paths()["cache_dir"], ".webp"
+    )
+    assert new_cache is not None
+    assert new_cache != old_cache
+    assert new_cache.is_file()
+    assert second.game.asset_hashes["chars/base.png"] == asset_hash
+    assert second.recipes[0].source_hashes["chars/base.png"] == asset_hash
+    report = json.loads(
+        runtime_config.resolved_paths()["report_path"].read_text(encoding="utf-8")
+    )
+    assert report["probe_reused"] is False
 
 
 def test_staging_hardlinks_assets_when_symlinks_are_unavailable(
@@ -1784,6 +1913,34 @@ def test_validation_fingerprint_tracks_assets_but_not_validation_mode(
         asset = runtime_config.game_root / "chars" / "base.png"
         asset.write_bytes(b"changed asset bytes")
         assert probe_inputs_fingerprint(runtime_config) != first
+    finally:
+        reset_file_hash_cache()
+
+
+def test_probe_validity_and_asset_inputs_have_independent_fingerprints(
+    runtime_config: GameConfig,
+) -> None:
+    reset_file_hash_cache()
+    try:
+        validity = probe_validity_fingerprint(runtime_config)
+        assets = asset_inputs_fingerprint(runtime_config)
+        contract = manifest_probe_inputs(runtime_config)
+        receipt_fingerprint = probe_inputs_fingerprint(runtime_config)
+        assert contract == {
+            "fingerprint": validity,
+            "assets_fingerprint": assets,
+        }
+
+        asset = runtime_config.game_root / "chars" / "base.png"
+        asset.write_bytes(b"new asset bytes")
+        assert probe_validity_fingerprint(runtime_config) == validity
+        assert asset_inputs_fingerprint(runtime_config) != assets
+        assert manifest_probe_inputs(runtime_config)["assets_fingerprint"] != assets
+        assert probe_inputs_fingerprint(runtime_config) != receipt_fingerprint
+
+        modes = replace(runtime_config, validation_mode="optimized")
+        assert probe_validity_fingerprint(modes) == validity
+        assert manifest_probe_inputs(modes) == manifest_probe_inputs(runtime_config)
     finally:
         reset_file_hash_cache()
 
@@ -1893,6 +2050,60 @@ def test_verification_rejects_a_stale_accepted_receipt(
     assert any("validation receipt is stale" in item for item in result.diagnostics)
 
 
+def test_verification_recomputes_manifest_probe_inputs(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    assert verify_runtime_manifest(runtime_manifest, runtime_config).ok
+
+    stale = replace(
+        runtime_manifest,
+        probe_inputs={
+            "fingerprint": "11" * 32,
+            "assets_fingerprint": "22" * 32,
+        },
+    )
+    result = verify_runtime_manifest(stale, runtime_config)
+
+    assert not result.ok
+    assert result.checks["probe_inputs"] is False
+    assert any("manifest probe inputs are stale" in item for item in result.diagnostics)
+
+
+def test_verification_can_reuse_precomputed_probe_inputs(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    contract = manifest_probe_inputs(runtime_config)
+
+    def fail_recompute(*args: object, **kwargs: object) -> dict[str, str]:
+        raise AssertionError("verification recomputed the probe inputs")
+
+    monkeypatch.setattr(
+        "converter.compose.compose_pass.verify.manifest_probe_inputs",
+        fail_recompute,
+    )
+
+    assert verify_runtime_manifest(
+        runtime_manifest, runtime_config, expected_probe_inputs=contract
+    ).ok
+
+    stale = replace(
+        runtime_manifest,
+        probe_inputs={
+            "fingerprint": "11" * 32,
+            "assets_fingerprint": "22" * 32,
+        },
+    )
+    result = verify_runtime_manifest(
+        stale, runtime_config, expected_probe_inputs=contract
+    )
+
+    assert not result.ok
+    assert result.checks["probe_inputs"] is False
+
+
 def test_verification_ignores_unproven_missing_asset_proofs(
     runtime_config: GameConfig,
     runtime_manifest: RuntimeManifest,
@@ -1978,6 +2189,54 @@ def test_stale_proof_pruning_keeps_manifest_referenced_artifacts(
     assert not nested.exists()
 
 
+def test_stale_render_cache_pruning_keeps_manifest_referenced_artifacts(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    cache_dir = runtime_config.resolved_paths()["cache_dir"]
+    keep_tier1 = _recipe_cache_path(
+        runtime_manifest.recipes[0], cache_dir, ".webp"
+    )
+    assert keep_tier1 is not None
+    tier2_recipe = replace(
+        runtime_manifest.recipes[0],
+        renderer="renpy",
+        guards={
+            **runtime_manifest.recipes[0].guards,
+            "proof_sha256": "cd" * 32,
+        },
+    )
+    keep_tier2 = _recipe_cache_path(tier2_recipe, cache_dir, ".webp")
+    assert keep_tier2 is not None
+    stale_tier1 = (
+        cache_dir / f"{'11' * 32}-{'22' * 32}-blend{BLEND_PIPELINE_VERSION}.webp"
+    )
+    stale_tier2 = cache_dir / "renpy" / f"{'33' * 32}.webp"
+    foreign = cache_dir / "stack.webp"
+    for path in (
+        keep_tier1,
+        keep_tier2,
+        stale_tier1,
+        stale_tier2,
+        foreign,
+    ):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"cached")
+    manifest = replace(
+        runtime_manifest, recipes=(runtime_manifest.recipes[0], tier2_recipe)
+    )
+
+    removed, removed_bytes = prune_stale_render_cache(runtime_config, manifest)
+
+    assert removed == 2
+    assert removed_bytes == 2 * len(b"cached")
+    assert keep_tier1.is_file()
+    assert keep_tier2.is_file()
+    assert foreign.is_file()
+    assert not stale_tier1.exists()
+    assert not stale_tier2.exists()
+
+
 def test_host_capable_stack_renders_without_a_runtime_pixel_proof(
     runtime_config: GameConfig,
     runtime_manifest: RuntimeManifest,
@@ -2002,6 +2261,7 @@ def test_host_capable_stack_renders_without_a_runtime_pixel_proof(
         *,
         publish: bool = True,
         progress: Callable[[str, int, int], None] | None = None,
+        probe_inputs: dict[str, object] | None = None,
     ) -> RuntimeManifest:
         return manifest
 
@@ -2178,6 +2438,45 @@ def test_probe_request_binds_validation_mode(
 
     assert enriched.determinism["validation_mode"] == "optimized"
     assert enriched.guards["validation_mode"] == "optimized"
+
+
+def test_probe_request_binds_manifest_probe_inputs(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    contract = manifest_probe_inputs(runtime_config)
+    request = ProbeRequest(
+        game_base=runtime_config.runtime_base,
+        game_dir=runtime_config.game_root,
+        active_script_set=("script.rpy",),
+        source_bindings=dict(runtime_manifest.game.script_hashes),
+        probe_inputs=dict(contract),
+    )
+    aligned = replace(
+        runtime_manifest,
+        determinism={
+            "context_id": request.determinism_context,
+            "strict_proofs": True,
+            "renderer_policy": "capability",
+            "validation_mode": request.validation_mode,
+        },
+        probe_inputs=dict(contract),
+    )
+
+    enriched = probe_runner._enrich_manifest(request, aligned)
+
+    assert enriched.probe_inputs == contract
+    assert request.payload()["probe_inputs"] == contract
+
+    tampered = replace(
+        aligned,
+        probe_inputs={
+            "fingerprint": "11" * 32,
+            "assets_fingerprint": "22" * 32,
+        },
+    )
+    with pytest.raises(RuntimeProbeError, match="probe inputs differ from the request"):
+        probe_runner._enrich_manifest(request, tampered)
 
 
 def test_probe_rejects_runtime_guard_conflicts(

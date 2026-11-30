@@ -36,6 +36,32 @@ def test_manifest_round_trips_through_strict_payload(
     assert "schema" not in payload
 
 
+def test_manifest_requires_exact_probe_input_fingerprints(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    with pytest.raises(ManifestError, match="probe inputs"):
+        validate_runtime_manifest(replace(runtime_manifest, probe_inputs={}))
+
+    with pytest.raises(ManifestError, match="probe inputs"):
+        validate_runtime_manifest(
+            replace(
+                runtime_manifest,
+                probe_inputs={"fingerprint": "00" * 32},
+            )
+        )
+
+    with pytest.raises(ManifestError, match="probe inputs"):
+        validate_runtime_manifest(
+            replace(
+                runtime_manifest,
+                probe_inputs={
+                    "fingerprint": "not a digest",
+                    "assets_fingerprint": "00" * 32,
+                },
+            )
+        )
+
+
 def test_manifest_domain_objects_are_immutable(
     runtime_manifest: RuntimeManifest,
 ) -> None:

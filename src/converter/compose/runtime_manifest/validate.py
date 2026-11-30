@@ -16,6 +16,7 @@ _TOP_LEVEL_KEYS = frozenset(
     {
         "runtime",
         "game",
+        "probe_inputs",
         "determinism",
         "guards",
         "images",
@@ -287,6 +288,7 @@ _ASSET_EXTENSIONS = frozenset(
     {"png", "jpg", "jpeg", "gif", "webp", "bmp", "tga", "avif"}
 )
 _VALIDATION_MODES = frozenset({"validate", "optimized"})
+_PROBE_INPUTS_KEYS = frozenset({"fingerprint", "assets_fingerprint"})
 _CONDITION_SWITCH_VALIDATION_KEYS = frozenset(
     {
         "accepted",
@@ -528,6 +530,18 @@ def _validate_condition_switch_validation(value: object, label: str) -> None:
         _validate_hash(digest, f"{label} stack hash")
 
 
+def _validate_probe_inputs(value: object, label: str) -> None:
+    """Validate the additive probe-validity and asset-input fingerprints."""
+
+    payload = _require_mapping(value, label)
+    _require_keys(payload, _PROBE_INPUTS_KEYS, label)
+    for key in ("fingerprint", "assets_fingerprint"):
+        fingerprint = payload.get(key)
+        if not isinstance(fingerprint, str):
+            raise ManifestError(f"{label} {key} must be a string")
+        _validate_hash(fingerprint, f"{label} {key}")
+
+
 def _validate_hash(value: str | None, label: str) -> None:
     if value is not None and not _SHA256.fullmatch(value):
         raise ManifestError(f"{label} is not a SHA-256 digest: {value!r}")
@@ -556,6 +570,8 @@ def _validate_manifest(manifest: RuntimeManifest) -> None:
     active = set(_normalized_active_scripts(manifest.game.active_script_set))
     if not active:
         raise ManifestError("runtime manifest has an empty active script set")
+
+    _validate_probe_inputs(manifest.probe_inputs, "manifest probe inputs")
 
     for relative, digest in manifest.game.script_hashes.items():
         normalized = _normalize_source(relative, "script hash")

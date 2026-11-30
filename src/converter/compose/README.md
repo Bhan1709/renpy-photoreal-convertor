@@ -42,10 +42,14 @@ unresolved stacks, never invented pixels.
 
 The manifest has no version field. Strict validation accepts only the current
 key sets and rejects obsolete fields instead of aliasing or migrating them. It
-contains runtime and game identity, hashes and the active script set, resolved
-displayable trees and normalized layer stacks with canvas sizes,
-`Show`/`Scene` usage combinations, sliced condition dependencies, stack hashes,
-routing decisions, diagnostics, and stats. Tier 2 proofs also carry
+contains runtime and game identity, hashes and the active script set, an additive
+`probe_inputs` contract with separate `fingerprint` and `assets_fingerprint`
+values, resolved displayable trees and normalized layer stacks with canvas
+sizes, `Show`/`Scene` usage combinations, sliced condition dependencies, stack
+hashes, routing decisions, diagnostics, and stats. Verification recomputes both
+probe-input fingerprints when called independently; a compose run computes them
+once at run start and threads that contract through probe, receipt, and
+verification. Drift fails closed. Tier 2 proofs also carry
 `proof_sha256`, the byte hash of the runtime PNG, so recipe construction and
 caching do not have to read the artifact again. `stats.timings_ms` carries both
 host and in-runtime stage laps for staging, Ren'Py boot, graph extraction,
@@ -142,8 +146,9 @@ The router consumes only unique stacks and applies one deterministic policy,
   premultiplied blend policy; stacks bound to a proof use the bit-exact pygame
   blit path so overlapping layers reproduce the runtime image. Work is
   distributed with `ProcessPoolExecutor` using the configured worker count, and
-  results are cached by stack hash plus the host blend contract version so
-  repeated stacks are never rendered twice without reusing stale pixels.
+  results are cached by stack hash, recipe source-byte hashes, and the host
+  blend contract version so repeated stacks are never rendered twice without
+  reusing stale pixels.
   Host-vs-proof comparison uses the canonical decoded form, which ignores RGB
   hidden under fully transparent alpha; visible pixels and alpha must still
   match exactly. The proof's pixel hash remains the authoritative binding.
@@ -189,16 +194,28 @@ count. A receipt is accepted only from a `validate` run that produced at least
 one proof-backed host match and zero mismatches. In `optimized` mode, a resolved
 `ConditionSwitch` stack skips its runtime proof only when the accepted receipt
 still matches the canonical fingerprint, covers that exact stack hash, and the
-probe is running in `optimized` mode. The fingerprint binds scripts, current
-game assets, runtime and launcher bytes, determinism, scope, character map,
-budgets, store defaults, renderer policy, strict proofs, output settings, and
-the proof/receipt code version; switching `validation_mode` alone does not
-invalidate it. Any drift, missing evidence, or mismatch fails closed to
-retained proofs. If a resolved `ConditionSwitch` host composite disagrees with
-its retained proof, the mismatch is counted and the runtime proof transcode is
-kept as the published artifact. Declaration hashes are recomputed from the
-final recipe set, so a fallback renderer change cannot leave a stale rewrite
-binding.
+probe is running in `optimized` mode. The receipt fingerprint binds both the
+probe-validity fingerprint and the mutable asset fingerprint, so scripts,
+runtime and launcher bytes, determinism, scope, character map, budgets, store
+defaults, renderer policy, strict proofs, output settings, the proof/receipt
+code version, and current game assets all invalidate evidence. Switching
+`validation_mode` alone does not invalidate it. Any drift, missing evidence, or
+mismatch fails closed to retained proofs. If a resolved `ConditionSwitch` host
+composite disagrees with its retained proof, the mismatch is counted and the
+runtime proof transcode is kept as the published artifact. Declaration hashes
+are recomputed from the final recipe set, so a fallback renderer change cannot
+leave a stale rewrite binding.
+
+Incremental compose reuses the previous runtime manifest only when both
+`probe_inputs` fingerprints match and the manifest still verifies. Probe
+validity covers scripts, runtime and launcher hashes, determinism context,
+scope, character-map content, strict proofs, renderer policy, AST flags,
+budgets, store defaults, and probe contract code. Mutable source assets are
+tracked separately by `assets_fingerprint`; any asset change forces a fresh
+probe, refreshed asset and recipe source hashes, and new cache keys. A reused
+manifest is never edited in place to adopt newer asset hashes while retaining
+proofs from the older bytes. The compose report records `probe_reused` and the
+exact `probe_inputs` contract used for the run.
 
 On cache hits, Tier 2 output is checked against the runtime PNG proof with an
 alpha-canonical pixel hash: RGB under fully transparent alpha may differ after
@@ -221,11 +238,13 @@ flat outputs are not migrated in place; use the clean-only menu option or
 `compose --clean` before the next compose to regenerate the new layout.
 
 Failures and unsupported capabilities remain reported diagnostics. Tier 1
-output and cache entries are keyed by the normalized stack hash from phase 1
-plus the host blend contract version; Tier 2 cache entries are keyed by the byte
-hash of the runtime proof. After a
-successful run, compose prunes proof files that the newly published manifest no
-longer references; referenced proofs and live scripts are never removed.
+output and cache entries are keyed by the normalized stack hash from phase 1,
+the recipe's source-byte hashes, and the host blend contract version; Tier 2
+cache entries are keyed by the byte hash of the runtime proof. After a
+successful run, compose prunes proof and render-cache files that the newly
+published manifest no longer references. Cache pruning is safe across
+manifests because keys are content-addressed; journals, foreign files,
+link-like entries, referenced artifacts, and live scripts are never removed.
 
 ## Adoption
 

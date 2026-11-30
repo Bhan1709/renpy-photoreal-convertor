@@ -11,6 +11,7 @@ from typing import Any
 import pytest
 from PIL import Image
 
+from converter.compose.compose_pass.validation_receipt import manifest_probe_inputs
 from converter.compose.config import GameConfig
 from converter.compose.recipes import rendered_declaration_text
 from converter.compose.render.hashes import decoded_pixel_hash
@@ -65,6 +66,7 @@ def _manifest(
     renderer: str = "pillow",
     guards: dict[str, Any] | None = None,
     rewrites: tuple[RewriteRecord, ...] | None = None,
+    probe_inputs: dict[str, str] | None = None,
 ) -> RuntimeManifest:
     proof_id = "proof-1"
     usage_id = "usage-1"
@@ -119,6 +121,13 @@ def _manifest(
             script_hashes={"script.rpy": script_hash},
             asset_hashes={"chars/base.png": asset_hash},
             active_script_set=("script.rpy",),
+        ),
+        probe_inputs=dict(
+            probe_inputs
+            or {
+                "fingerprint": digest(b"probe-validity"),
+                "assets_fingerprint": digest(b"asset-inputs"),
+            }
         ),
         determinism={
             "context_id": digest(b"context"),
@@ -305,10 +314,14 @@ def _manifest(
 
 
 @pytest.fixture
-def runtime_manifest_factory() -> ManifestFactory:
-    """Return a factory for a minimal valid runtime manifest."""
+def runtime_manifest_factory(runtime_config: GameConfig) -> ManifestFactory:
+    """Return a factory bound to the active fixture config's probe contract."""
 
-    return _manifest
+    def factory(*args: Any, **kwargs: Any) -> RuntimeManifest:
+        kwargs.setdefault("probe_inputs", dict(manifest_probe_inputs(runtime_config)))
+        return _manifest(*args, **kwargs)
+
+    return factory
 
 
 @pytest.fixture
