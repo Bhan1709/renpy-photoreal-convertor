@@ -3739,15 +3739,22 @@ def _prove_expression(candidate):
         _restore_store(saved_store)
 
 
+def _scope_background_prefixes():
+    """Return the normalized background prefixes from the probe scope."""
+
+    scope = _SCOPE if isinstance(_SCOPE, dict) else {}
+    return tuple(
+        str(item).replace("\\", "/").lower()
+        for item in (scope.get("background_prefixes") or ())
+    )
+
+
 def _scope_allows(image_name):
     """Apply the configured scope inside the runtime before probing."""
 
     scope = _SCOPE if isinstance(_SCOPE, dict) else {}
     include_layered = bool(scope.get("include_layered", True))
-    prefixes = tuple(
-        str(item).replace("\\", "/").lower()
-        for item in (scope.get("background_prefixes") or ())
-    )
+    prefixes = _scope_background_prefixes()
     for image in _IMAGES:
         if image.get("name") != image_name:
             continue
@@ -3760,6 +3767,21 @@ def _scope_allows(image_name):
                 return True
         return False
     return bool(include_layered)
+
+
+def _scope_excludes_by_background_prefixes(image_name):
+    """Return whether a known image was excluded by its asset prefixes."""
+
+    prefixes = _scope_background_prefixes()
+    for image in _IMAGES:
+        if image.get("name") != image_name:
+            continue
+        for source in image.get("asset_paths", ()):
+            lowered = str(source).replace("\\", "/").lower()
+            if any(lowered.startswith(prefix) for prefix in prefixes):
+                return False
+        return True
+    return False
 
 
 def _ast_literal(text):
@@ -4107,7 +4129,7 @@ def _ast_show_specs():
         # An enclosing if arm is exact evidence, so it outranks any literal
         # assignment seen earlier on the linearized statement list.
         state.update(branch)
-        specs.append((image_name, attributes, script_name, line))
+        specs.append((image_name, attributes, script_name, line, is_scene))
         statement_states.append(state)
         statement_branches.append(branch)
     _write_progress(20, detail="ast:complete")
@@ -4125,11 +4147,20 @@ def _ast_candidate_proposals():
     seen = set()
     proposals = []
     for (
-        (image_name, attributes, script_name, line),
+        (image_name, attributes, script_name, line, is_scene),
         statement_state,
         branch_state,
     ) in zip(specs, statement_states, statement_branches):
         if not _scope_allows(image_name):
+            if is_scene and _scope_excludes_by_background_prefixes(image_name):
+                _diagnose(
+                    "scope_scene_excluded_by_background_prefixes:"
+                    + image_name
+                    + ":"
+                    + script_name
+                    + ":"
+                    + str(line)
+                )
             continue
         condition_names = frozenset(_image_condition_names(image_name)[:16])
         # Assignment hints stay limited to variables the image itself reads.

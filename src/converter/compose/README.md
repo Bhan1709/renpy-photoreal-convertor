@@ -108,9 +108,12 @@ privileges do not copy the whole game. Inside the runtime:
   (source assets, offsets, crop, alpha, zoom);
 - `Show` and `Scene` combinations are harvested from
   `renpy.game.script.all_stmts`, including attribute-qualified statements;
+- a `Scene` image whose assets miss every configured `background_prefixes`
+  emits a non-fatal `scope_scene_excluded_by_background_prefixes` diagnostic so
+  partial scope coverage remains visible in reports;
 - character objects, speaker aliases, say-statement evidence, and confirmed
   image tags are harvested from the runtime and active AST, with curated
-  identities coming only from `character_map.json`;
+  identities coming from the configured character map;
 - conditions are sliced to the store/flag variables they actually depend on,
   so no Cartesian product of attributes or unrelated state is enumerated;
 - literal Python assignments immediately preceding a `show` are captured from
