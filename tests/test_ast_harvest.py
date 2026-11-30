@@ -222,6 +222,66 @@ def test_start_renderer_publishes_fine_grained_checkpoints(
         (19, "renderer:started"),
     ]
     assert probe["_RENDERER_STARTED"] is True
+    assert probe["_RENDERER_MODE"] == "proof"
+
+
+def test_probe_prepares_interface_without_starting_the_renderer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    calls: list[tuple[int, str]] = []
+    probe["_write_progress"] = lambda completed, total=None, detail=None: calls.append(
+        (int(completed), str(detail))
+    )
+
+    renpy = probe["renpy"]
+
+    class FakeInterface:
+        def __init__(self) -> None:
+            renpy.game.interface = self
+            calls.append((-1, "interface.constructed"))
+
+        def start(self) -> None:
+            calls.append((-1, "interface.start"))
+
+    renpy.game.interface = None
+    renpy.display = types.SimpleNamespace(
+        core=types.SimpleNamespace(Interface=FakeInterface)
+    )
+
+    probe["_construct_interface"]()
+    probe["_construct_interface"]()
+
+    assert probe["_RENDERER_PREPARED"] is True
+    assert probe["_RENDERER_STARTED"] is False
+    assert calls == [
+        (18, "renderer:enter"),
+        (18, "renderer:interface_constructing"),
+        (-1, "interface.constructed"),
+        (18, "renderer:interface_constructed"),
+    ]
+
+
+def test_render_pixel_hash_starts_the_renderer_lazily(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    starts: list[int] = []
+
+    def fake_start() -> None:
+        starts.append(1)
+        probe["_RENDERER_STARTED"] = True
+
+    probe["_start_renderer"] = fake_start
+    probe["_RENDERER_STARTED"] = False
+    probe["renpy"].display = types.SimpleNamespace(
+        draw=object(), render=types.SimpleNamespace(render=lambda *_args: None)
+    )
+
+    result = probe["_render_pixel_hash"](object(), (2, 2), None)
+
+    assert starts == [1]
+    assert result == (None, "render_tree_unavailable", None, "", "")
 
 
 def test_dynamic_show_expression_is_skipped_without_type_error(
@@ -958,6 +1018,29 @@ def test_validation_mode_is_bound_into_the_probe_manifest(
         ]
         == 2
     )
+
+
+def test_renderer_mode_is_bound_into_the_probe_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    renpy = probe["renpy"]
+    renpy.version = "8.3"
+    renpy.display = types.SimpleNamespace(
+        draw=types.SimpleNamespace(info={"renderer": "sw"})
+    )
+    renpy.store = types.SimpleNamespace()
+    probe["_RENDERER_PREPARED"] = True
+    probe["_RENDERER_MODE"] = "resolution_only"
+
+    payload = probe["_build_manifest"]()
+
+    assert payload["guards"]["renderer_mode"] == "resolution_only"
+    assert payload["guards"]["renderer_started"] is False
+    capabilities = payload["runtime"]["capabilities"]
+    assert capabilities["renderer_mode"] == "resolution_only"
+    assert capabilities["renderer_prepared"] is True
+    assert capabilities["renderer_started"] is False
 
 
 def test_fitted_layered_canvas_uses_the_runtime_selected_extent(

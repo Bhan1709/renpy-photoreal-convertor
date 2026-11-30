@@ -291,6 +291,44 @@ def verify_runtime_manifest(
             "manifest validation mode does not match the configured mode"
         )
 
+    renderer_mode = manifest.guards.get("renderer_mode")
+    capabilities = manifest.runtime.capabilities
+    guard_started = manifest.guards.get("renderer_started")
+    cap_started = capabilities.get("renderer_started")
+    cap_prepared = capabilities.get("renderer_prepared")
+    cap_mode = capabilities.get("renderer_mode")
+    if renderer_mode is None and cap_mode is None:
+        # Older manifests predate the resolution-only contract.
+        checks["renderer_mode"] = True
+    else:
+        started_state = guard_started is True and cap_started is True
+        expected_started = renderer_mode == "proof"
+        retained_proofs = (
+            ()
+            if renderer_mode == "resolution_only"
+            else tuple(
+                proof.proof_id
+                for proof in manifest.proofs
+                if proof.pixel_hash is not None
+                or proof.proof_image is not None
+                or proof.proof_sha256 is not None
+            )
+        )
+        checks["renderer_mode"] = (
+            renderer_mode in ("proof", "resolution_only")
+            and cap_mode == renderer_mode
+            and cap_prepared is True
+            and started_state == expected_started
+            and not retained_proofs
+        )
+        if not checks["renderer_mode"]:
+            diagnostics.append(
+                "renderer mode and capabilities disagree: "
+                f"guards={renderer_mode!r}/{guard_started!r} "
+                f"capabilities={cap_mode!r}/{cap_started!r}/{cap_prepared!r} "
+                f"proof_artifacts={list(retained_proofs)!r}"
+            )
+
     receipt = manifest.guards.get("condition_switch_validation")
     if isinstance(receipt, Mapping):
         accepted = receipt.get("accepted") is True

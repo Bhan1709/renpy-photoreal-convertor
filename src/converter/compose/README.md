@@ -179,6 +179,14 @@ entry from an earlier stage can satisfy a probe binding. The render pool is
 already parallel; these serial hot paths are now cheap enough that further
 worker fan-out would add complexity without a meaningful gain.
 
+The probe constructs the Ren'Py `Interface()` so displayable resolution has a
+live runtime draw target, but defers `interface.start()` until the first stack
+that actually needs a runtime pixel proof. When every stack is host-resolved or
+evidence-skipped, the run stays in `resolution_only` mode. The mode and
+interface/renderer flags are bound into manifest guards and capabilities, and
+verification rejects a `resolution_only` manifest that claims retained proof
+pixels or whose guards and capabilities disagree.
+
 The resolved stack now carries each node's runtime placement tuple in its
 content hash. Candidates with different placements cannot be deduplicated, and
 a stack whose placement needs more than the host compositor's integer offsets
