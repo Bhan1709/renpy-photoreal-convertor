@@ -1600,7 +1600,27 @@ def test_compose_probe_lets_runtime_harvest_authoritative_states(
     runtime_config: GameConfig,
     runtime_manifest: RuntimeManifest,
     monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
 ) -> None:
+    map_path = tmp_path / "configured_map.json"
+    map_path.write_text(
+        json.dumps(
+            {
+                "characters": [
+                    {
+                        "character_id": "helper",
+                        "slug": "helper",
+                        "display_name": "Configured Helper",
+                        "aliases": ["Guide"],
+                        "provenance": "curated: configured",
+                    }
+                ]
+            },
+            sort_keys=True,
+        ),
+        encoding="utf-8",
+    )
+    config = replace(runtime_config, character_map_path=map_path)
     seen: list[ProbeRequest] = []
     events: list[tuple[str, int, int]] = []
 
@@ -1618,7 +1638,7 @@ def test_compose_probe_lets_runtime_harvest_authoritative_states(
         "converter.compose.compose_pass.orchestrate.run_probe", fake_run_probe
     )
 
-    Composer(runtime_config).probe(
+    Composer(config).probe(
         publish=False,
         progress=lambda stage, done, total: events.append((stage, done, total)),
     )
@@ -1627,7 +1647,9 @@ def test_compose_probe_lets_runtime_harvest_authoritative_states(
     assert seen[0].candidates == ()
     assert seen[0].harvest_ast_usages is True
     assert seen[0].scope["include_layered"] is True
-    assert set(seen[0].character_map) == {"characters"}
+    assert seen[0].character_map["characters"][0]["display_name"] == (
+        "Configured Helper"
+    )
     assert events == [("probe", 25, PROBE_PROGRESS_TOTAL)]
 
 
@@ -1951,6 +1973,42 @@ def test_verification_accepts_a_consistent_resolution_only_manifest(
     result = verify_runtime_manifest(manifest, runtime_config)
 
     assert result.checks["renderer_mode"] is True
+
+
+def test_validation_fingerprint_tracks_configured_character_map_content(
+    runtime_config: GameConfig,
+    tmp_path: Path,
+) -> None:
+    map_path = tmp_path / "configured_map.json"
+
+    def write_map(display_name: str) -> None:
+        map_path.write_text(
+            json.dumps(
+                {
+                    "characters": [
+                        {
+                            "character_id": "helper",
+                            "slug": "helper",
+                            "display_name": display_name,
+                            "aliases": ["Guide"],
+                            "provenance": "curated: configured",
+                        }
+                    ]
+                },
+                sort_keys=True,
+            ),
+            encoding="utf-8",
+        )
+
+    write_map("First")
+    configured = replace(runtime_config, character_map_path=map_path)
+    first = probe_inputs_fingerprint(configured)
+
+    assert probe_inputs_fingerprint(configured) == first
+
+    write_map("Second")
+
+    assert probe_inputs_fingerprint(configured) != first
 
 
 def test_validation_fingerprint_tracks_assets_but_not_validation_mode(

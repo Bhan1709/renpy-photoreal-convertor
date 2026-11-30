@@ -52,7 +52,6 @@ from cli import (
 from ..decompile.constants import CONFIG_PATH, GAME_FOLDER
 from ..restore import restore_compose_from_source
 from .apply_pass import Applier
-from .character_map import character_map_payload
 from .compose_pass import (
     Composer,
     DryRunReport,
@@ -239,7 +238,7 @@ def probe_game(config: GameConfig, *, publish: bool = True) -> RuntimeManifest:
         strict_proofs=config.strict_proofs,
         renderer_policy=config.renderer_policy,
         validation_mode=config.validation_mode,
-        character_map=character_map_payload(),
+        character_map=config.character_map_payload(),
         store_defaults=collect_store_defaults(
             config.active_script_set,
             config.game_root,

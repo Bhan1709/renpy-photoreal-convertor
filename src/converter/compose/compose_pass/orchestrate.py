@@ -29,7 +29,6 @@ from ...utility.atomic import (
 )
 from ...utility.immutability import JsonValue, thaw_json
 from ..character_manifest import build_character_manifest, write_character_manifest
-from ..character_map import character_map_payload
 from ..config import GameConfig
 from ..errors import ComposeError, RenderError
 from ..manifest import load_runtime_manifest, write_runtime_manifest
@@ -162,7 +161,7 @@ class Composer:
                 ),
             },
             harvest_ast_usages=True,
-            character_map=character_map_payload(),
+            character_map=self.config.character_map_payload(),
             store_defaults=collect_store_defaults(
                 self.config.active_script_set,
                 self.config.game_root,

@@ -2,6 +2,7 @@
   "source_game": "CampMourningWood-0.25.0.1-pc",
   "game_folder": "src/renpy_game/game",
   "source_path": "src/renpy_game/CampMourningWood-0.25.0.1-pc",
+  "character_map_path": null,
   "runtime_base": "src/renpy_game/CampMourningWood-0.25.0.1-pc",
   "runtime_executable": "src/renpy_game/CampMourningWood-0.25.0.1-pc/lib/py3-windows-x86_64/python.exe",
   "runtime_version": "8.3.2",

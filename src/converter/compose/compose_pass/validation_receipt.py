@@ -23,7 +23,6 @@ from typing import Any, cast
 
 from ...utility.atomic import json_payload_digest
 from ...utility.immutability import JsonValue, thaw_json
-from ..character_map import character_map_payload
 from ..config import GameConfig
 from ..reachability import collect_store_defaults
 from ..render.guards import normalize_source_path
@@ -209,7 +208,7 @@ def _probe_validity_payload(config: GameConfig) -> dict[str, JsonValue]:
         "output_format": config.output_format,
         "blend_policy": config.blend_policy,
         "scope": _scope_payload(config),
-        "character_map": character_map_payload(),
+        "character_map": config.character_map_payload(),
         "budgets": _budget_payload(config),
         "store_defaults": collect_store_defaults(
             config.active_script_set, config.game_root

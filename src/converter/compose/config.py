@@ -17,6 +17,8 @@ from typing import Literal, cast
 from ..utility.game_scripts import GENERATED_DECLARATION_NAME
 from ..utility.immutability import JsonValue, freeze_mapping
 from ..utility.safe_paths import UnsafePathError, safe_relative_path
+from .character_map import CuratedCharacter, load_character_map
+from .character_map import character_map_payload as build_character_map_payload
 from .errors import ConfigError
 from .reachability.cfg import CandidateScope
 
@@ -197,6 +199,7 @@ class GameConfig:
     runtime_executable: Path
     active_script_set: tuple[str, ...]
     source_path: Path | None = None
+    character_map_path: Path | None = None
     runtime_version: str = ""
     launcher_name: str = ""
     probe_timeout_seconds: float = 300.0
@@ -274,6 +277,16 @@ class GameConfig:
         """Return the selected determinism context."""
         return self.determinism_profiles[self.active_determinism_profile]
 
+    def curated_characters(self) -> tuple[CuratedCharacter, ...]:
+        """Load the curated identities configured for this compose run."""
+
+        return load_character_map(self.character_map_path)
+
+    def character_map_payload(self) -> dict[str, JsonValue]:
+        """Return the probe payload for the configured curated character map."""
+
+        return build_character_map_payload(self.curated_characters())
+
     def resolved_paths(self) -> dict[str, Path]:
         """Return output paths resolved to absolute locations."""
         output = self.output_dir or (self.game_root / "composites")
@@ -299,6 +312,11 @@ class GameConfig:
             "game_folder": str(self.game_root),
             "source_game": self.name,
             "source_path": None if self.source_path is None else str(self.source_path),
+            "character_map_path": (
+                None
+                if self.character_map_path is None
+                else str(self.character_map_path)
+            ),
             "runtime_base": str(self.runtime_base),
             "runtime_executable": str(self.runtime_executable),
             "runtime_version": self.runtime_version,
@@ -376,6 +394,10 @@ def load_config(config_path: str | Path) -> GameConfig:
         if not script.is_file():
             raise ConfigError(f"active script does not exist: {script}")
 
+    character_map_path = _optional_path(data, "character_map_path")
+    if character_map_path is not None and not character_map_path.is_file():
+        raise ConfigError(f"character map does not exist: {character_map_path}")
+
     probe = _require_object(data.get("probe"), "probe")
     render = _require_object(data.get("render"), "render")
     profiles = _require_object(
@@ -408,6 +430,7 @@ def load_config(config_path: str | Path) -> GameConfig:
         runtime_executable=runtime_executable,
         active_script_set=active_scripts,
         source_path=_optional_path(data, "source_path"),
+        character_map_path=character_map_path,
         runtime_version=_optional_str(data, "runtime_version") or "",
         launcher_name=_optional_str(data, "launcher_name") or "",
         probe_timeout_seconds=_float(
