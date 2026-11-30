@@ -1,9 +1,14 @@
 """Apply pass for the runtime-backed compose pipeline.
 
-Apply never edits live game scripts.  It publishes one generated declaration
-file whose image declarations override the original image names, plus a
-deterministic adoption report.  Both targets are replaced through a single
-compare-and-swap transaction.
+Apply publishes one generated declaration file whose image declarations
+override the original image names, plus a deterministic adoption report.
+Both targets are replaced through a single compare-and-swap transaction.
+
+Apply also rewrites ``show expression "path"`` operands in live game scripts
+to the registered image-key form so the generated declaration's image-registry
+proxy can intercept them.  A ``show expression "path"`` statement bypasses
+``renpy.store.images`` entirely, so without this rewrite no generated
+composite is ever adopted for an expression show.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ from ..config import GameConfig
 from ..errors import ApplyError
 from ..recipes import generated_declaration_text
 from ..runtime_manifest import RuntimeManifest, load_runtime_manifest
+from .script_patch import plan_expression_patches
 
 
 @dataclass(frozen=True)
@@ -34,6 +40,7 @@ class ApplyResult:
     report_path: Path
     recipe_count: int
     declaration_sha256: str
+    patched_statements: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, JsonValue]:
         """Return a JSON-friendly representation."""
@@ -42,6 +49,7 @@ class ApplyResult:
             "report_path": str(self.report_path),
             "recipe_count": self.recipe_count,
             "declaration_sha256": self.declaration_sha256,
+            "patched_statements": self.patched_statements,
         }
 
 
@@ -77,29 +85,37 @@ class Applier:
             ensure_ascii=False,
         ).encode("utf-8")
 
-        targets = (declaration_path, report_path)
+        # Plan expression-operand patches for the same atomic transaction.
+        patch_targets, patch_expected, patched_ids = plan_expression_patches(
+            manifest.rewrites, game_root
+        )
+
+        targets = (declaration_path, report_path) + tuple(sorted(patch_targets))
         expected = {path: _snapshot(path) for path in targets}
-        payloads = {
+        payloads: dict[Path, bytes] = {
             declaration_path: declaration,
             report_path: report_bytes,
         }
+        payloads.update(patch_targets)
+        expected.update(patch_expected)
         try:
             atomic_write_bytes_files(
                 payloads,
                 journal_path=paths["report_dir"].resolve() / ".apply_journal.json",
-                allowed_paths=targets,
+                allowed_paths=list(targets),
                 allowed_root=game_root,
                 allowed_name_suffixes=(".rpy", ".json"),
                 expected_contents=expected,
             )
         except (AtomicWriteError, OSError, ValueError) as exc:
-            raise ApplyError(f"could not publish generated declarations: {exc}") from exc
+            raise ApplyError(f"could not publish generated files: {exc}") from exc
 
         return ApplyResult(
             declaration_path=declaration_path,
             report_path=report_path,
             recipe_count=len(manifest.recipes),
             declaration_sha256=hashlib.sha256(declaration).hexdigest(),
+            patched_statements=patched_ids,
         )
 
 

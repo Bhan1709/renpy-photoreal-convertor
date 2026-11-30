@@ -42,7 +42,14 @@ def _literal(value: object) -> str:
     return json.dumps(value, ensure_ascii=True, sort_keys=True)
 
 
-def _image_key(name: str) -> tuple[str, ...]:
+def image_key(name: str) -> tuple[str, ...]:
+    """Return the image-name tokens for one asset path.
+
+    ``xxx/alien/alien3Eye.png`` becomes ``("xxx", "alien", "alien3Eye", "png")``,
+    which is the key a ``show xxx alien alien3Eye png`` statement looks up in
+    Ren'Py's image registry.
+    """
+
     return tuple(token for token in re.split(r"[/\s]+", name.replace("\\", "/")) if token)
 
 
@@ -171,7 +178,7 @@ def _declaration_statement(
     recipes: Sequence[RecipeRecord],
     manifest: RuntimeManifest | None,
 ) -> str:
-    key = _image_key(name)
+    key = image_key(name)
     if not key or not recipes:
         return ""
     candidates: list[str] = []
@@ -207,7 +214,7 @@ def proxy_statement(
 def base_proxy_statement(image_name: str) -> str:
     """Return the init-500 fallback proxy for one original image tag."""
 
-    key = _image_key(image_name)
+    key = image_key(image_name)
     if not key:
         return ""
     return _capture_block(key, "None")
@@ -252,6 +259,7 @@ def generated_declaration_text(manifest: RuntimeManifest) -> str:
 __all__ = [
     "base_proxy_statement",
     "generated_declaration_text",
+    "image_key",
     "proxy_prelude",
     "proxy_statement",
     "rendered_declaration_text",

@@ -286,7 +286,7 @@ def verify_game(config: GameConfig) -> VerificationResult:
 
 
 def apply_game(config: GameConfig) -> int:
-    """Publish verified generated declarations without editing live scripts."""
+    """Publish verified generated declarations and patch expression show operands."""
     try:
         result = Applier(config).apply()
     except (ApplyError, VerificationError, OSError) as exc:
@@ -296,6 +296,11 @@ def apply_game(config: GameConfig) -> int:
     kv("Declaration", str(result.declaration_path))
     kv("SHA-256", result.declaration_sha256)
     success(f"Published {counted(result.recipe_count, 'generated image')}.")
+    if result.patched_statements:
+        kv(
+            "Patched statements",
+            counted(len(result.patched_statements), "expression operand"),
+        )
     return 0
 
 
