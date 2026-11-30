@@ -8,12 +8,14 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
+from ...utility.atomic import is_link_like, remove_path_without_following
 from ...utility.immutability import JsonValue, thaw_json
 from ...utility.safe_paths import (
     UnsafePathError,
@@ -63,9 +65,7 @@ def _link_or_copy(source: Path, target: Path) -> None:
         target.symlink_to(source, target_is_directory=source.is_dir())
         return
     except (OSError, NotImplementedError):
-        shutil.rmtree(target, ignore_errors=True)
-        if target.is_file():
-            target.unlink(missing_ok=True)
+        remove_path_without_following(target)
     if source.is_file():
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -76,6 +76,79 @@ def _link_or_copy(source: Path, target: Path) -> None:
         return
     if source.is_dir():
         shutil.copytree(source, target, dirs_exist_ok=True)
+
+
+def _windows_junctions_supported() -> bool:
+    """Return whether this host can create directory junctions with ``mklink``."""
+
+    return os.name == "nt"
+
+
+def _create_windows_junction(source: Path, target: Path) -> bool:
+    """Create a Windows directory junction, returning whether it succeeded."""
+
+    if not _windows_junctions_supported():
+        return False
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        completed = subprocess.run(
+            [
+                "cmd",
+                "/c",
+                "mklink",
+                "/J",
+                os.fspath(target.resolve()),
+                os.fspath(source.resolve()),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if completed.returncode == 0:
+        return True
+    remove_path_without_following(target)
+    return False
+
+
+def _link_runtime_tree(source: Path, target: Path) -> None:
+    """Stage one runtime directory, preferring a Windows junction."""
+
+    if source.is_dir() and _create_windows_junction(source, target):
+        return
+    _link_or_copy(source, target)
+
+
+def _remove_probe_tree(root: Path) -> None:
+    """Recursively remove a probe workspace without following links or junctions."""
+
+    if is_link_like(root):
+        remove_path_without_following(root)
+        return
+    try:
+        entries = list(root.iterdir())
+    except FileNotFoundError:
+        return
+    for entry in entries:
+        if is_link_like(entry):
+            remove_path_without_following(entry)
+        elif entry.is_dir(follow_symlinks=False):
+            _remove_probe_tree(entry)
+        else:
+            entry.unlink(missing_ok=True)
+    root.rmdir()
+
+
+@contextmanager
+def _probe_workspace(temp_root: Path) -> Iterator[Path]:
+    """Yield a disposable workspace that is torn down without following links."""
+
+    workspace = Path(tempfile.mkdtemp(prefix="renpy-compose-probe-", dir=str(temp_root)))
+    try:
+        yield workspace
+    finally:
+        _remove_probe_tree(workspace)
 
 
 def _copy_active_scripts(request: ProbeRequest, target_game: Path) -> None:
@@ -118,7 +191,7 @@ def _prepare_workspace(request: ProbeRequest, workspace: Path) -> tuple[Path, Pa
     for name in ("renpy", "lib"):
         source = request.game_base / name
         if source.exists():
-            _link_or_copy(source, workspace / name)
+            _link_runtime_tree(source, workspace / name)
 
     if request.copy_assets:
         for source in sorted(request.game_dir.iterdir()):
@@ -640,11 +713,7 @@ def run_probe(
     temp_root = request.workspace_root or Path(tempfile.gettempdir())
     temp_root.mkdir(parents=True, exist_ok=True)
 
-    with tempfile.TemporaryDirectory(
-        prefix="renpy-compose-probe-",
-        dir=str(temp_root),
-    ) as temp_name:
-        workspace = Path(temp_name)
+    with _probe_workspace(temp_root) as workspace:
         input_path, target_game = _prepare_workspace(request, workspace)
         _lap("workspace_prep")
         report(5)
@@ -791,8 +860,8 @@ def run_probe(
         report(100)
         if request.keep_workspace:
             kept = temp_root / (workspace.name + "-kept")
-            if kept.exists():
-                shutil.rmtree(kept)
+            if kept.exists() or is_link_like(kept):
+                _remove_probe_tree(kept)
             shutil.move(str(workspace), str(kept))
         return _with_timings(manifest, timings_ms)
 

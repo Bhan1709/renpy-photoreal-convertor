@@ -99,9 +99,13 @@ WebP, and worker count and cache settings are wired into the render phase.
 
 `run_probe` copies the configured active scripts and required runtime files into
 a disposable workspace, injects `injected_probe.py`, runs the bundled
-interpreter, and parses exactly one emitted runtime manifest. Staged assets use a
-symlink, then a hardlink, then a copy, so Windows hosts without symlink
-privileges do not copy the whole game. Inside the runtime:
+interpreter, and parses exactly one emitted runtime manifest. On Windows, the
+`renpy/` and `lib/` runtime trees are staged with `mklink /J` directory junctions
+and fall back to the existing staging chain if that fails. Staged game assets
+always use a symlink, then a hardlink, then a copy, so Windows hosts without
+symlink privileges do not copy the whole game. Workspace cleanup removes
+symlinks and junctions without traversing their targets, including kept probe
+workspaces. Inside the runtime:
 
 - layered-image states are resolved with `LayeredImage._duplicate()`;
 - each resolved displayable tree is walked into a normalized layer stack
