@@ -179,7 +179,11 @@ digests are memoized in each worker's byte-bounded LRU, where the budget charges
 hashed source bytes rather than the small digest strings. Entries are keyed by
 the resolved path, the file's stat signature, and the hash kind, and are retained
 only when a second stat check confirms the file did not change while it was
-hashed.
+hashed. Decoded RGBA sources use a separate byte-bounded LRU in the same
+per-worker context: its key adds the file digest, its budget charges
+`width * height * 4` bytes, and a second stat check after decode prevents
+retaining a changed source. Each lookup returns a private copy, so cropping or
+editing alpha cannot change the cached source.
 Verification still checks every binding, so memoization changes only repeated
 reads, never coverage. The runtime probe uses the same memoized hasher for its
 source and workspace bindings, but clears the cache at `run_probe()` start so no
