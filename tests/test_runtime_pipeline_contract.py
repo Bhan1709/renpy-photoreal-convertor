@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import pickle
+import shutil
 import textwrap
 from collections.abc import Callable
 from dataclasses import replace
@@ -2004,6 +2005,150 @@ def test_staging_hardlinks_assets_when_symlinks_are_unavailable(
 
     assert target.read_bytes() == b"asset-bytes"
     assert linked == [(source, target)]
+
+
+def test_probe_stages_runtime_trees_as_windows_junctions(
+    runtime_config: GameConfig,
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    for name in ("renpy", "lib"):
+        directory = runtime_config.runtime_base / name
+        directory.mkdir()
+        (directory / f"{name}.txt").write_text(name, encoding="utf-8")
+    launcher = runtime_config.runtime_base / "launcher.py"
+    launcher.write_text("# launcher\n", encoding="utf-8")
+    request = ProbeRequest(
+        game_base=runtime_config.runtime_base,
+        game_dir=runtime_config.game_root,
+        launcher_name=launcher.name,
+        python_executable=runtime_config.runtime_executable,
+        active_script_set=("script.rpy",),
+    )
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    commands: list[list[str]] = []
+
+    def fake_run(command: list[str], **_kwargs: object) -> SimpleNamespace:
+        commands.append(list(command))
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    linked: list[tuple[Path, Path]] = []
+    real_link_or_copy = probe_runner._link_or_copy
+
+    def spy_link_or_copy(source: Path, target: Path) -> None:
+        linked.append((source, target))
+        real_link_or_copy(source, target)
+
+    monkeypatch.setattr(probe_runner, "_windows_junctions_supported", lambda: True)
+    monkeypatch.setattr(probe_runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(probe_runner, "_link_or_copy", spy_link_or_copy)
+
+    probe_runner._prepare_workspace(request, workspace)
+
+    assert len(commands) == 2
+    assert all(command[:4] == ["cmd", "/c", "mklink", "/J"] for command in commands)
+    assert {Path(command[-2]).name for command in commands} == {"renpy", "lib"}
+    assert {Path(command[-1]).name for command in commands} == {"renpy", "lib"}
+    assert {source.name for source, _ in linked} == {"chars", "runtime-proofs"}
+
+
+def test_probe_runtime_junction_failure_falls_back_to_staging(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "renpy"
+    source.mkdir()
+    (source / "runtime.txt").write_text("runtime", encoding="utf-8")
+    target = tmp_path / "workspace" / "renpy"
+
+    def fake_run(command: list[str], **_kwargs: object) -> SimpleNamespace:
+        partial = Path(command[-2])
+        partial.mkdir(parents=True, exist_ok=True)
+        (partial / "partial.txt").write_text("partial", encoding="utf-8")
+        return SimpleNamespace(returncode=1, stdout="", stderr="mklink failed")
+
+    fallback: list[tuple[Path, Path]] = []
+
+    monkeypatch.setattr(probe_runner, "_windows_junctions_supported", lambda: True)
+    monkeypatch.setattr(probe_runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(
+        probe_runner,
+        "_link_or_copy",
+        lambda source_path, target_path: fallback.append((source_path, target_path)),
+    )
+
+    probe_runner._link_runtime_tree(source, target)
+
+    assert fallback == [(source, target)]
+    assert not target.exists()
+
+
+def test_probe_workspace_cleanup_does_not_rmtree_junctions(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    junction = workspace / "linked"
+    real_directory = workspace / "real"
+    junction.mkdir(parents=True)
+    real_directory.mkdir()
+    (real_directory / "file.txt").write_text("payload", encoding="utf-8")
+    real_rmtree = shutil.rmtree
+
+    def guarded_rmtree(path: str, *args: object, **kwargs: object) -> None:
+        if Path(path) == junction:
+            raise AssertionError("workspace cleanup traversed a junction")
+        real_rmtree(path, *args, **kwargs)
+
+    original_is_junction = getattr(Path, "is_junction", lambda _self: False)
+
+    def fake_is_junction(self: Path) -> bool:
+        return self == junction or bool(original_is_junction(self))
+
+    monkeypatch.setattr(probe_runner.shutil, "rmtree", guarded_rmtree)
+    monkeypatch.setattr(Path, "is_junction", fake_is_junction, raising=False)
+
+    probe_runner._remove_probe_tree(workspace)
+
+    assert not workspace.exists()
+
+
+def test_probe_cleans_workspace_with_junction_aware_removal(
+    runtime_config: GameConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    launcher = runtime_config.runtime_base / "launcher.py"
+    launcher.write_text("# launcher\n", encoding="utf-8")
+    removed: list[Path] = []
+    real_remove = probe_runner._remove_probe_tree
+
+    def spy_remove(path: Path) -> None:
+        if path.name.startswith("renpy-compose-probe-"):
+            removed.append(path)
+        real_remove(path)
+
+    monkeypatch.setattr(probe_runner, "_remove_probe_tree", spy_remove)
+    monkeypatch.setattr(
+        probe_runner.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=9, stdout="out", stderr="runtime failed"
+        ),
+    )
+    request = ProbeRequest(
+        game_base=runtime_config.runtime_base,
+        game_dir=runtime_config.game_root,
+        launcher_name=launcher.name,
+        python_executable=runtime_config.runtime_executable,
+        active_script_set=("script.rpy",),
+    )
+
+    with pytest.raises(RuntimeProbeError, match="exited with status 9"):
+        probe_runner.run_probe(request)
+
+    assert len(removed) == 1
+    assert removed[0].name.startswith("renpy-compose-probe-")
 
 
 def test_verification_rehashes_a_changed_source_after_memoization(

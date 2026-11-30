@@ -390,6 +390,12 @@ def _remove_path_without_following(path: Path) -> None:
         path.unlink(missing_ok=True)
 
 
+def remove_path_without_following(path: str | Path) -> None:
+    """Remove one path without following a symlink or Windows junction."""
+
+    _remove_path_without_following(Path(path))
+
+
 def directory_transaction_journal_path(target_directory: str | Path) -> Path:
     """Return the durable journal path for one directory replacement."""
     target = _resolved_path(target_directory)
@@ -1693,4 +1699,5 @@ __all__ = [
     "recover_directory_transaction_journal",
     "recover_orphan_directory_transaction_stages",
     "recover_transaction_journal",
+    "remove_path_without_following",
 ]
