@@ -12,8 +12,8 @@ from ..config import GameConfig
 from ..errors import ManifestError, VerificationError
 from ..recipes import rendered_declaration_text
 from ..render.guards import normalize_source_path
-from ..render.hashes import sha256_bytes, sha256_file
-from ..runtime_manifest.schema import RuntimeManifest, canonical_hash
+from ..render.hashes import memoized_sha256_file, sha256_bytes
+from ..runtime_manifest.schema import RecipeRecord, RuntimeManifest, canonical_hash
 from ..runtime_manifest.validate import validate_runtime_manifest
 
 
@@ -45,7 +45,6 @@ class VerificationResult:
         """Return a report-friendly representation."""
         return {
             "ok": self.ok,
-            "schema": self.manifest.schema,
             "diagnostics": tuple(self.diagnostics),
             "checks": dict(self.checks),
         }
@@ -60,13 +59,16 @@ def verify_runtime_manifest(
     """Verify source bindings, proofs, hashes, and declaration constraints."""
     diagnostics: list[str] = []
     checks: dict[str, JsonValue] = {}
+    recipes_by_id: dict[str, RecipeRecord] = {}
+    for recipe in manifest.recipes:
+        recipes_by_id.setdefault(recipe.recipe_id, recipe)
 
     try:
         validate_runtime_manifest(manifest)
-        checks["schema"] = True
+        checks["manifest"] = True
     except (ManifestError, TypeError, ValueError) as exc:
-        checks["schema"] = False
-        diagnostics.append(f"manifest schema validation failed: {exc}")
+        checks["manifest"] = False
+        diagnostics.append(f"manifest validation failed: {exc}")
 
     active = set(config.active_script_set)
     manifest_scripts = set(manifest.game.active_script_set)
@@ -85,7 +87,7 @@ def verify_runtime_manifest(
         if not path.is_file():
             script_mismatches.append(f"{relative}: missing")
             continue
-        actual = sha256_file(path)
+        actual = memoized_sha256_file(path)
         if expected != actual:
             script_mismatches.append(f"{relative}: {expected!r} != {actual}")
     for relative in sorted(set(manifest.game.script_hashes) - active):
@@ -99,7 +101,7 @@ def verify_runtime_manifest(
         if asset_path is None:
             asset_mismatches.append(f"{relative}: missing")
             continue
-        actual = sha256_file(asset_path)
+        actual = memoized_sha256_file(asset_path)
         if expected != actual:
             asset_mismatches.append(f"{relative}: {expected!r} != {actual}")
     checks["asset_hashes"] = not asset_mismatches
@@ -195,7 +197,7 @@ def verify_runtime_manifest(
                 f"{recipe.recipe_id}: runtime proof artifact is missing: {relative}"
             )
             continue
-        actual = sha256_file(artifact)
+        actual = memoized_sha256_file(artifact)
         if actual != expected:
             artifact_mismatches.append(
                 f"{recipe.recipe_id}: runtime proof artifact hash mismatch"
@@ -220,7 +222,7 @@ def verify_runtime_manifest(
     for recipe in manifest.recipes:
         if recipe.renderer not in {"pillow", "renpy"} or not recipe.declaration_name:
             continue
-        declaration = rendered_declaration_text(recipe).encode("utf-8")
+        declaration = rendered_declaration_text(recipe, manifest).encode("utf-8")
         expected = sha256_bytes(declaration)
         declaration_hashes[recipe.recipe_id] = expected
         recorded_value = recipe.guards.get("declaration_hash")
@@ -237,13 +239,9 @@ def verify_runtime_manifest(
     diagnostics.extend(f"invalid recipe: {item}" for item in invalid_recipes)
 
     for rewrite in manifest.rewrites:
-        expected_name = next(
-            (
-                recipe.declaration_name
-                for recipe in manifest.recipes
-                if recipe.recipe_id == rewrite.recipe_id
-            ),
-            "",
+        expected_recipe = recipes_by_id.get(rewrite.recipe_id)
+        expected_name = (
+            expected_recipe.declaration_name if expected_recipe is not None else ""
         )
         if rewrite.declaration_name != expected_name:
             bad_declarations.append(
@@ -260,6 +258,16 @@ def verify_runtime_manifest(
     checks["determinism"] = bool(manifest.determinism)
     if not manifest.determinism:
         diagnostics.append("manifest has no determinism context")
+    recorded_validation_mode = manifest.determinism.get("validation_mode")
+    guard_validation_mode = manifest.guards.get("validation_mode")
+    checks["validation_mode"] = (
+        recorded_validation_mode == config.validation_mode
+        and guard_validation_mode == config.validation_mode
+    )
+    if not checks["validation_mode"]:
+        diagnostics.append(
+            "manifest validation mode does not match the configured mode"
+        )
 
     identity_mismatches = [
         recipe.recipe_id

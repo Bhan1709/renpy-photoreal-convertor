@@ -14,6 +14,7 @@ from .orchestrate import (
     DryRunReport,
     clean_generated_output,
     clean_generated_output_dir,
+    clean_render_cache,
 )
 from .verify import VerificationResult, verify_runtime_manifest
 
@@ -24,5 +25,6 @@ __all__ = [
     "VerificationResult",
     "clean_generated_output",
     "clean_generated_output_dir",
+    "clean_render_cache",
     "verify_runtime_manifest",
 ]

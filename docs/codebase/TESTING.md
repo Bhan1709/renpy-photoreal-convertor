@@ -19,7 +19,7 @@ CI runs the same suite together with Ruff and mypy.
 ### 2) Test Layout
 
 - Tests live under `tests/`, named `test_<area>.py`.
-- `tests/conftest.py` provides shared schema-valid v2 runtime manifest fixtures; feature-specific helpers stay local to their module.
+- `tests/conftest.py` provides shared schema-valid versionless runtime manifest fixtures; feature-specific helpers stay local to their module.
 - Production code remains under `src/`.
 
 | Test file | Coverage |
@@ -32,8 +32,8 @@ CI runs the same suite together with Ruff and mypy.
 | `tests/test_module_state_guards.py` | AST regression preventing mutable module-level runtime state |
 | `tests/test_pipeline.py` | Pipeline delegation, config refresh, and dry run |
 | `tests/test_restore_transaction.py` | Journaled archive/source restoration, nested publication, link rejection, rollback |
-| `tests/test_runtime_manifest_contract.py` | Strict v2 manifest schema, immutability, stack identity, routing decisions, and validation |
-| `tests/test_runtime_pipeline_contract.py` | Stack dedupe, capability routing, Tier 1 host compositing, generated declarations, apply, probe-free dry run |
+| `tests/test_runtime_manifest_contract.py` | Strict versionless manifest schema, immutability, character provenance, stack identity, routing decisions, and validation |
+| `tests/test_runtime_pipeline_contract.py` | Stack dedupe, capability routing, Tier 1 host compositing, character output layout, generated declarations, apply, probe-free dry run |
 | `tests/test_staging.py` | Supported-file staging and uppercase extensions |
 
 ### 3) Test Scope Matrix
@@ -48,7 +48,7 @@ CI runs the same suite together with Ruff and mypy.
 
 - `tmp_path` provides isolated game, config, and report directories.
 - `monkeypatch` replaces probe execution, config loading, and publication boundaries without touching real game assets or launching a Ren'Py process.
-- Schema-valid v2 runtime manifests drive resolution, dedupe, routing, compositing, and apply assertions directly.
+- Schema-valid versionless runtime manifests drive resolution, dedupe, routing, compositing, character association, and apply assertions directly.
 - Typer commands run through `CliRunner`, including nonzero exit codes and option propagation.
 - Dry-run assertions verify that no probe is launched and no configured output is written.
 - Tests must not read or write `src/renpy_game/` game assets.

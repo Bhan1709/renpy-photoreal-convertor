@@ -42,6 +42,7 @@ def test_write_config_preserves_only_runtime_fields(
                 "output_dir": "custom/composites",
                 "report_dir": "custom/reports",
                 "runtime_manifest_path": "custom/reports/manifest.json",
+                "character_manifest_path": "custom/reports/characters.json",
                 "declaration_path": "game/zz_generated_composites.rpy",
                 "report_path": "custom/reports/report.json",
             }
@@ -65,7 +66,7 @@ def test_write_config_preserves_only_runtime_fields(
     )
 
     payload = json.loads(written.read_text(encoding="utf-8"))
-    assert payload["schema"] == 3
+    assert "schema" not in payload
     assert payload["active_script_set"] == ["script.rpy"]
     assert payload["probe"]["max_candidates"] == 17
     assert "default" in payload["determinism_profiles"]
@@ -74,6 +75,7 @@ def test_write_config_preserves_only_runtime_fields(
     assert payload["output_dir"] == "custom/composites"
     assert payload["report_dir"] == "custom/reports"
     assert payload["runtime_manifest_path"] == "custom/reports/manifest.json"
+    assert payload["character_manifest_path"] == "custom/reports/characters.json"
     assert payload["declaration_path"] == "game/zz_generated_composites.rpy"
     assert payload["report_path"] == "custom/reports/report.json"
     for obsolete in ("compose_modes", "path_aliases", "extracted_archives"):

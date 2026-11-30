@@ -17,13 +17,33 @@ from typing import Literal, cast
 
 from ...utility.immutability import JsonValue
 
-MANIFEST_SCHEMA = "renpy-compose-runtime-v2"
-
 Compositor = Literal["layeredimage", "screen", "expression", "passthrough"]
 Renderer = Literal["pillow", "renpy", "unresolved"]
+CharacterStatus = Literal["runtime", "curated", "ambiguous", "unbound"]
+CharacterAliasKind = Literal[
+    "store_variable",
+    "namespaced_variable",
+    "image_tag",
+    "display_name",
+    "curated",
+]
+SpeakerResolution = Literal["character", "quoted_name", "expression", "narration"]
 
 _COMPOSITORS = frozenset({"layeredimage", "screen", "expression", "passthrough"})
 _RENDERERS = frozenset({"pillow", "renpy", "unresolved"})
+_CHARACTER_STATUSES = frozenset({"runtime", "curated", "ambiguous", "unbound"})
+_CHARACTER_ALIAS_KINDS = frozenset(
+    {
+        "store_variable",
+        "namespaced_variable",
+        "image_tag",
+        "display_name",
+        "curated",
+    }
+)
+_SPEAKER_RESOLUTIONS = frozenset(
+    {"character", "quoted_name", "expression", "narration"}
+)
 _DISPLAYABLE_KINDS = frozenset(
     {"image", "image_name", "null", "displayable", "unknown"}
 )
@@ -132,6 +152,13 @@ def _require_renderer(value: object, label: str) -> Renderer:
     return cast(Renderer, raw)
 
 
+def _require_choice(value: object, choices: frozenset[str], label: str) -> str:
+    raw = _require_str(value, label)
+    if raw not in choices:
+        raise ValueError(f"unknown {label}: {raw!r}")
+    return raw
+
+
 def _freeze_json(value: object, label: str) -> JsonValue:
     if value is None or isinstance(value, (str, bool)):
         return cast(JsonValue, value)
@@ -196,7 +223,6 @@ class RuntimeInfo:
     version: str
     executable: str
     runtime_hashes: Mapping[str, str] = field(default_factory=dict)
-    probe_revision: str = ""
     capabilities: Mapping[str, JsonValue] = field(default_factory=dict)
 
     @classmethod
@@ -208,11 +234,6 @@ class RuntimeInfo:
             runtime_hashes=_freeze_str_mapping(
                 raw.get("runtime_hashes", {}), "runtime.runtime_hashes"
             ),
-            probe_revision=_require_str(
-                raw.get("probe_revision", ""),
-                "runtime.probe_revision",
-                nonempty=False,
-            ),
             capabilities=_freeze_json_mapping(
                 raw.get("capabilities", {}), "runtime.capabilities"
             ),
@@ -223,7 +244,6 @@ class RuntimeInfo:
             "version": self.version,
             "executable": self.executable,
             "runtime_hashes": dict(self.runtime_hashes),
-            "probe_revision": self.probe_revision,
             "capabilities": dict(self.capabilities),
         }
 
@@ -780,6 +800,7 @@ class UsageRecord:
     determinism_context: str = ""
     compositor: Compositor = "passthrough"
     proof_id: str | None = None
+    character_ids: tuple[str, ...] = ()
     store: Mapping[str, JsonValue] = field(default_factory=dict)
     metadata: Mapping[str, JsonValue] = field(default_factory=dict)
 
@@ -816,6 +837,9 @@ class UsageRecord:
                 raw.get("compositor", "passthrough"), "usage compositor"
             ),
             proof_id=_optional_str(raw.get("proof_id"), "usage proof_id"),
+            character_ids=_require_tuple_str(
+                raw.get("character_ids", []), "usage character_ids"
+            ),
             store=_freeze_json_mapping(raw.get("store", {}), "usage store"),
             metadata=_freeze_json_mapping(raw.get("metadata", {}), "usage metadata"),
         )
@@ -838,6 +862,7 @@ class UsageRecord:
             "determinism_context": self.determinism_context,
             "compositor": self.compositor,
             "proof_id": self.proof_id,
+            "character_ids": tuple(self.character_ids),
             "store": dict(self.store),
             "metadata": dict(self.metadata),
         }
@@ -919,6 +944,7 @@ class RecipeRecord:
     guards: Mapping[str, JsonValue] = field(default_factory=dict)
     stack_hash: str = ""
     pixel_hash: str | None = None
+    character_ids: tuple[str, ...] = ()
     diagnostics: tuple[str, ...] = ()
 
     @classmethod
@@ -959,6 +985,9 @@ class RecipeRecord:
                 raw.get("stack_hash", ""), "recipe stack_hash", nonempty=False
             ),
             pixel_hash=_optional_str(raw.get("pixel_hash"), "recipe pixel_hash"),
+            character_ids=_require_tuple_str(
+                raw.get("character_ids", []), "recipe character_ids"
+            ),
             diagnostics=_require_tuple_str(raw.get("diagnostics", []), "recipe diagnostics"),
         )
 
@@ -977,6 +1006,7 @@ class RecipeRecord:
             "guards": dict(self.guards),
             "stack_hash": self.stack_hash,
             "pixel_hash": self.pixel_hash,
+            "character_ids": tuple(self.character_ids),
             "diagnostics": tuple(self.diagnostics),
         }
 
@@ -1045,6 +1075,7 @@ class RewriteRecord:
     guard: str | None = None
     kind: str = "override"
     declaration_hash: str = ""
+    character_ids: tuple[str, ...] = ()
     metadata: Mapping[str, JsonValue] = field(default_factory=dict)
 
     @classmethod
@@ -1069,6 +1100,9 @@ class RewriteRecord:
                 "rewrite declaration_hash",
                 nonempty=False,
             ),
+            character_ids=_require_tuple_str(
+                raw.get("character_ids", []), "rewrite character_ids"
+            ),
             metadata=_freeze_json_mapping(raw.get("metadata", {}), "rewrite metadata"),
         )
 
@@ -1084,19 +1118,194 @@ class RewriteRecord:
             "guard": self.guard,
             "kind": self.kind,
             "declaration_hash": self.declaration_hash,
+            "character_ids": tuple(self.character_ids),
             "metadata": dict(self.metadata),
         }
 
 
 @dataclass(frozen=True)
+class CharacterRecord:
+    """A runtime-observed or curated character identity."""
+
+    character_id: str
+    slug: str
+    display_name: str
+    status: CharacterStatus
+    aliases: tuple[str, ...] = ()
+    image_tags: tuple[str, ...] = ()
+    say_count: int = 0
+    say_with_image_count: int = 0
+    source_file: str = ""
+    source_line: int = 0
+    class_name: str = ""
+    primary_alias: str = ""
+    provenance: str = ""
+    diagnostics: tuple[str, ...] = ()
+
+    @classmethod
+    def from_dict(cls, data: object) -> CharacterRecord:
+        raw = _require_mapping(data, "character")
+        status = _require_choice(
+            raw.get("status"), _CHARACTER_STATUSES, "character status"
+        )
+        return cls(
+            character_id=_require_str(raw.get("character_id"), "character id"),
+            slug=_require_str(raw.get("slug"), "character slug"),
+            display_name=_require_str(
+                raw.get("display_name", ""), "character display_name", nonempty=False
+            ),
+            status=cast(CharacterStatus, status),
+            aliases=_require_tuple_str(raw.get("aliases", []), "character aliases"),
+            image_tags=_require_tuple_str(
+                raw.get("image_tags", []), "character image_tags"
+            ),
+            say_count=_require_int(raw.get("say_count", 0), "character say_count"),
+            say_with_image_count=_require_int(
+                raw.get("say_with_image_count", 0), "character say_with_image_count"
+            ),
+            source_file=_require_str(
+                raw.get("source_file", ""), "character source_file", nonempty=False
+            ),
+            source_line=_require_int(
+                raw.get("source_line", 0), "character source_line"
+            ),
+            class_name=_require_str(
+                raw.get("class_name", ""), "character class_name", nonempty=False
+            ),
+            primary_alias=_require_str(
+                raw.get("primary_alias", ""), "character primary_alias", nonempty=False
+            ),
+            provenance=_require_str(
+                raw.get("provenance", ""), "character provenance", nonempty=False
+            ),
+            diagnostics=_require_tuple_str(
+                raw.get("diagnostics", []), "character diagnostics"
+            ),
+        )
+
+    def to_dict(self) -> dict[str, JsonValue]:
+        return {
+            "character_id": self.character_id,
+            "slug": self.slug,
+            "display_name": self.display_name,
+            "status": self.status,
+            "aliases": tuple(self.aliases),
+            "image_tags": tuple(self.image_tags),
+            "say_count": self.say_count,
+            "say_with_image_count": self.say_with_image_count,
+            "source_file": self.source_file,
+            "source_line": self.source_line,
+            "class_name": self.class_name,
+            "primary_alias": self.primary_alias,
+            "provenance": self.provenance,
+            "diagnostics": tuple(self.diagnostics),
+        }
+
+
+@dataclass(frozen=True)
+class CharacterAliasRecord:
+    """One runtime, syntactic, or curated alias to a character identity."""
+
+    alias: str
+    alias_kind: CharacterAliasKind
+    character_id: str
+    confidence: str
+    source: str
+    script: str = ""
+    line: int = 0
+
+    @classmethod
+    def from_dict(cls, data: object) -> CharacterAliasRecord:
+        raw = _require_mapping(data, "character alias")
+        alias_kind = _require_choice(
+            raw.get("alias_kind"), _CHARACTER_ALIAS_KINDS, "character alias kind"
+        )
+        return cls(
+            alias=_require_str(raw.get("alias"), "character alias"),
+            alias_kind=cast(CharacterAliasKind, alias_kind),
+            character_id=_require_str(
+                raw.get("character_id"), "character alias character_id"
+            ),
+            confidence=_require_str(
+                raw.get("confidence"), "character alias confidence"
+            ),
+            source=_require_str(raw.get("source"), "character alias source"),
+            script=_require_str(
+                raw.get("script", ""), "character alias script", nonempty=False
+            ),
+            line=_require_int(raw.get("line", 0), "character alias line"),
+        )
+
+    def to_dict(self) -> dict[str, JsonValue]:
+        return {
+            "alias": self.alias,
+            "alias_kind": self.alias_kind,
+            "character_id": self.character_id,
+            "confidence": self.confidence,
+            "source": self.source,
+            "script": self.script,
+            "line": self.line,
+        }
+
+
+@dataclass(frozen=True)
+class SpeakerObservationRecord:
+    """An aggregated say-statement speaker token with runtime provenance."""
+
+    alias: str
+    count: int
+    script: str
+    line: int
+    resolution: SpeakerResolution
+    matched_character_id: str | None = None
+    say_with_image_count: int = 0
+
+    @classmethod
+    def from_dict(cls, data: object) -> SpeakerObservationRecord:
+        raw = _require_mapping(data, "speaker observation")
+        resolution = _require_choice(
+            raw.get("resolution"), _SPEAKER_RESOLUTIONS, "speaker resolution"
+        )
+        return cls(
+            alias=_require_str(raw.get("alias"), "speaker observation alias"),
+            count=_require_int(raw.get("count"), "speaker observation count"),
+            script=_require_str(
+                raw.get("script", ""), "speaker observation script", nonempty=False
+            ),
+            line=_require_int(raw.get("line", 0), "speaker observation line"),
+            resolution=cast(SpeakerResolution, resolution),
+            matched_character_id=_optional_str(
+                raw.get("matched_character_id"), "speaker observation character id"
+            ),
+            say_with_image_count=_require_int(
+                raw.get("say_with_image_count", 0),
+                "speaker observation say_with_image_count",
+            ),
+        )
+
+    def to_dict(self) -> dict[str, JsonValue]:
+        return {
+            "alias": self.alias,
+            "count": self.count,
+            "script": self.script,
+            "line": self.line,
+            "resolution": self.resolution,
+            "matched_character_id": self.matched_character_id,
+            "say_with_image_count": self.say_with_image_count,
+        }
+
+
+@dataclass(frozen=True)
 class RuntimeManifest:
-    schema: str
     runtime: RuntimeInfo
     game: GameInfo
     determinism: Mapping[str, JsonValue]
     guards: Mapping[str, JsonValue]
     images: tuple[ImageDefinition, ...]
     screens: tuple[ScreenDefinition, ...]
+    characters: tuple[CharacterRecord, ...]
+    character_aliases: tuple[CharacterAliasRecord, ...]
+    speaker_observations: tuple[SpeakerObservationRecord, ...]
     usages: tuple[UsageRecord, ...]
     candidates: tuple[CandidateRecord, ...]
     proofs: tuple[ProofRecord, ...]
@@ -1108,11 +1317,7 @@ class RuntimeManifest:
     @classmethod
     def from_dict(cls, data: object) -> RuntimeManifest:
         raw = _require_mapping(data, "runtime manifest")
-        schema = _require_str(raw.get("schema"), "manifest schema")
-        if schema != MANIFEST_SCHEMA:
-            raise ValueError(f"unsupported runtime manifest schema: {schema}")
         return cls(
-            schema=schema,
             runtime=RuntimeInfo.from_dict(raw.get("runtime")),
             game=GameInfo.from_dict(raw.get("game")),
             determinism=_freeze_json_mapping(
@@ -1126,6 +1331,18 @@ class RuntimeManifest:
             screens=tuple(
                 ScreenDefinition.from_dict(item)
                 for item in cast(Sequence[object], raw.get("screens", []))
+            ),
+            characters=tuple(
+                CharacterRecord.from_dict(item)
+                for item in cast(Sequence[object], raw.get("characters", []))
+            ),
+            character_aliases=tuple(
+                CharacterAliasRecord.from_dict(item)
+                for item in cast(Sequence[object], raw.get("character_aliases", []))
+            ),
+            speaker_observations=tuple(
+                SpeakerObservationRecord.from_dict(item)
+                for item in cast(Sequence[object], raw.get("speaker_observations", []))
             ),
             usages=tuple(
                 UsageRecord.from_dict(item)
@@ -1153,13 +1370,19 @@ class RuntimeManifest:
 
     def to_dict(self) -> dict[str, JsonValue]:
         return {
-            "schema": self.schema,
             "runtime": self.runtime.to_dict(),
             "game": self.game.to_dict(),
             "determinism": dict(self.determinism),
             "guards": dict(self.guards),
             "images": tuple(image.to_dict() for image in self.images),
             "screens": tuple(screen.to_dict() for screen in self.screens),
+            "characters": tuple(character.to_dict() for character in self.characters),
+            "character_aliases": tuple(
+                alias.to_dict() for alias in self.character_aliases
+            ),
+            "speaker_observations": tuple(
+                observation.to_dict() for observation in self.speaker_observations
+            ),
             "usages": tuple(usage.to_dict() for usage in self.usages),
             "candidates": tuple(candidate.to_dict() for candidate in self.candidates),
             "proofs": tuple(proof.to_dict() for proof in self.proofs),
@@ -1171,8 +1394,9 @@ class RuntimeManifest:
 
 
 __all__ = [
-    "MANIFEST_SCHEMA",
     "CandidateRecord",
+    "CharacterAliasRecord",
+    "CharacterRecord",
     "ConditionDefinition",
     "DisplayableDescriptor",
     "GameInfo",
@@ -1186,6 +1410,7 @@ __all__ = [
     "RuntimeManifest",
     "ScreenDefinition",
     "ScreenNodeDefinition",
+    "SpeakerObservationRecord",
     "UsageRecord",
     "canonical_hash",
 ]

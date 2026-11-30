@@ -42,6 +42,14 @@ class Python:
     pass
 
 
+class If:
+    pass
+
+
+class Define:
+    pass
+
+
 class PyCode:
     def __init__(self, source: str) -> None:
         self.source = source
@@ -62,6 +70,13 @@ def _python_node(source: str, *, line: int, pycode: bool = True) -> Any:
     return node
 
 
+def _if_node(entries: Sequence[tuple[str, Sequence[Any]]], *, line: int) -> Any:
+    node = _node(If, line=line, imspec=())
+    node.entries = [(condition, list(block)) for condition, block in entries]
+    node.next = []
+    return node
+
+
 def load_probe(
     monkeypatch: pytest.MonkeyPatch,
     statements: Sequence[Any],
@@ -78,6 +93,8 @@ def load_probe(
     ast_module.Hide = Hide
     ast_module.Label = Label
     ast_module.Python = Python
+    ast_module.If = If
+    ast_module.Define = Define
 
     game_module = types.ModuleType("renpy.game")
     game_module.script = types.SimpleNamespace(all_stmts=list(statements))
@@ -98,6 +115,8 @@ def load_probe(
         compile(SOURCE.read_text(encoding="utf-8"), str(SOURCE), "exec"), namespace
     )
     namespace["_ACTIVE_SCRIPTS"] = ("script.rpy",)
+    namespace["_PROGRESS_LAST"] = -1
+    namespace["_PROGRESS_LAST_DETAIL"] = ""
     return namespace
 
 
@@ -106,11 +125,103 @@ def test_probe_writes_progress_checkpoint(monkeypatch: pytest.MonkeyPatch, tmp_p
     checkpoint = tmp_path / "probe-progress.json"
     probe["_PROGRESS_PATH"] = str(checkpoint)
     probe["_PROGRESS_LAST"] = -1
+    probe["_PROGRESS_LAST_DETAIL"] = ""
 
     probe["_write_progress"](40)
     payload = json.loads(checkpoint.read_text(encoding="utf-8"))
 
     assert payload == {"completed": 40, "total": 100}
+
+
+def test_probe_progress_detail_updates_at_same_percent(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    checkpoint = tmp_path / "probe-progress.json"
+    probe["_PROGRESS_PATH"] = str(checkpoint)
+    probe["_PROGRESS_LAST"] = -1
+    probe["_PROGRESS_LAST_DETAIL"] = ""
+
+    probe["_write_progress"](40, detail="renderer:starting")
+    assert json.loads(checkpoint.read_text(encoding="utf-8")) == {
+        "completed": 40,
+        "total": 100,
+        "detail": "renderer:starting",
+    }
+
+    probe["_write_progress"](40, detail="renderer:started")
+    assert json.loads(checkpoint.read_text(encoding="utf-8")) == {
+        "completed": 40,
+        "total": 100,
+        "detail": "renderer:started",
+    }
+
+
+def test_probe_progress_keeps_detail_when_omitted(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    checkpoint = tmp_path / "probe-progress.json"
+    probe["_PROGRESS_PATH"] = str(checkpoint)
+    probe["_PROGRESS_LAST"] = -1
+    probe["_PROGRESS_LAST_DETAIL"] = ""
+
+    probe["_write_progress"](40, detail="renderer:started")
+    probe["_write_progress"](40)
+
+    assert json.loads(checkpoint.read_text(encoding="utf-8")) == {
+        "completed": 40,
+        "total": 100,
+        "detail": "renderer:started",
+    }
+
+
+def test_probe_manifest_json_is_compact(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    probe = load_probe(monkeypatch, [])
+    output = tmp_path / "manifest.json"
+    payload = {"z": 1, "a": {"label": "é"}, "n": [True, None]}
+
+    probe["_write_manifest"](payload, str(output))
+    raw = output.read_bytes()
+
+    assert raw == b'{"a":{"label":"\xc3\xa9"},"n":[true,null],"z":1}\n'
+    assert json.loads(raw) == payload
+
+
+def test_start_renderer_publishes_fine_grained_checkpoints(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    calls: list[tuple[int, str]] = []
+    probe["_write_progress"] = lambda completed, total=None, detail=None: calls.append(
+        (int(completed), str(detail))
+    )
+
+    renpy = probe["renpy"]
+
+    class FakeInterface:
+        def __init__(self) -> None:
+            renpy.game.interface = self
+
+        def start(self) -> None:
+            calls.append((-1, "interface.start"))
+
+    renpy.game.interface = None
+    renpy.display = types.SimpleNamespace(
+        core=types.SimpleNamespace(Interface=FakeInterface)
+    )
+
+    probe["_start_renderer"]()
+
+    assert calls == [
+        (18, "renderer:enter"),
+        (18, "renderer:interface_constructing"),
+        (18, "renderer:interface_constructed"),
+        (19, "renderer:starting"),
+        (-1, "interface.start"),
+        (19, "renderer:started"),
+    ]
+    assert probe["_RENDERER_STARTED"] is True
 
 
 def test_dynamic_show_expression_is_skipped_without_type_error(
@@ -123,7 +234,7 @@ def test_dynamic_show_expression_is_skipped_without_type_error(
     )
     probe = load_probe(monkeypatch, [node])
 
-    specs, _ = probe["_ast_show_specs"]()
+    specs, _, _ = probe["_ast_show_specs"]()
 
     assert specs == []
     assert any(
@@ -143,7 +254,7 @@ def test_literal_show_expression_unwraps_the_quoted_operand(
     )
     probe = load_probe(monkeypatch, [node])
 
-    specs, _ = probe["_ast_show_specs"]()
+    specs, _, _ = probe["_ast_show_specs"]()
 
     assert specs == [
         ("bgs/playerCabin/broken/q1BrokenEv.jpg", (), "script.rpy", 7643)
@@ -162,7 +273,7 @@ def test_literal_show_statement_captures_preceding_python_assignments(
     ]
     probe = load_probe(monkeypatch, statements)
 
-    specs, states = probe["_ast_show_specs"]()
+    specs, states, _ = probe["_ast_show_specs"]()
 
     assert specs == [("am", ("ae6", "ab4", "am4"), "script.rpy", 12)]
     assert states == [{"amberOutfit": 4.1, "amberHair": 1}]
@@ -178,7 +289,7 @@ def test_label_boundary_clears_preceding_python_assignments(
     ]
     probe = load_probe(monkeypatch, statements)
 
-    _, states = probe["_ast_show_specs"]()
+    _, states, _ = probe["_ast_show_specs"]()
 
     assert states == [{}]
 
@@ -239,6 +350,105 @@ def test_false_literal_assignment_is_kept_as_a_projection_value(
     assert candidates[0]["store_projection"] == {"penelopeTiara": False}
 
 
+def test_branch_equality_is_projected_even_for_an_unrelated_image_variable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A layered image can be shown only inside ``if randomPuzzle == 3`` while
+    # its own layers read ``tile1Status``.  Both facts are needed to prove the
+    # stack; neither may be guessed from a runtime default.
+    assignment = _python_node("tile1Status = 1", line=12)
+    show = _node(Show, line=13, imspec=(("tile1",), [], None))
+    branch = _if_node([("randomPuzzle == 3", [assignment, show])], line=11)
+    probe = load_probe(monkeypatch, [branch, assignment, show])
+    probe["_IMAGES"] = [
+        {
+            "name": "tile1",
+            "kind": "layeredimage",
+            "asset_paths": (),
+            "layers": [
+                {
+                    "conditions": [
+                        {"condition": "randomPuzzle == 3 and tile1Status == 1"}
+                    ]
+                }
+            ],
+        }
+    ]
+    probe["_LAYERED_IMAGE_NAMES"] = {"tile1"}
+
+    candidates = probe["_ast_candidate_proposals"]()
+
+    assert len(candidates) == 1
+    assert candidates[0]["store_projection"] == {
+        "randomPuzzle": 3,
+        "tile1Status": 1,
+    }
+    assert any(
+        item.startswith("branch_projection:") for item in candidates[0]["diagnostics"]
+    )
+
+
+def test_branch_constraints_do_not_re_walk_if_successors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CountingNext(list[Any]):
+        def __init__(self, values: Sequence[Any]) -> None:
+            super().__init__(values)
+            self.iterations = 0
+
+        def __iter__(self) -> Any:
+            self.iterations += 1
+            return super().__iter__()
+
+    first_show = _node(Show, line=13, imspec=(("tile1",), [], None))
+    second_show = _node(Show, line=15, imspec=(("tile2",), [], None))
+    tail = _node(Show, line=17, imspec=(("tile3",), [], None))
+    first = _if_node([("tile1Status == 1", [first_show])], line=11)
+    second = _if_node([("tile2Status == 2", [second_show])], line=14)
+    successors = CountingNext([tail])
+    first.next = successors
+    second.next = successors
+
+    probe = load_probe(monkeypatch, [first, first_show, second, second_show, tail])
+    constraints = probe["_ast_branch_constraints"](
+        [first, first_show, second, second_show, tail], (If,)
+    )
+
+    assert constraints[id(first_show)] == {"tile1Status": 1}
+    assert constraints[id(second_show)] == {"tile2Status": 2}
+    assert successors.iterations == 0
+
+
+def test_branch_condition_uses_only_exact_equality(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    show = _node(Show, line=13, imspec=(("tile1",), [], None))
+    branch = _if_node(
+        [("tile1Status % 2 != 0 and randomPuzzle == 1", [show])], line=11
+    )
+    probe = load_probe(monkeypatch, [branch, show])
+    probe["_IMAGES"] = [
+        {
+            "name": "tile1",
+            "kind": "layeredimage",
+            "asset_paths": (),
+            "layers": [
+                {
+                    "conditions": [
+                        {"condition": "randomPuzzle == 1 and tile1Status == 1"}
+                    ]
+                }
+            ],
+        }
+    ]
+    probe["_LAYERED_IMAGE_NAMES"] = {"tile1"}
+
+    candidates = probe["_ast_candidate_proposals"]()
+
+    assert len(candidates) == 1
+    assert candidates[0]["store_projection"] == {"randomPuzzle": 1}
+
+
 def test_expression_displayable_unwraps_a_quoted_literal(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -275,7 +485,7 @@ def test_sticky_attributes_carry_across_consecutive_shows(
         }
     ]
 
-    specs, _ = probe["_ast_show_specs"]()
+    specs, _, _ = probe["_ast_show_specs"]()
 
     assert specs == [
         ("eileen", ("happy", "casual"), "script.rpy", 10),
@@ -312,7 +522,7 @@ def test_hide_and_scene_clear_sticky_attributes(
         }
     ]
 
-    specs, _ = probe["_ast_show_specs"]()
+    specs, _, _ = probe["_ast_show_specs"]()
 
     assert [item[1] for item in specs] == [
         ("happy", "casual"),
@@ -377,6 +587,371 @@ def test_host_capable_stack_skips_the_runtime_pixel_proof(
     assert "pixel_proof_skipped_host_capable" in proof_record["diagnostics"]
     assert proof_record["proof_image"] is None
     assert proof_record["proof_sha256"] is None
+    assert updated["proven"] is True
+
+
+def test_only_condition_switch_shaped_wrappers_are_resolved(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+
+    class Image:
+        def __init__(self, path: str) -> None:
+            self.filename = path
+
+        def get_placement(self) -> tuple[object, ...]:
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False)
+
+    def condition_switch_show(st: float, at: object, arms: object, predict_all: object = None) -> tuple[object, None]:
+        return arms[0][1], None  # type: ignore[index]
+
+    class Wrapper:
+        def __init__(self, function: object, arms: object) -> None:
+            self.function = function
+            self.args = (arms, None)
+            self.kwargs: dict[str, object] = {}
+
+    selected = Image("chars/eileen/happy.png")
+    wrapper = Wrapper(
+        condition_switch_show,
+        [("True", selected)],
+    )
+    key = probe["_stack_key_for"]({}, (10, 10), wrapper)
+
+    assert key is not None
+    stack_hash, stack = key
+    assert len(stack_hash) == 64
+    assert stack["host_capable"] is True
+    assert stack["condition_switch_resolved"] == 1
+    assert stack["condition_switch_unresolved"] == 0
+    assert stack["layers"][0]["path"] == "chars/eileen/happy.png"
+
+    def other_callback(st: float, at: object, arms: object) -> tuple[object, None]:
+        return arms[0][1], None  # type: ignore[index]
+
+    class ArbitraryDynamic(Wrapper):
+        pass
+
+    arbitrary = ArbitraryDynamic(other_callback, [("True", selected)])
+    unresolved_stack, supported = probe["_resolved_layer_stack"](arbitrary)
+
+    assert supported is False
+    assert unresolved_stack["host_capable"] is False
+    assert unresolved_stack["condition_switch_resolved"] == 0
+
+
+def test_condition_switch_is_transparent_inside_a_static_ancestor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+
+    class Image:
+        def __init__(self, path: str) -> None:
+            self.filename = path
+
+        def get_placement(self) -> tuple[object, ...]:
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False)
+
+    def condition_switch_show(
+        st: float, at: object, arms: object, predict_all: object = None
+    ) -> tuple[object, None]:
+        return arms[0][1], None  # type: ignore[index]
+
+    class Wrapper:
+        def __init__(self, function: object, arms: object) -> None:
+            self.function = function
+            self.args = (arms, None)
+            self.kwargs: dict[str, object] = {}
+
+    class Dynamic(Wrapper):
+        pass
+
+    class PositionWrapper:
+        def __init__(self, child: object) -> None:
+            self.child = child
+
+        def visit(self) -> Any:
+            return iter((self.child,))
+
+    selected = Image("chars/eileen/happy.png")
+    resolved = Dynamic(condition_switch_show, [("True", selected)])
+    stack, supported = probe["_resolved_layer_stack"](PositionWrapper(resolved))
+
+    assert supported is True
+    assert stack["host_capable"] is True
+    assert stack["condition_switch_resolved"] == 1
+    assert stack["layers"][0]["path"] == "chars/eileen/happy.png"
+
+
+def test_dynamic_condition_switch_arm_stays_tier_two(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+
+    class Text:
+        def __init__(self) -> None:
+            self.text = "hello"
+
+    def condition_switch_show(
+        st: float, at: object, arms: object, predict_all: object = None
+    ) -> tuple[object, None]:
+        return arms[0][1], None  # type: ignore[index]
+
+    class Wrapper:
+        def __init__(self, function: object, arms: object) -> None:
+            self.function = function
+            self.args = (arms, None)
+            self.kwargs: dict[str, object] = {}
+
+    resolved = Wrapper(condition_switch_show, [("True", Text())])
+    stack, supported = probe["_resolved_layer_stack"](resolved)
+
+    assert supported is False
+    assert stack["host_capable"] is False
+    assert stack["condition_switch_resolved"] == 1
+
+
+def test_placement_is_part_of_the_stack_identity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+
+    class Image:
+        def __init__(self, placement: tuple[float, ...]) -> None:
+            self.filename = "chars/eileen/happy.png"
+            self.placement = placement
+
+        def get_placement(self) -> tuple[float, ...]:
+            return self.placement
+
+    default, default_supported = probe["_resolved_layer_stack"](
+        Image((0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False))
+    )
+    aligned, aligned_supported = probe["_resolved_layer_stack"](
+        Image((0.0, 0.0, 0.5, 0.5, 0.0, 0.0, False))
+    )
+
+    assert default_supported is True
+    assert default["placement_valid"] is True
+    assert aligned_supported is False
+    assert aligned["placement_valid"] is False
+    assert default["placement_hash"] != aligned["placement_hash"]
+
+
+def test_condition_switch_diagnostic_does_not_mark_the_proof_failed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    probe["_RENDERER_POLICY"] = "capability"
+    probe["_stack_key_for"] = lambda *_args: (
+        "ab" * 32,
+        {
+            "host_capable": True,
+            "placement_valid": True,
+            "placement_hash": "cd" * 32,
+            "condition_switch_resolved": 1,
+        },
+    )
+    probe["_displayable_size"] = lambda *_args: [2, 2]
+    probe["_render_pixel_hash"] = lambda *_args: ("ef" * 32, None, [2, 2], None, None)
+    proof: dict[str, Any] = {
+        "proof_id": "proof-1",
+        "candidate_id": "candidate-1",
+        "stack_hash": "",
+        "resolved_stack": {},
+        "output_size": None,
+        "proof_image": None,
+        "proof_sha256": None,
+        "pixel_hash": None,
+        "diagnostics": (),
+        "displayable_identity": "identity",
+        "selected_sources": ("chars/eileen/happy.png",),
+    }
+
+    updated = probe["_finish_proof"](
+        {"candidate_id": "candidate-1", "diagnostics": ()}, proof, object(), [], []
+    )
+    record = probe["_PROOFS"][0]
+
+    assert "condition_switch_resolved" in record["diagnostics"]
+    assert record["pixel_hash"] == "ef" * 32
+    assert updated["proven"] is True
+    assert probe["_VALIDATION_OUTCOMES"]["condition_switch_proofs_retained"] == 1
+
+
+def test_condition_switch_proofs_are_retained_during_validation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    probe["_RENDERER_POLICY"] = "capability"
+
+    assert probe["_skip_host_pixel_proof"](
+        {"host_capable": True, "condition_switch_resolved": 1}
+    ) is False
+    assert probe["_skip_host_pixel_proof"]({"host_capable": True}) is True
+
+
+def test_validation_mode_is_bound_into_the_probe_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    renpy = probe["renpy"]
+    renpy.version = "8.3"
+    renpy.display = types.SimpleNamespace(
+        draw=types.SimpleNamespace(info={"renderer": "sw"})
+    )
+    renpy.store = types.SimpleNamespace()
+    probe["_VALIDATION_MODE"] = "optimized"
+    probe["_VALIDATION_OUTCOMES"]["condition_switch_proofs_retained"] = 2
+    probe["_PROOFS"] = [
+        {
+            "stack_hash": "ab" * 32,
+            "pixel_hash": "cd" * 32,
+            "resolved_stack": {"condition_switch_resolved": 1},
+        }
+    ]
+
+    payload = probe["_build_manifest"]()
+
+    assert payload["determinism"]["validation_mode"] == "optimized"
+    assert payload["guards"]["validation_mode"] == "optimized"
+    receipt = payload["guards"]["condition_switch_validation"]
+    assert receipt["accepted"] is False
+    assert receipt["validation_mode"] == "optimized"
+    assert receipt["validated_stack_hashes"] == ["ab" * 32]
+    assert (
+        payload["stats"]["validation_outcomes"][
+            "condition_switch_proofs_retained"
+        ]
+        == 2
+    )
+
+
+def test_fitted_layered_canvas_uses_the_runtime_selected_extent(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    layered = types.SimpleNamespace(
+        fixed_args={"xfit": True, "yfit": True},
+        at=(),
+        transform_args={},
+    )
+    stack = [
+        ("L0", "body.png", [848, 1200], True),
+        ("L1", "face.png", [700, 900], True),
+    ]
+
+    assert probe["_fitted_layered_canvas"](layered, stack) == [848, 1200]
+
+    layered.fixed_args = {"xfit": False, "yfit": True}
+    assert probe["_fitted_layered_canvas"](layered, stack) is None
+
+    layered.fixed_args = {"xfit": True, "yfit": True}
+    layered.transform_args = {"zoom": 2}
+    assert probe["_fitted_layered_canvas"](layered, stack) is None
+
+    layered.transform_args = {}
+    inexact = [("L0", "body.png", [848, 1200], False)]
+    assert probe["_fitted_layered_canvas"](layered, inexact) is None
+
+
+def test_fitted_host_proof_records_the_selected_layer_canvas(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    probe["_RENDERER_POLICY"] = "capability"
+    seen: list[list[int] | None] = []
+
+    def fake_key(
+        _proof: dict[str, Any],
+        _render_size: object,
+        _displayable: object,
+        canvas_size: list[int] | None = None,
+    ) -> tuple[str, dict[str, bool]]:
+        seen.append(canvas_size)
+        return "ab" * 32, {"host_capable": True}
+
+    probe["_stack_key_for"] = fake_key
+    probe["_displayable_size"] = lambda *_args: [1920, 1080]
+
+    def fail_render(*_args: object) -> tuple[str, None, list[int], None, None]:
+        raise AssertionError("host-capable fitted proofs must not render pixels")
+
+    probe["_render_pixel_hash"] = fail_render
+    proof: dict[str, Any] = {
+        "proof_id": "proof-1",
+        "candidate_id": "candidate-1",
+        "stack_hash": "",
+        "resolved_stack": {},
+        "output_size": None,
+        "proof_image": None,
+        "proof_sha256": None,
+        "pixel_hash": None,
+        "diagnostics": (),
+        "displayable_identity": "identity",
+        "selected_sources": ("chars/eileen/happy.png",),
+    }
+
+    updated = probe["_finish_proof"](
+        {"candidate_id": "candidate-1", "diagnostics": ()},
+        proof,
+        object(),
+        [],
+        [],
+        fit_size=[848, 1200],
+    )
+    proof_record = probe["_PROOFS"][0]
+
+    assert seen == [[848, 1200]]
+    assert proof_record["output_size"] == [848, 1200]
+    assert updated["proven"] is True
+
+
+def test_host_capable_asset_proof_uses_the_source_size(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    probe["_RENDERER_POLICY"] = "capability"
+    probe["_stack_key_for"] = lambda *_args: ("ab" * 32, {"host_capable": True})
+    probe["_displayable_size"] = lambda *_args: None
+
+    def fail_render(*_args: object) -> tuple[str, None, list[int], None, None]:
+        raise AssertionError("host-capable asset proofs must not render pixels")
+
+    probe["_render_pixel_hash"] = fail_render
+
+    class FakeAssetImage:
+        filename = "bgs/forest/shadow.png"
+
+        def load(self) -> Any:
+            return types.SimpleNamespace(get_size=lambda: (878, 1080))
+
+    proof: dict[str, Any] = {
+        "proof_id": "proof-source-size",
+        "candidate_id": "candidate-source-size",
+        "stack_hash": "",
+        "resolved_stack": {},
+        "output_size": None,
+        "proof_image": None,
+        "proof_sha256": None,
+        "pixel_hash": None,
+        "diagnostics": (),
+        "displayable_identity": "identity",
+        "selected_sources": ("bgs/forest/shadow.png",),
+    }
+
+    updated = probe["_finish_proof"](
+        {"candidate_id": "candidate-source-size", "diagnostics": ()},
+        proof,
+        FakeAssetImage(),
+        [],
+        [],
+    )
+
+    proof_record = probe["_PROOFS"][0]
+
+    assert proof_record["output_size"] == [878, 1080]
+    assert "source_size:878x1080" in proof_record["diagnostics"]
     assert updated["proven"] is True
 
 
@@ -492,3 +1067,175 @@ def test_proof_without_a_resolved_stack_hash_is_not_proven(
     )
 
     assert updated["proven"] is False
+
+
+class _FakeCharacter:
+    def __init__(self, display_name: str, image_tag: str) -> None:
+        self.name = (display_name,)
+        self.image_tag = image_tag
+
+
+def _install_character_runtime(
+    monkeypatch: pytest.MonkeyPatch, values: dict[str, _FakeCharacter], tags: list[str]
+) -> None:
+    renpy = sys.modules["renpy"]
+
+    character_module = types.ModuleType("renpy.character")
+    character_module.Character = _FakeCharacter  # type: ignore[attr-defined]
+    store_module = types.SimpleNamespace(Character=_FakeCharacter)
+
+    python_module = types.ModuleType("renpy.python")
+    python_module.store_dicts = {"store": values}  # type: ignore[attr-defined]
+
+    display_module = types.ModuleType("renpy.display")
+    image_module = types.ModuleType("renpy.display.image")
+    image_module.get_available_image_tags = lambda: list(tags)  # type: ignore[attr-defined]
+    image_module.list_images = list  # type: ignore[attr-defined]
+    display_module.image = image_module  # type: ignore[attr-defined]
+
+    exports_module = types.ModuleType("renpy.exports")
+    exports_module.can_show = lambda _name: True  # type: ignore[attr-defined]
+
+    monkeypatch.setattr(renpy, "store", store_module, raising=False)
+    monkeypatch.setattr(renpy, "python", python_module, raising=False)
+    monkeypatch.setattr(renpy, "display", display_module, raising=False)
+    monkeypatch.setattr(renpy, "exports", exports_module, raising=False)
+    monkeypatch.setitem(sys.modules, "renpy.character", character_module)
+    monkeypatch.setitem(sys.modules, "renpy.python", python_module)
+    monkeypatch.setitem(sys.modules, "renpy.display", display_module)
+    monkeypatch.setitem(sys.modules, "renpy.display.image", image_module)
+    monkeypatch.setitem(sys.modules, "renpy.exports", exports_module)
+
+
+def test_character_harvest_separates_variable_aliases_from_image_tags(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captain = _FakeCharacter("Captain", "sc")
+    scarlet = _FakeCharacter("Scarlet", "sc")
+    carmen = _FakeCharacter("Carmen", "ca")
+    show_ca = _node(Show, line=10, imspec=(("ca", "happy"), [], None))
+    show_sc = _node(Show, line=11, imspec=(("sc", "happy"), [], None))
+    probe = load_probe(monkeypatch, [show_ca, show_sc])
+    _install_character_runtime(
+        monkeypatch,
+        {"ca": captain, "scarlet": scarlet, "carmen": carmen},
+        ["ca", "sc"],
+    )
+
+    probe["_CHARACTER_MAP"] = {}
+    probe["_HARVEST_AST_USAGES"] = True
+    probe["_harvest_characters"]()
+
+    aliases = {
+        (item["alias"], item["alias_kind"]): item["character_id"]
+        for item in probe["_CHARACTER_ALIASES"]
+    }
+    assert aliases[("ca", "store_variable")] == "captain"
+    assert aliases[("ca", "image_tag")] == "carmen"
+    assert probe["_IMAGE_TAG_CHARACTERS"] == {"ca": ("carmen",)}
+    assert probe["_SHOW_CHARACTERS"][("script.rpy", 10)] == ("carmen",)
+    assert ("script.rpy", 11) not in probe["_SHOW_CHARACTERS"]
+    captain_record = next(
+        item for item in probe["_CHARACTERS"] if item["character_id"] == "captain"
+    )
+    scarlet_record = next(
+        item for item in probe["_CHARACTERS"] if item["character_id"] == "scarlet"
+    )
+    assert captain_record["status"] == "ambiguous"
+    assert scarlet_record["status"] == "ambiguous"
+    assert "ambiguous_alias:sc" in captain_record["diagnostics"]
+    assert "ambiguous_alias:sc" in scarlet_record["diagnostics"]
+
+
+def test_character_harvest_includes_ast_defined_characters_past_the_store_window(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    late = _FakeCharacter("Late", "la")
+    define = Define()
+    define.filename = "script.rpy"
+    define.linenumber = 77
+    define.varname = "late"
+    define.store = "store"
+    filler = {f"filler_{index}": index for index in range(250)}
+    values = {**filler, "late": late}
+
+    probe = load_probe(monkeypatch, [define])
+    _install_character_runtime(monkeypatch, values, ["la"])
+    probe["_CHARACTER_MAP"] = {}
+    probe["_HARVEST_AST_USAGES"] = True
+
+    probe["_harvest_characters"]()
+
+    records = {
+        item["character_id"]: item
+        for item in probe["_CHARACTERS"]
+    }
+    assert "late" in records
+    record = records["late"]
+    assert record["display_name"] == "Late"
+    assert record["status"] == "runtime"
+    assert record["image_tags"] == ("la",)
+    assert record["source_file"] == "script.rpy"
+    assert record["source_line"] == 77
+    assert any(
+        item["alias"] == "late" and item["character_id"] == "late"
+        for item in probe["_CHARACTER_ALIASES"]
+    )
+
+
+def _record_fake_usage(
+    probe: dict[str, Any],
+    kwargs: dict[str, Any],
+    image_tag_characters: dict[str, tuple[str, ...]] | None = None,
+) -> dict[str, Any]:
+    probe["_statement_loc"] = lambda: ("script.rpy", 7)
+    probe["_scene_snapshot"] = lambda: ((), (), [])
+    probe["_safe_store"] = lambda *_args: {}
+    probe["_USAGES"] = []
+    probe["_USAGE_BY_ID"] = {}
+    probe["_MAX_USAGES"] = 10
+    probe["_SHOW_CHARACTERS"] = {}
+    probe["_IMAGE_TAG_CHARACTERS"] = (
+        {"ca": ("carmen",)} if image_tag_characters is None else image_tag_characters
+    )
+    probe["_IMAGES"] = []
+    probe["_CURRENT_CANDIDATE_ID"] = "candidate-1"
+    probe["_CURRENT_STATEMENT"] = ("show", "script.rpy", 7)
+    probe["_record_usage"]("show", (), kwargs)
+    return probe["_USAGES"][0]
+
+
+def test_usage_fallback_uses_the_image_tag_of_a_full_image_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    probe["_IMAGE_NAMES"] = {"ca/happy"}
+
+    usage = _record_fake_usage(probe, {"name": ("ca", "happy")})
+
+    assert usage["image_name"] == "ca/happy"
+    assert usage["character_ids"] == ["carmen"]
+
+
+def test_usage_fallback_honors_an_explicit_as_tag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    probe["_IMAGE_NAMES"] = {"other/happy"}
+
+    usage = _record_fake_usage(probe, {"name": ("other", "happy"), "tag": "ca"})
+
+    assert usage["image_name"] == "other/happy"
+    assert usage["character_ids"] == ["carmen"]
+
+
+def test_ambiguous_image_tag_is_not_auto_associated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    probe["_IMAGE_NAMES"] = {"sc/happy"}
+
+    usage = _record_fake_usage(probe, {"name": ("sc", "happy")}, {})
+
+    assert usage["image_name"] == "sc/happy"
+    assert usage["character_ids"] == []

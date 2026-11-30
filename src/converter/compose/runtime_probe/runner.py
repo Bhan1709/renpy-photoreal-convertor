@@ -21,13 +21,14 @@ from ...utility.safe_paths import (
     resolve_under_root,
     safe_relative_path,
 )
+from ..character_manifest import build_character_manifest, write_character_manifest
 from ..errors import ManifestError, RuntimeProbeError
 from ..runtime_manifest import RuntimeManifest, write_runtime_manifest
 from ..runtime_manifest.validate import (
     validate_runtime_manifest,
     validate_runtime_manifest_payload,
 )
-from .schema import PROBE_REVISION, ProbeRequest
+from .schema import ProbeRequest
 
 _PROBE_RPY_NAME = "zz_compose_runtime_probe.rpy"
 _MANIFEST_NAME = "runtime_manifest.json"
@@ -335,6 +336,56 @@ def _verify_workspace_bindings(
     return tuple(unavailable)
 
 
+def _verify_character_map(
+    request: ProbeRequest,
+    manifest: RuntimeManifest,
+) -> None:
+    """Fail closed if the probe dropped or altered a curated character."""
+
+    payload = thaw_json(request.character_map)
+    if not isinstance(payload, dict):
+        raise RuntimeProbeError("character map request must be an object")
+    entries = payload.get("characters", ())
+    if not isinstance(entries, (list, tuple)):
+        raise RuntimeProbeError("character map characters must be a list")
+    records = {character.character_id: character for character in manifest.characters}
+    for index, raw in enumerate(entries):
+        label = f"character map characters[{index}]"
+        if not isinstance(raw, dict):
+            raise RuntimeProbeError(f"{label} must be an object")
+        character_id = raw.get("character_id")
+        if not isinstance(character_id, str):
+            raise RuntimeProbeError(f"{label}.character_id must be a string")
+        record = records.get(character_id)
+        if record is None:
+            raise RuntimeProbeError(
+                f"probe dropped curated character: {character_id}"
+            )
+        for key in ("slug", "display_name", "provenance"):
+            expected = raw.get(key)
+            actual = getattr(record, key)
+            if isinstance(expected, str) and expected != actual:
+                raise RuntimeProbeError(
+                    f"probe altered curated character {character_id}.{key}"
+                )
+        if record.status != "curated":
+            raise RuntimeProbeError(
+                f"probe did not preserve curated character status: {character_id}"
+            )
+        expected_aliases = raw.get("aliases", ())
+        if not isinstance(expected_aliases, (list, tuple)):
+            raise RuntimeProbeError(f"{label}.aliases must be a list")
+        actual_aliases = {
+            alias.alias
+            for alias in manifest.character_aliases
+            if alias.character_id == character_id and alias.alias_kind == "curated"
+        }
+        if set(expected_aliases) != actual_aliases:
+            raise RuntimeProbeError(
+                f"probe altered curated character aliases: {character_id}"
+            )
+
+
 def _enrich_manifest(
     request: ProbeRequest,
     manifest: RuntimeManifest,
@@ -343,12 +394,7 @@ def _enrich_manifest(
     """Bind probe output to the source game and record authoritative hashes."""
 
     required = required if required is not None else _proven_sources(manifest)
-
-    if manifest.runtime.probe_revision != PROBE_REVISION:
-        raise RuntimeProbeError(
-            "probe revision mismatch: "
-            f"{manifest.runtime.probe_revision!r} != {PROBE_REVISION!r}"
-        )
+    _verify_character_map(request, manifest)
 
     runtime_hashes = dict(manifest.runtime.runtime_hashes)
     if request.python_executable is not None and request.python_executable.is_file():
@@ -444,6 +490,7 @@ def _enrich_manifest(
     expected_determinism["context_id"] = request.determinism_context
     expected_determinism["strict_proofs"] = request.strict_proofs
     expected_determinism["renderer_policy"] = request.renderer_policy
+    expected_determinism["validation_mode"] = request.validation_mode
     if _thawed_mapping(manifest.determinism, "probe determinism") != expected_determinism:
         raise RuntimeProbeError("probe determinism context differs from the request")
 
@@ -458,6 +505,7 @@ def _enrich_manifest(
     for key, value in (
         ("renderer_policy", request.renderer_policy),
         ("strict_proofs", request.strict_proofs),
+        ("validation_mode", request.validation_mode),
     ):
         if key in guards and guards[key] != value:
             raise RuntimeProbeError(f"probe {key} differs from the request")
@@ -472,7 +520,6 @@ def _enrich_manifest(
             manifest.runtime,
             executable=str(request.python_executable or manifest.runtime.executable),
             runtime_hashes=runtime_hashes,
-            probe_revision=PROBE_REVISION,
         ),
         game=replace(
             manifest.game,
@@ -726,6 +773,11 @@ def run_probe(
         if request.manifest_path is not None:
             request.manifest_path.parent.mkdir(parents=True, exist_ok=True)
             write_runtime_manifest(request.manifest_path, manifest)
+        if request.character_manifest_path is not None:
+            request.character_manifest_path.parent.mkdir(parents=True, exist_ok=True)
+            write_character_manifest(
+                request.character_manifest_path, build_character_manifest(manifest)
+            )
         _lap("manifest_write")
         report(100)
         if request.keep_workspace:
@@ -738,7 +790,6 @@ def run_probe(
 
 __all__ = [
     "PROBE_PROGRESS_TOTAL",
-    "PROBE_REVISION",
     "ProbeProgress",
     "ProbeRequest",
     "run_probe",

@@ -25,13 +25,21 @@ from ...utility.atomic import (
     AtomicWriteError,
     atomic_write_bytes_files,
     atomic_write_json,
+    json_payload_digest,
 )
 from ...utility.immutability import JsonValue, thaw_json
+from ..character_manifest import build_character_manifest, write_character_manifest
+from ..character_map import character_map_payload
 from ..config import GameConfig
 from ..errors import ComposeError, RenderError
 from ..manifest import load_runtime_manifest, write_runtime_manifest
 from ..reachability import collect_store_defaults, generate_candidates
-from ..recipes import build_recipe_records, generated_declaration_text
+from ..recipes import (
+    build_recipe_records,
+    generated_declaration_text,
+    rendered_declaration_text,
+)
+from ..render.encoding import WEBP_LOSSLESS_METHOD
 from ..render.guards import normalize_source_path
 from ..render.hashes import decoded_alpha_canonical_hash, decoded_pixel_hash
 from ..render.pillow import render_pillow
@@ -74,7 +82,6 @@ class DryRunReport:
         """Return a report-friendly representation."""
 
         return {
-            "schema": "renpy-compose-dry-run-v1",
             "candidates": len(self.candidates),
             "cached_stacks": list(self.cached_stacks),
             "unrendered_stacks": list(self.unrendered_stacks),
@@ -112,6 +119,9 @@ class Composer:
             game_base=self.config.runtime_base,
             game_dir=self.config.game_root,
             manifest_path=paths["manifest_path"] if publish else None,
+            character_manifest_path=(
+                paths["character_manifest_path"] if publish else None
+            ),
             workspace_root=self.config.probe_workspace_root,
             proof_dir=proof_dir,
             python_executable=self.config.runtime_executable,
@@ -125,6 +135,7 @@ class Composer:
             candidates=candidates,
             strict_proofs=self.config.strict_proofs,
             renderer_policy=self.config.renderer_policy,
+            validation_mode=self.config.validation_mode,
             scope={
                 "include_layered": self.config.render_scope.include_layered,
                 "background_prefixes": tuple(
@@ -132,6 +143,7 @@ class Composer:
                 ),
             },
             harvest_ast_usages=True,
+            character_map=character_map_payload(),
             store_defaults=collect_store_defaults(
                 self.config.active_script_set,
                 self.config.game_root,
@@ -149,12 +161,14 @@ class Composer:
         *,
         dry_run: bool = False,
         clean_output: bool = False,
+        clean_cache: bool = False,
         progress: ComposeProgress | None = None,
     ) -> RuntimeManifest | DryRunReport:
         """Probe, resolve, render, and publish one compose run.
 
         A dry run never launches the Ren'Py runtime.  It only discovers
-        candidates and inspects the existing render cache.
+        candidates and inspects the existing render cache.  ``clean_output``
+        preserves that cache; ``clean_cache`` removes it explicitly.
         """
 
         def report(stage: str, completed: int, total: int) -> None:
@@ -164,8 +178,10 @@ class Composer:
         run_started = time.monotonic()
         report("clean", 0, 1)
         clean_started = time.monotonic()
+        if clean_cache and not dry_run:
+            clean_render_cache(self.config)
         if clean_output and not dry_run:
-            clean_generated_output(self.config)
+            clean_generated_output(self.config, preserve_cache=not clean_cache)
         _print_elapsed("clean", clean_started)
         report("clean", 1, 1)
 
@@ -203,27 +219,29 @@ class Composer:
         report("render", 0, total)
         _print_stage_start("render")
         render_started = time.monotonic()
-        rendered, diagnostics = self._render_recipes(
+        rendered, diagnostics, render_outcomes = self._render_recipes(
             completed,
             progress=lambda done: report("render", done, total),
         )
         _print_elapsed("render", render_started)
         report("render", total, total)
+        published = _finalize_rendered_declarations(
+            replace(completed, recipes=tuple(rendered))
+        )
         published_recipes = {
             recipe.recipe_id
-            for recipe in rendered
+            for recipe in published.recipes
             if recipe.renderer in {"pillow", "renpy"} and recipe.declaration_name
         }
         published_rewrites = tuple(
             rewrite
-            for rewrite in completed.rewrites
+            for rewrite in published.rewrites
             if rewrite.recipe_id in published_recipes
         )
         completed = replace(
-            completed,
-            recipes=rendered,
+            published,
             rewrites=published_rewrites,
-            diagnostics=completed.diagnostics + tuple(diagnostics),
+            diagnostics=published.diagnostics + tuple(diagnostics),
         )
 
         report("verify", 0, 1)
@@ -254,9 +272,15 @@ class Composer:
         publish_started = time.monotonic()
         paths = self.config.resolved_paths()
         paths["manifest_path"].parent.mkdir(parents=True, exist_ok=True)
+        paths["character_manifest_path"].parent.mkdir(parents=True, exist_ok=True)
         paths["report_dir"].mkdir(parents=True, exist_ok=True)
         write_runtime_manifest(paths["manifest_path"], completed)
-        compose_report = self._build_report(completed, result.to_dict())
+        write_character_manifest(
+            paths["character_manifest_path"], build_character_manifest(completed)
+        )
+        compose_report = self._build_report(
+            completed, result.to_dict(), render_outcomes
+        )
         atomic_write_json(
             paths["report_path"], cast(dict[str, Any], thaw_json(compose_report))
         )
@@ -341,7 +365,7 @@ class Composer:
         manifest: RuntimeManifest,
         *,
         progress: Callable[[int], None] | None = None,
-    ) -> tuple[tuple[RecipeRecord, ...], tuple[str, ...]]:
+    ) -> tuple[tuple[RecipeRecord, ...], tuple[str, ...], dict[str, JsonValue]]:
         """Render unique stacks, then publish each result through CAS."""
         paths = self.config.resolved_paths()
         output_dir = paths["output_dir"]
@@ -351,6 +375,12 @@ class Composer:
         diagnostics: list[str] = []
         rendered: list[RecipeRecord] = []
         outcomes: dict[int, tuple[bytes | None, str | None, str | None]] = {}
+        render_outcomes = _new_render_outcomes()
+        validated_stacks: set[str] = set()
+
+        def bump(key: str) -> None:
+            render_outcomes[key] = _json_int(render_outcomes[key]) + 1
+
         host_indices: list[int] = []
 
         def fail(recipe: RecipeRecord, message: str) -> None:
@@ -373,6 +403,8 @@ class Composer:
                 return
             advanced.add(index)
             done += 1
+            if done % 100 == 0:
+                print(f"[render] completed {done}", flush=True)
             if progress is not None:
                 progress(done)
 
@@ -421,7 +453,18 @@ class Composer:
         pending_host = [index for index in host_indices if index not in outcomes]
         pending_renpy = [index for index in renpy_indices if index not in outcomes]
         if pending_host or pending_renpy:
-            asset_hashes = dict(manifest.game.asset_hashes)
+            print(
+                f"[render] pending {len(pending_renpy)} renpy proof(s), "
+                f"{len(pending_host)} host composite(s)",
+                flush=True,
+            )
+            normalized_hashes = _normalized_asset_hashes(manifest.game.asset_hashes)
+            host_hashes = {
+                index: _recipe_asset_hashes(
+                    manifest.recipes[index - 1], normalized_hashes
+                )
+                for index in pending_host
+            }
 
             def record(index: int, result: tuple[bytes, str] | Exception) -> None:
                 if isinstance(result, Exception):
@@ -449,7 +492,7 @@ class Composer:
                     manifest.recipes[index - 1],
                     self.config.game_root,
                     output_dir,
-                    asset_hashes,
+                    host_hashes[index],
                     self.config.output_format,
                     self.config.blend_policy,
                 )
@@ -496,7 +539,7 @@ class Composer:
                                 manifest.recipes[index - 1],
                                 self.config.game_root,
                                 output_dir,
-                                asset_hashes,
+                                host_hashes[index],
                                 self.config.output_format,
                                 self.config.blend_policy,
                             )
@@ -533,54 +576,201 @@ class Composer:
 
         for index, recipe in enumerate(manifest.recipes, start=1):
             out_bytes, out_hash, out_error = outcomes[index]
+            is_condition_switch = (
+                recipe.guards.get("condition_switch_resolved") is True
+            )
             if out_error is not None:
+                bump("unresolved")
+                if is_condition_switch:
+                    bump("condition_switch_unresolved")
                 fail(recipe, out_error)
             elif out_bytes is None:
+                bump("unresolved")
+                if is_condition_switch:
+                    bump("condition_switch_unresolved")
                 rendered.append(recipe)
-            else:
-                if recipe.pixel_hash is not None and out_hash != recipe.pixel_hash:
+            elif recipe.pixel_hash is not None and out_hash != recipe.pixel_hash:
+                bump("proof_mismatches")
+                if not is_condition_switch:
+                    bump("unresolved")
                     fail(
                         recipe,
                         f"rendered pixel proof {out_hash} != manifest proof "
                         f"{recipe.pixel_hash}",
                     )
                 else:
+                    # Validation evidence: the host composite disagreed with
+                    # the retained runtime proof.  Keep the runtime proof as
+                    # the published artifact so the run stays correct, but
+                    # record the mismatch so the skip guard cannot be enabled.
+                    bump("condition_switch_proof_mismatches")
+                    diagnostics.append(
+                        f"{recipe.recipe_id}: condition_switch_host_proof_mismatch"
+                    )
                     try:
-                        output_dir.mkdir(parents=True, exist_ok=True)
-                        report_dir.mkdir(parents=True, exist_ok=True)
-                        _publish_rendered_bytes(
-                            recipe,
-                            out_bytes,
-                            output_dir,
-                            report_dir,
-                            self.config.game_root,
+                        fallback_bytes, fallback_hash = _render_renpy_recipe_bytes(
+                            recipe, self.config
                         )
-                    except (RenderError, OSError) as exc:
+                    except (RenderError, OSError, ValueError) as exc:
+                        bump("unresolved")
+                        bump("condition_switch_unresolved")
                         fail(recipe, str(exc))
                     else:
-                        rendered.append(replace(recipe, pixel_hash=out_hash))
+                        if fallback_hash != recipe.pixel_hash:
+                            bump("unresolved")
+                            bump("condition_switch_unresolved")
+                            fail(
+                                recipe,
+                                f"runtime fallback proof {fallback_hash} != "
+                                f"manifest proof {recipe.pixel_hash}",
+                            )
+                        else:
+                            bump("renpy_proof_transcodes")
+                            bump("condition_switch_renpy_proof_transcodes")
+                            try:
+                                output_dir.mkdir(parents=True, exist_ok=True)
+                                report_dir.mkdir(parents=True, exist_ok=True)
+                                _publish_rendered_bytes(
+                                    recipe,
+                                    fallback_bytes,
+                                    output_dir,
+                                    report_dir,
+                                    self.config.game_root,
+                                )
+                            except (RenderError, OSError) as exc:
+                                bump("unresolved")
+                                bump("condition_switch_unresolved")
+                                fail(recipe, str(exc))
+                            else:
+                                rendered.append(
+                                    replace(
+                                        recipe,
+                                        renderer="renpy",
+                                        guards={
+                                            **recipe.guards,
+                                            "renderer": "renpy",
+                                        },
+                                        pixel_hash=fallback_hash,
+                                    )
+                                )
+            else:
+                if recipe.renderer == "pillow":
+                    if recipe.pixel_hash is not None:
+                        bump("proof_backed_host_matches")
+                        if is_condition_switch:
+                            bump("condition_switch_proof_backed_host_matches")
+                            if recipe.stack_hash:
+                                validated_stacks.add(recipe.stack_hash)
+                    else:
+                        bump("host_only_renders")
+                        if is_condition_switch:
+                            bump("condition_switch_host_only_renders")
+                elif recipe.renderer == "renpy":
+                    bump("renpy_proof_transcodes")
+                    if is_condition_switch:
+                        bump("condition_switch_renpy_proof_transcodes")
+                try:
+                    output_dir.mkdir(parents=True, exist_ok=True)
+                    report_dir.mkdir(parents=True, exist_ok=True)
+                    _publish_rendered_bytes(
+                        recipe,
+                        out_bytes,
+                        output_dir,
+                        report_dir,
+                        self.config.game_root,
+                    )
+                except (RenderError, OSError) as exc:
+                    bump("unresolved")
+                    if is_condition_switch:
+                        bump("condition_switch_unresolved")
+                    fail(recipe, str(exc))
+                else:
+                    rendered.append(replace(recipe, pixel_hash=out_hash))
             advance(index)
 
-        return tuple(rendered), tuple(diagnostics)
+        render_outcomes["condition_switch_validated_stacks"] = tuple(
+            sorted(validated_stacks)
+        )
+        finalized = _finalize_rendered_declarations(
+            replace(manifest, recipes=tuple(rendered))
+        )
+        return tuple(finalized.recipes), tuple(diagnostics), render_outcomes
 
     def _build_report(
         self,
         manifest: RuntimeManifest,
         verification: Mapping[str, JsonValue],
+        render_outcomes: Mapping[str, JsonValue] | None = None,
     ) -> dict[str, JsonValue]:
         """Build the non-authoritative compose report."""
         declaration = generated_declaration_text(manifest)
+        outcomes = _new_render_outcomes()
+        if render_outcomes is not None:
+            for key, value in render_outcomes.items():
+                if key in outcomes:
+                    outcomes[key] = value
+        else:
+            stacks = list(
+                _json_string_tuple(outcomes["condition_switch_validated_stacks"])
+            )
+            for recipe in manifest.recipes:
+                is_condition_switch = (
+                    recipe.guards.get("condition_switch_resolved") is True
+                )
+                if recipe.renderer == "pillow":
+                    if (
+                        is_condition_switch
+                        and recipe.pixel_hash is not None
+                        and recipe.stack_hash
+                        and recipe.stack_hash not in stacks
+                    ):
+                        stacks.append(recipe.stack_hash)
+                    key = (
+                        "proof_backed_host_matches"
+                        if recipe.pixel_hash is not None
+                        else "host_only_renders"
+                    )
+                elif recipe.renderer == "renpy":
+                    key = "renpy_proof_transcodes"
+                else:
+                    key = "unresolved"
+                outcomes[key] = _json_int(outcomes[key]) + 1
+                if is_condition_switch:
+                    cs_key = f"condition_switch_{key}"
+                    outcomes[cs_key] = _json_int(outcomes[cs_key]) + 1
+            outcomes["condition_switch_validated_stacks"] = tuple(sorted(stacks))
+
+        validation_outcomes = {
+            key: _json_int(outcomes[key])
+            for key in (
+                "proof_backed_host_matches",
+                "host_only_renders",
+                "renpy_proof_transcodes",
+                "unresolved",
+                "proof_mismatches",
+            )
+        }
+        condition_switch_outcomes = {
+            key: _json_int(outcomes[key])
+            for key in (
+                "condition_switch_proof_backed_host_matches",
+                "condition_switch_host_only_renders",
+                "condition_switch_renpy_proof_transcodes",
+                "condition_switch_unresolved",
+                "condition_switch_proof_mismatches",
+            )
+        }
         return {
-            "schema": "renpy-compose-report-v1",
-            "manifest_schema": manifest.schema,
             "runtime": {
                 "version": manifest.runtime.version,
                 "executable": manifest.runtime.executable,
-                "probe_revision": manifest.runtime.probe_revision,
             },
             "counts": {
                 "images": len(manifest.images),
                 "screens": len(manifest.screens),
+                "characters": len(manifest.characters),
+                "character_aliases": len(manifest.character_aliases),
+                "speaker_observations": len(manifest.speaker_observations),
                 "usages": len(manifest.usages),
                 "candidates": len(manifest.candidates),
                 "proven_candidates": sum(1 for item in manifest.candidates if item.proven),
@@ -597,6 +787,25 @@ class Composer:
                 name: sum(1 for recipe in manifest.recipes if recipe.renderer == name)
                 for name in ("pillow", "renpy", "unresolved")
             },
+            "validation": {
+                "validation_mode": self.config.validation_mode,
+                "outcomes": validation_outcomes,
+            },
+            "condition_switch_validation": {
+                "accepted": False,
+                "validation_mode": self.config.validation_mode,
+                "probe_inputs_fingerprint": _validation_fingerprint(manifest),
+                "validated_stack_hashes": _json_string_tuple(
+                    outcomes["condition_switch_validated_stacks"]
+                ),
+                "proof_backed_host_matches": _json_int(
+                    outcomes["condition_switch_proof_backed_host_matches"]
+                ),
+                "mismatches": _json_int(
+                    outcomes["condition_switch_proof_mismatches"]
+                ),
+                "outcomes": condition_switch_outcomes,
+            },
             "diagnostics": tuple(manifest.diagnostics),
             "verification": dict(verification),
             "declaration_path": str(self.config.resolved_paths()["declaration_path"]),
@@ -611,6 +820,93 @@ class Composer:
 
 def _sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def _finalize_rendered_declarations(manifest: RuntimeManifest) -> RuntimeManifest:
+    """Recompute declaration hashes after render changes renderer membership.
+
+    Recipe construction hashes declarations before rendering.  Validation
+    fallbacks can later move a recipe from ``pillow`` to ``renpy``, which
+    changes the group of candidates present in that declaration.  Recomputing
+    from the final recipe set keeps each recipe hash and its rewrite binding
+    consistent with the declaration text actually published.
+    """
+
+    declaration_hashes: dict[str, str] = {}
+    recipes: list[RecipeRecord] = []
+    for recipe in manifest.recipes:
+        if recipe.renderer in {"pillow", "renpy"} and recipe.declaration_name:
+            declaration_hash = _sha256_text(
+                rendered_declaration_text(recipe, manifest)
+            )
+            declaration_hashes[recipe.recipe_id] = declaration_hash
+            recipe = replace(
+                recipe,
+                guards={**recipe.guards, "declaration_hash": declaration_hash},
+            )
+        recipes.append(recipe)
+    rewrites = tuple(
+        replace(rewrite, declaration_hash=declaration_hashes[rewrite.recipe_id])
+        if rewrite.recipe_id in declaration_hashes
+        else rewrite
+        for rewrite in manifest.rewrites
+    )
+    return replace(manifest, recipes=tuple(recipes), rewrites=rewrites)
+
+
+def _json_int(value: JsonValue) -> int:
+    """Return one JSON integer, treating malformed values as zero."""
+
+    return value if isinstance(value, int) and not isinstance(value, bool) else 0
+
+
+def _json_string_tuple(value: JsonValue) -> tuple[str, ...]:
+    """Return one JSON string array as a tuple."""
+
+    if not isinstance(value, tuple):
+        return ()
+    return tuple(item for item in value if isinstance(item, str))
+
+
+def _new_render_outcomes() -> dict[str, JsonValue]:
+    """Return the zeroed four-way outcome taxonomy for one render pass."""
+
+    return {
+        "proof_backed_host_matches": 0,
+        "host_only_renders": 0,
+        "renpy_proof_transcodes": 0,
+        "unresolved": 0,
+        "proof_mismatches": 0,
+        "condition_switch_proof_backed_host_matches": 0,
+        "condition_switch_host_only_renders": 0,
+        "condition_switch_renpy_proof_transcodes": 0,
+        "condition_switch_unresolved": 0,
+        "condition_switch_proof_mismatches": 0,
+        "condition_switch_validated_stacks": (),
+    }
+
+
+def _validation_fingerprint(manifest: RuntimeManifest) -> str:
+    """Return the proof-receipt fingerprint for the current manifest bindings.
+
+    Phase 4 expands this into the full probe-validity input class.  Phase 1a
+    already binds validation mode, determinism, scripts, runtime hashes, and
+    the render guards so a validation receipt cannot be replayed under a
+    different routing policy.
+    """
+
+    payload: dict[str, JsonValue] = {
+        "determinism": dict(manifest.determinism),
+        "runtime_hashes": dict(manifest.runtime.runtime_hashes),
+        "script_hashes": dict(manifest.game.script_hashes),
+        "renderer_policy": manifest.guards.get("renderer_policy", "capability"),
+        "strict_proofs": manifest.guards.get("strict_proofs", True),
+        "validation_mode": manifest.determinism.get(
+            "validation_mode",
+            manifest.guards.get("validation_mode", "validate"),
+        ),
+    }
+    return json_payload_digest(cast(dict[str, Any], thaw_json(payload)))
 
 
 def _decoded_hash_bytes(payload: bytes) -> str:
@@ -664,7 +960,7 @@ def _encode_runtime_proof(payload: bytes, output_format: str) -> bytes:
         opened.load()
         image = opened.convert("RGBA")
     buffer = BytesIO()
-    image.save(buffer, format="WEBP", lossless=True, method=6)
+    image.save(buffer, format="WEBP", lossless=True, method=WEBP_LOSSLESS_METHOD)
     return buffer.getvalue()
 
 
@@ -699,12 +995,62 @@ def _render_renpy_task(
     return _encode_runtime_proof(proof_bytes, output_format), pixel_hash
 
 
+def _render_renpy_recipe_bytes(
+    recipe: RecipeRecord,
+    config: GameConfig,
+) -> tuple[bytes, str]:
+    """Render one retained runtime proof without a process pool."""
+
+    # A validation fallback starts from a host-capable recipe.  The proof
+    # renderer is deliberately strict about the renderer tag, so present the
+    # same recipe with its retained proof binding under the ``renpy`` route.
+    proof_recipe = replace(
+        recipe,
+        renderer="renpy",
+        guards={**recipe.guards, "renderer": "renpy"},
+    )
+    artifact = _renpy_proof_artifact(proof_recipe, config)
+    if artifact is None:
+        raise RenderError(f"recipe {recipe.recipe_id} has no runtime proof artifact")
+    return _render_renpy_task(proof_recipe, artifact, config.output_format)
+
+
 def _is_digest(value: object) -> bool:
     return (
         isinstance(value, str)
         and len(value) == 64
         and all(char in "0123456789abcdef" for char in value)
     )
+
+
+def _normalized_asset_hashes(asset_hashes: Mapping[str, str]) -> dict[str, str]:
+    """Return manifest asset hashes with normalized game-relative keys."""
+
+    result: dict[str, str] = {}
+    for key, value in asset_hashes.items():
+        try:
+            result[normalize_source_path(key)] = value
+        except ValueError:
+            continue
+    return result
+
+
+def _recipe_asset_hashes(
+    recipe: RecipeRecord,
+    asset_hashes: Mapping[str, str],
+) -> dict[str, str]:
+    """Return only the source hashes a host render task actually checks."""
+
+    required: dict[str, str] = {}
+    for layer in recipe.layers:
+        try:
+            relative = normalize_source_path(layer.path)
+        except ValueError:
+            continue
+        expected = asset_hashes.get(relative)
+        if expected is not None:
+            required[relative] = expected
+    return required
 
 
 def _recipe_cache_path(
@@ -891,14 +1237,31 @@ def prune_stale_proof_artifacts(
     return removed, removed_bytes
 
 
+def _remove_generated_path(path: Path) -> None:
+    """Remove one generated file, symlink, or directory tree."""
+
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
 def clean_generated_output_dir(
-    game_root: str | Path, output_dir: str | Path | None = None
+    game_root: str | Path,
+    output_dir: str | Path | None = None,
+    *,
+    cache_dir: str | Path | None = None,
+    preserve_cache: bool = False,
 ) -> None:
     """Remove generated compose output under one game folder.
 
     ``output_dir`` defaults to ``<game_root>/composites``, the same default used
     by :meth:`GameConfig.resolved_paths`.  This config-free entry point lets the
     CLI clean generated output even after decompile clean removed config.json.
+
+    With ``preserve_cache``, a cache nested inside the output directory is kept
+    while rasters and reports are removed.  A cache configured outside the
+    output directory is never removed by this function.
     """
 
     root = Path(game_root).resolve()
@@ -908,15 +1271,46 @@ def clean_generated_output_dir(
         raise ComposeError(
             f"refusing to clean output outside the game folder: {output}"
         )
-    if output.exists():
-        shutil.rmtree(output)
+
+    cache = (Path(cache_dir) if cache_dir is not None else output / "cache").resolve()
+    if not preserve_cache:
+        _remove_generated_path(output)
+        return
+    if cache == output or not cache.is_relative_to(output):
+        _remove_generated_path(output)
+        return
+    if not output.is_dir():
+        return
+    for child in output.iterdir():
+        if child.resolve() == cache:
+            continue
+        _remove_generated_path(child)
 
 
-def clean_generated_output(config: GameConfig) -> None:
-    """Remove previously generated compose output, never live scripts."""
+def clean_generated_output(
+    config: GameConfig, *, preserve_cache: bool = True
+) -> None:
+    """Remove generated compose output, keeping the render cache by default."""
+
+    paths = config.resolved_paths()
     clean_generated_output_dir(
-        config.game_root, config.resolved_paths()["output_dir"]
+        config.game_root,
+        paths["output_dir"],
+        cache_dir=paths["cache_dir"],
+        preserve_cache=preserve_cache,
     )
+
+
+def clean_render_cache(config: GameConfig) -> None:
+    """Remove only the configured render cache, never live scripts."""
+
+    root = config.game_root.resolve()
+    cache = config.resolved_paths()["cache_dir"].resolve()
+    if cache == root or not cache.is_relative_to(root):
+        raise ComposeError(
+            f"refusing to clean render cache outside the game folder: {cache}"
+        )
+    _remove_generated_path(cache)
 
 
 def write_json_report(path: Path, payload: Mapping[str, JsonValue]) -> None:
@@ -928,6 +1322,7 @@ __all__ = [
     "Composer",
     "clean_generated_output",
     "clean_generated_output_dir",
+    "clean_render_cache",
     "prune_stale_proof_artifacts",
     "verify_runtime_manifest",
     "write_json_report",

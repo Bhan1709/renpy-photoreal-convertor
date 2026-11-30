@@ -5,14 +5,18 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import FrozenInstanceError, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
 from converter.compose.compose_pass import verify_runtime_manifest
 from converter.compose.config import ConfigError, GameConfig, load_config
 from converter.compose.errors import ManifestError
-from converter.compose.runtime_manifest.schema import MANIFEST_SCHEMA, RuntimeManifest
+from converter.compose.runtime_manifest.schema import (
+    CharacterAliasRecord,
+    CharacterRecord,
+    RuntimeManifest,
+)
 from converter.compose.runtime_manifest.validate import (
     validate_runtime_manifest,
     validate_runtime_manifest_payload,
@@ -29,14 +33,14 @@ def test_manifest_round_trips_through_strict_payload(
     restored = validate_runtime_manifest_payload(payload)
 
     assert restored == runtime_manifest
-    assert restored.schema == MANIFEST_SCHEMA
+    assert "schema" not in payload
 
 
 def test_manifest_domain_objects_are_immutable(
     runtime_manifest: RuntimeManifest,
 ) -> None:
     with pytest.raises(FrozenInstanceError):
-        runtime_manifest.schema = "other"  # type: ignore[misc]
+        runtime_manifest.runtime.version = "other"  # type: ignore[misc]
     with pytest.raises(TypeError):
         runtime_manifest.game.script_hashes["script.rpy"] = "other"  # type: ignore[index]
     with pytest.raises(TypeError):
@@ -242,6 +246,45 @@ def test_config_factory_uses_expected_game_config(runtime_config: GameConfig) ->
     assert runtime_config.active_script_set == ("script.rpy",)
     assert runtime_config.probe_max_candidates == 512
     assert runtime_config.strict_proofs is True
+    assert runtime_config.validation_mode == "validate"
+
+
+def test_config_accepts_only_known_validation_modes(
+    runtime_config: GameConfig,
+    tmp_path: Path,
+) -> None:
+    payload = cast(dict[str, Any], runtime_config.to_dict())
+    payload["render"]["validation_mode"] = "optimized"
+    config_path = tmp_path / "config.json"
+    config_path.write_text(_json(payload), encoding="utf-8")
+
+    assert load_config(config_path).validation_mode == "optimized"
+
+    payload["render"]["validation_mode"] = "bogus"
+    config_path.write_text(_json(payload), encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="invalid validation mode"):
+        load_config(config_path)
+
+
+def test_manifest_rejects_unknown_validation_mode(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    payload = cast(dict[str, Any], runtime_manifest.to_dict())
+    payload["guards"]["validation_mode"] = "bogus"
+
+    with pytest.raises(ManifestError, match="unknown validation mode"):
+        validate_runtime_manifest_payload(payload)
+
+
+def test_manifest_rejects_incomplete_condition_switch_validation_receipt(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    payload = cast(dict[str, Any], runtime_manifest.to_dict())
+    payload["guards"]["condition_switch_validation"] = {"accepted": True}
+
+    with pytest.raises(ManifestError, match="invalid field set"):
+        validate_runtime_manifest_payload(payload)
 
 
 def test_manifest_factory_returns_a_valid_manifest(
@@ -257,3 +300,91 @@ def test_manifest_factory_returns_a_valid_manifest(
         image_name="hero",
     )
     assert validate_runtime_manifest(modified) == modified
+
+
+def test_shared_alias_requires_ambiguous_character_status(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    hero = runtime_manifest.characters[0]
+    shared = CharacterRecord(
+        character_id="shadow",
+        slug="shadow",
+        display_name="Shadow",
+        status="runtime",
+        image_tags=("hero",),
+        provenance="runtime:store",
+    )
+    collision = CharacterAliasRecord(
+        alias="hero",
+        alias_kind="image_tag",
+        character_id="shadow",
+        confidence="runtime",
+        source="runtime",
+    )
+    manifest = replace(
+        runtime_manifest,
+        characters=runtime_manifest.characters + (shared,),
+        character_aliases=runtime_manifest.character_aliases + (collision,),
+    )
+
+    with pytest.raises(ManifestError, match="maps to non-ambiguous character"):
+        validate_runtime_manifest(manifest)
+
+    hero_ambiguous = replace(hero, status="ambiguous", diagnostics=("ambiguous_alias:hero",))
+    shadow_ambiguous = replace(
+        shared, status="ambiguous", diagnostics=("ambiguous_alias:hero",)
+    )
+    resolved = replace(
+        manifest,
+        characters=(hero_ambiguous, shadow_ambiguous),
+    )
+
+    assert validate_runtime_manifest(resolved) == resolved
+
+
+def test_curated_character_provenance_is_required(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    hero = runtime_manifest.characters[0]
+    manifest = replace(
+        runtime_manifest,
+        characters=(replace(hero, status="curated"),),
+    )
+
+    with pytest.raises(ManifestError, match="has no curated provenance"):
+        validate_runtime_manifest(manifest)
+
+
+def test_curated_alias_provenance_is_required(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    alias = next(
+        item
+        for item in runtime_manifest.character_aliases
+        if item.alias_kind == "display_name"
+    )
+    manifest = replace(
+        runtime_manifest,
+        character_aliases=tuple(
+            replace(alias, alias_kind="curated", confidence="runtime")
+            if item == alias
+            else item
+            for item in runtime_manifest.character_aliases
+        ),
+    )
+
+    with pytest.raises(ManifestError, match="has invalid provenance"):
+        validate_runtime_manifest(manifest)
+
+
+def test_speaker_observation_requires_a_matching_alias(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    observation = runtime_manifest.speaker_observations[0]
+    manifest = replace(
+        runtime_manifest,
+        speaker_observations=(replace(observation, alias="unlisted"),),
+    )
+
+    with pytest.raises(ManifestError, match="has no matching alias"):
+        validate_runtime_manifest(manifest)

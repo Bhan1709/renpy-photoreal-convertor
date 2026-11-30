@@ -1,0 +1,22 @@
+{
+  "characters": [
+    {
+      "character_id": "narrator",
+      "slug": "narrator",
+      "display_name": "Narrator",
+      "aliases": [
+        "Hint"
+      ],
+      "provenance": "curated: Hint is the game's explicit narration label, not a speaking character object."
+    },
+    {
+      "character_id": "hidden-identity",
+      "slug": "hidden-identity",
+      "display_name": "Hidden identity",
+      "aliases": [
+        "???"
+      ],
+      "provenance": "curated: ??? marks a deliberately concealed speaker and must not be folded into a named character."
+    }
+  ]
+}

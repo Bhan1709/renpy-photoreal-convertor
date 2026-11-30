@@ -11,12 +11,12 @@ from PIL import Image
 from ...utility.safe_paths import resolve_under_root
 from ..errors import RenderError
 from ..runtime_manifest.schema import RecipeRecord
+from .encoding import WEBP_LOSSLESS_METHOD
 from .guards import normalize_source_path
-from .hashes import decoded_pixel_hash, sha256_file
+from .hashes import decoded_pixel_hash, memoized_sha256_file
 from .host_compose import HostLayer, composite_host
 
 _PNG_COMPRESS_LEVEL = 6
-_WEBP_METHOD = 6
 _SUPPORTED_FORMATS = frozenset({"png", "webp"})
 
 
@@ -36,7 +36,7 @@ def _required_guard(name: str, recipe: RecipeRecord) -> None:
         raise RenderError(f"recipe {recipe.recipe_id} fails guard {name}")
 
 
-def _resolve_source(root: Path, relative: str) -> Path | None:
+def resolve_source(root: Path, relative: str) -> Path | None:
     """Resolve one normalized source under the game root or extracted archives."""
 
     bases = [root]
@@ -138,11 +138,11 @@ def render_pillow(
             raise RenderError(
                 f"recipe {recipe.recipe_id} has an unsafe source path: {layer.path}"
             ) from exc
-        source_path = _resolve_source(root, relative)
+        source_path = resolve_source(root, relative)
         if source_path is None:
             raise RenderError(f"recipe source is unavailable: {relative}")
         expected_hash = hashes.get(relative)
-        if expected_hash is None or sha256_file(source_path) != expected_hash:
+        if expected_hash is None or memoized_sha256_file(source_path) != expected_hash:
             raise RenderError(f"recipe source hash mismatch: {relative}")
         try:
             with Image.open(source_path) as opened:
@@ -159,7 +159,9 @@ def render_pillow(
     )
     buffer = BytesIO()
     if fmt == "webp":
-        composed.save(buffer, format="WEBP", lossless=True, method=_WEBP_METHOD)
+        composed.save(
+            buffer, format="WEBP", lossless=True, method=WEBP_LOSSLESS_METHOD
+        )
     else:
         composed.save(
             buffer,
@@ -170,4 +172,4 @@ def render_pillow(
     return buffer.getvalue(), decoded_pixel_hash(composed)
 
 
-__all__ = ["render_pillow"]
+__all__ = ["render_pillow", "resolve_source"]

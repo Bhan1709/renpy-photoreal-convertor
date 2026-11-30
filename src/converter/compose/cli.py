@@ -52,6 +52,7 @@ from cli import (
 from ..decompile.constants import CONFIG_PATH, GAME_FOLDER
 from ..restore import restore_compose_from_source
 from .apply_pass import Applier
+from .character_map import character_map_payload
 from .compose_pass import (
     Composer,
     DryRunReport,
@@ -163,6 +164,7 @@ def compose_game(
     *,
     dry_run: bool = False,
     clean: bool = False,
+    clean_cache: bool = False,
 ) -> RuntimeManifest | DryRunReport:
     """Run probe-free planning or full resolution, rendering, and publication."""
     rule("Creating composites")
@@ -172,6 +174,7 @@ def compose_game(
         result = Composer(config).compose(
             dry_run=dry_run,
             clean_output=clean,
+            clean_cache=clean_cache,
             progress=display,
         )
     if dry_run:
@@ -193,6 +196,19 @@ def compose_game(
         f"Created {counted(len(manifest.recipes), 'recipe')} and "
         f"{counted(declaration_count, 'generated declaration')}."
     )
+    manifest_determinism = getattr(manifest, "determinism", None)
+    recorded_mode = (
+        cast(Any, manifest_determinism).get("validation_mode")
+        if hasattr(manifest_determinism, "get")
+        else None
+    )
+    validation_mode = recorded_mode or getattr(config, "validation_mode", "validate")
+    info(f"Validation mode: {validation_mode}; outcome counts are in the report.")
+    if isinstance(config, GameConfig):
+        paths = config.resolved_paths()
+        kv("Manifest", str(paths["manifest_path"]))
+        kv("Character manifest", str(paths["character_manifest_path"]))
+        kv("Report", str(paths["report_path"]))
     return manifest
 
 
@@ -207,6 +223,9 @@ def probe_game(config: GameConfig, *, publish: bool = True) -> RuntimeManifest:
         game_base=config.runtime_base,
         game_dir=config.game_root,
         manifest_path=paths["manifest_path"] if publish else None,
+        character_manifest_path=(
+            paths["character_manifest_path"] if publish else None
+        ),
         workspace_root=config.probe_workspace_root,
         python_executable=config.runtime_executable,
         launcher_name=config.launcher_name,
@@ -217,6 +236,10 @@ def probe_game(config: GameConfig, *, publish: bool = True) -> RuntimeManifest:
         determinism=dict(config.determinism),
         active_script_set=config.active_script_set,
         candidates=candidates,
+        strict_proofs=config.strict_proofs,
+        renderer_policy=config.renderer_policy,
+        validation_mode=config.validation_mode,
+        character_map=character_map_payload(),
         store_defaults=collect_store_defaults(
             config.active_script_set,
             config.game_root,
@@ -229,6 +252,9 @@ def probe_game(config: GameConfig, *, publish: bool = True) -> RuntimeManifest:
         f"{counted(len(manifest.screens), 'screen')}, and "
         f"{counted(len(manifest.usages), 'usage')}."
     )
+    if publish:
+        kv("Manifest", str(paths["manifest_path"]))
+        kv("Character manifest", str(paths["character_manifest_path"]))
     return manifest
 
 
@@ -292,6 +318,9 @@ def print_review_instructions(config: GameConfig, config_path: Path) -> None:
     summary.add_column(style=CYAN, overflow="fold")
     paths = config.resolved_paths()
     summary.add_row(Text("Manifest"), Text(str(paths["manifest_path"])))
+    summary.add_row(
+        Text("Character manifest"), Text(str(paths["character_manifest_path"]))
+    )
     summary.add_row(Text("Report"), Text(str(paths["report_path"])))
     summary.add_row(
         Text("Apply command"), Text("python -m converter.compose apply")
@@ -333,7 +362,7 @@ def _clean_compose_output(config_path: Path) -> None:
             "The game configuration could not be loaded; using the default "
             "compose output folder."
         )
-    clean_generated_output_dir(PROJECT_ROOT / GAME_FOLDER)
+    clean_generated_output_dir(PROJECT_ROOT / GAME_FOLDER, preserve_cache=True)
 
 
 def _compose_menu(config_path: Path) -> int:
@@ -412,7 +441,7 @@ def _compose_menu(config_path: Path) -> int:
         except Exception as exc:  # noqa: BLE001
             error(f"{choice} failed: {exc}")
             return 1
-        success("Generated compose output removed.")
+        success("Generated compose output removed; render cache preserved.")
         return 0
 
     loaded = _require_config(config_path)
@@ -421,13 +450,13 @@ def _compose_menu(config_path: Path) -> int:
 
     try:
         if choice in {"compose", "clean"}:
-            manifest = compose_game(
+            compose_game(
                 loaded,
                 dry_run=False,
                 clean=choice == "clean",
             )
             print_review_instructions(loaded, config_path)
-            return 0 if getattr(manifest, "schema", "") else 1
+            return 0
         if choice == "review":
             return review_manifest(config_path)
         if choice == "verify":
@@ -460,20 +489,30 @@ def compose(
     config: Path = typer.Option(CONFIG_PATH, "--config"),  # noqa: B008
     dry_run: bool = typer.Option(False, "--dry-run"),
     clean: bool = typer.Option(False, "--clean"),
+    clean_cache: bool = typer.Option(
+        False,
+        "--clean-cache",
+        help="Delete the render cache as well; --clean keeps it by default.",
+    ),
 ) -> None:
     """Probe, render, and publish composites."""
     loaded = _require_config(config)
     if loaded is None:
         raise typer.Exit(1)
     try:
-        manifest = compose_game(loaded, dry_run=dry_run, clean=clean)
+        compose_game(
+            loaded,
+            dry_run=dry_run,
+            clean=clean,
+            clean_cache=clean_cache,
+        )
     except (ComposeError, RuntimeProbeError, ManifestError) as exc:
         error(f"Compose failed: {exc}")
         raise typer.Exit(1) from exc
     if dry_run:
         raise typer.Exit(0)
     print_review_instructions(loaded, config)
-    raise typer.Exit(0 if getattr(manifest, "schema", "") else 1)
+    raise typer.Exit(0)
 
 
 @app.command()

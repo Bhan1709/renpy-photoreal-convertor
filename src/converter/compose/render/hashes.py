@@ -3,10 +3,208 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import threading
+from collections import OrderedDict
+from collections.abc import Callable
+from contextvars import ContextVar
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 from PIL import Image
+
+_DEFAULT_FILE_HASH_CACHE_MAX_BYTES = 128 * 1024 * 1024
+_DEFAULT_FILE_HASH_CACHE_MAX_ENTRIES = 8192
+_FILE_HASH_KIND_SHA256 = "sha256"
+
+_FileSignature = tuple[int, int, int, int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class _FileHashKey:
+    """One file version and hash algorithm."""
+
+    path: str
+    device: int
+    inode: int
+    size: int
+    mtime_ns: int
+    ctime_ns: int
+    kind: str
+
+
+@dataclass(frozen=True, slots=True)
+class FileHashCacheStats:
+    """Counters and current accounting for the in-process file hash cache."""
+
+    entries: int
+    bytes: int
+    hits: int
+    misses: int
+    insertions: int
+    evictions: int
+
+
+class _FileHashCache:
+    """A byte-bounded LRU for file digests.
+
+    The budget accounts for the size of each hashed file rather than the small
+    digest string.  A stat signature is part of every key and is checked again
+    after hashing, so an entry is retained only when it describes one stable
+    version of one file.
+    """
+
+    def __init__(self, *, max_bytes: int, max_entries: int) -> None:
+        self._max_bytes = max_bytes
+        self._max_entries = max_entries
+        self._entries: OrderedDict[_FileHashKey, tuple[str, int]] = OrderedDict()
+        self._bytes = 0
+        self._hits = 0
+        self._misses = 0
+        self._insertions = 0
+        self._evictions = 0
+        self._lock = threading.Lock()
+
+    @staticmethod
+    def _signature(path: Path) -> _FileSignature | None:
+        try:
+            stat_result = os.stat(path)
+        except OSError:
+            return None
+        return (
+            stat_result.st_dev,
+            stat_result.st_ino,
+            stat_result.st_size,
+            stat_result.st_mtime_ns,
+            stat_result.st_ctime_ns,
+        )
+
+    @staticmethod
+    def _canonical_path(path: Path) -> str:
+        try:
+            return str(path.resolve())
+        except OSError:
+            return str(path.absolute())
+
+    def configure(self, *, max_bytes: int, max_entries: int) -> None:
+        """Replace the limits and discard all entries and counters."""
+
+        if max_bytes < 0 or max_entries < 0:
+            raise ValueError("file hash cache limits cannot be negative")
+        with self._lock:
+            self._max_bytes = max_bytes
+            self._max_entries = max_entries
+            self._entries.clear()
+            self._bytes = 0
+            self._hits = 0
+            self._misses = 0
+            self._insertions = 0
+            self._evictions = 0
+
+    def clear(self) -> None:
+        """Discard all entries and counters without changing the limits."""
+
+        with self._lock:
+            self._entries.clear()
+            self._bytes = 0
+            self._hits = 0
+            self._misses = 0
+            self._insertions = 0
+            self._evictions = 0
+
+    def stats(self) -> FileHashCacheStats:
+        """Return a snapshot of cache accounting."""
+
+        with self._lock:
+            return FileHashCacheStats(
+                entries=len(self._entries),
+                bytes=self._bytes,
+                hits=self._hits,
+                misses=self._misses,
+                insertions=self._insertions,
+                evictions=self._evictions,
+            )
+
+    def get(
+        self,
+        path: str | Path,
+        kind: str,
+        compute: Callable[[Path], str],
+    ) -> str:
+        """Return one digest, memoized by file version and hash kind."""
+
+        target = Path(path)
+        signature = self._signature(target)
+        if (
+            signature is None
+            or self._max_bytes <= 0
+            or self._max_entries <= 0
+        ):
+            with self._lock:
+                self._misses += 1
+            return compute(target)
+
+        key = _FileHashKey(
+            path=self._canonical_path(target),
+            device=signature[0],
+            inode=signature[1],
+            size=signature[2],
+            mtime_ns=signature[3],
+            ctime_ns=signature[4],
+            kind=kind,
+        )
+        with self._lock:
+            cached = self._entries.get(key)
+            if cached is not None:
+                self._hits += 1
+                self._entries.move_to_end(key)
+                return cached[0]
+            self._misses += 1
+
+        digest = compute(target)
+        if self._signature(target) != signature:
+            return digest
+
+        with self._lock:
+            current = self._entries.get(key)
+            if current is not None:
+                self._entries.move_to_end(key)
+                return current[0]
+            if signature[2] <= self._max_bytes:
+                self._entries[key] = (digest, signature[2])
+                self._bytes += signature[2]
+                self._insertions += 1
+                self._trim_locked()
+        return digest
+
+    def _trim_locked(self) -> None:
+        while (
+            self._entries
+            and (self._bytes > self._max_bytes or len(self._entries) > self._max_entries)
+        ):
+            _, (_, size) = self._entries.popitem(last=False)
+            self._bytes -= size
+            self._evictions += 1
+
+
+_FILE_HASH_CACHE: ContextVar[_FileHashCache | None] = ContextVar(
+    "compose_file_hash_cache",
+    default=None,
+)
+
+
+def _file_hash_cache() -> _FileHashCache:
+    """Return the hash cache for the current execution context."""
+
+    cache = _FILE_HASH_CACHE.get()
+    if cache is None:
+        cache = _FileHashCache(
+            max_bytes=_DEFAULT_FILE_HASH_CACHE_MAX_BYTES,
+            max_entries=_DEFAULT_FILE_HASH_CACHE_MAX_ENTRIES,
+        )
+        _FILE_HASH_CACHE.set(cache)
+    return cache
 
 
 def sha256_bytes(payload: bytes) -> str:
@@ -23,6 +221,39 @@ def sha256_file(path: str | Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def configure_file_hash_cache(*, max_bytes: int, max_entries: int) -> None:
+    """Set the in-process hash cache limits and clear its contents."""
+
+    _file_hash_cache().configure(max_bytes=max_bytes, max_entries=max_entries)
+
+
+def clear_file_hash_cache() -> None:
+    """Clear the current context's hash cache without changing its limits."""
+
+    _file_hash_cache().clear()
+
+
+def reset_file_hash_cache() -> None:
+    """Restore the default hash cache limits and clear its contents."""
+
+    _file_hash_cache().configure(
+        max_bytes=_DEFAULT_FILE_HASH_CACHE_MAX_BYTES,
+        max_entries=_DEFAULT_FILE_HASH_CACHE_MAX_ENTRIES,
+    )
+
+
+def file_hash_cache_stats() -> FileHashCacheStats:
+    """Return a snapshot of hash cache accounting for this context."""
+
+    return _file_hash_cache().stats()
+
+
+def memoized_sha256_file(path: str | Path) -> str:
+    """Return a file's SHA-256 digest with file-version memoization."""
+
+    return _file_hash_cache().get(path, _FILE_HASH_KIND_SHA256, sha256_file)
 
 
 def decoded_pixel_hash(image: Image.Image) -> str:
@@ -51,8 +282,14 @@ def decoded_alpha_canonical_hash(image: Image.Image) -> str:
 
 
 __all__ = [
+    "FileHashCacheStats",
+    "clear_file_hash_cache",
+    "configure_file_hash_cache",
     "decoded_alpha_canonical_hash",
     "decoded_pixel_hash",
+    "file_hash_cache_stats",
+    "memoized_sha256_file",
+    "reset_file_hash_cache",
     "sha256_bytes",
     "sha256_file",
 ]

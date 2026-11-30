@@ -20,7 +20,7 @@
 
 | Debt item | Why it exists | Where | Risk if ignored | Suggested fix |
 |-----------|---------------|-------|-----------------|---------------|
-| Limited probe/routing integration coverage | Tests validate strict v2 manifest fixtures and mocked boundaries but do not boot Ren'Py or exercise Tier 2 rendering | `tests/`; `TESTING.md` | Capability-routing and renderer failures may remain undetected | Add synthetic probe and Tier 2 fixtures |
+| Limited probe/routing integration coverage | Tests validate strict versionless manifest fixtures and mocked boundaries but do not boot Ren'Py or exercise Tier 2 rendering | `tests/`; `TESTING.md` | Capability-routing and renderer failures may remain undetected | Add synthetic probe and Tier 2 fixtures |
 | Unchecked roadmap items (ComfyUI integration, example workflow JSON, additional Modelfiles, CI runtime fixture) | Planned features not yet implemented | `README.md` 🚧 Roadmap | Scope creep / stale roadmap | Prioritize or remove roadmap items |
 
 ### 3) Security Concerns
@@ -29,7 +29,7 @@
 |------|--------------------------------|----------|--------------------|-----|
 | `NVIDIA_API_KEY` exposure | N/A (secret management) | `AGENTS.md` §3; `.gitignore` (`mise.local.toml`) | `mise.local.toml` is gitignored; key read from env only | No formal secret injection/rotation |
 | No auth on local NVIDIA proxy | N/A | `src/agent/nvidia_proxy.py` (binds `127.0.0.1:8000`) | Loopback-only binding | No additional auth; loopback is the boundary |
-| Runtime probe executes game scripts in a disposable workspace | N/A | `src/converter/compose/runtime_probe/runner.py` | Workspace copy, limits, strict v2 manifest contract, no rendering in phase 1 | Probe must never write configured outputs or live game scripts |
+| Runtime probe executes game scripts in a disposable workspace | N/A | `src/converter/compose/runtime_probe/runner.py` | Workspace copy, limits, strict versionless manifest contract, no rendering in phase 1 | Probe must never write configured outputs or live game scripts |
 
 ### 4) Performance and Scaling Concerns
 
@@ -45,8 +45,8 @@
 
 | Area | Why fragile | Safe change strategy |
 |------|-------------|----------------------|
-| `src/converter/compose/runtime_probe/` | Owns disposable workspace setup, interpreter launch, limits, and v2 manifest capture | Keep probe changes small; verify no configured output is written and no live script is touched |
-| `src/converter/compose/runtime_manifest/schema.py`, `validate.py` | Strict v2 schema is the contract between probe, router, review, and apply | Change with schema/validation tests; no compatibility aliases |
+| `src/converter/compose/runtime_probe/` | Owns disposable workspace setup, interpreter launch, limits, runtime character evidence, and versionless manifest capture | Keep probe changes small; verify no configured output is written and no live script is touched |
+| `src/converter/compose/runtime_manifest/schema.py`, `validate.py` | Strict versionless schema is the contract between probe, router, review, and apply | Change with schema/validation tests; no compatibility aliases |
 | `src/converter/compose/reachability/` and `resolution/` | `_duplicate` resolution, condition slicing, and stack normalization feed the dedupe hash | Compare identity against runtime-resolved displayables; never widen a hash key without proof |
 | `src/converter/compose/render/` | Capability routing, host compositing, cache, and Tier 2 fallback are correctness-critical | Keep routing deterministic; validate new capabilities before moving them to Tier 1 |
 | `src/converter/compose/apply_pass/applier.py` | Publishes generated `DynamicDisplayable` proxies into the live game folder | Verify on a copy; keep expected-content CAS checks intact |
@@ -59,7 +59,7 @@
 |---------|----------|-----------------|------------------------------------------|
 | Rendering before dedupe wasted work | Phase 1 dedupes by `(canvas_size, normalized layer stack)` hash before any renderer is invoked | Usages that resolve to the same stack must not create duplicate WebP files | Dedupe in the probe phase and cache by the same hash |
 | Screen and condition states create large stacks | `Show`/`Scene` harvesting from `renpy.game.script.all_stmts`, condition dependency slicing | Unbounded combinations can exhaust time or memory | Slice conditions by real dependencies and report unresolved stacks instead of enumerating products |
-| One policy must be authoritative | Config schema `3` has a single `capability` policy | Split policies can disagree about which renderer owns a stack | Validate the policy before routing and record the decision in the v2 manifest |
+| One policy must be authoritative | Versionless config has a single `capability` policy | Split policies can disagree about which renderer owns a stack | Validate the policy before routing and record the decision in the runtime manifest |
 | Workers and cache must be wired | Config carries worker count and cache settings; render phase consumes them | Inert settings hide real cost | Pass workers/cache into the compositor and key cache entries by stack hash |
 | No real runtime in CI | `TESTING.md`; `.github/workflows/ci.yml` | Tier 2 and probe behavior are covered only by fixtures and mocks | Add a synthetic Ren'Py fixture when a real runtime becomes available in CI |
 

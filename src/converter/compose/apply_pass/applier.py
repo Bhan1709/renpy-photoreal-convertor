@@ -91,10 +91,6 @@ class Applier:
                 allowed_root=game_root,
                 allowed_name_suffixes=(".rpy", ".json"),
                 expected_contents=expected,
-                journal_metadata={
-                    "schema": "renpy-compose-apply-v1",
-                    "manifest_schema": manifest.schema,
-                },
             )
         except (AtomicWriteError, OSError, ValueError) as exc:
             raise ApplyError(f"could not publish generated declarations: {exc}") from exc
@@ -121,8 +117,6 @@ def _adoption_report(
     declaration_path: Path,
 ) -> dict[str, JsonValue]:
     return {
-        "schema": "renpy-compose-adoption-v1",
-        "manifest_schema": manifest.schema,
         "declaration_path": str(declaration_path),
         "declaration_sha256": hashlib.sha256(declaration).hexdigest(),
         "recipe_ids": tuple(recipe.recipe_id for recipe in manifest.recipes),

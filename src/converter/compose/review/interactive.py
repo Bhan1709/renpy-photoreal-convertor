@@ -48,6 +48,7 @@ def review(config_path: str | Path) -> int:
     rule("Compose review")
     kv("Config", str(path))
     kv("Manifest", str(config.resolved_paths()["manifest_path"]))
+    kv("Character manifest", str(config.resolved_paths()["character_manifest_path"]))
     report = manifest_review_report(manifest)
     _print_report(report)
 

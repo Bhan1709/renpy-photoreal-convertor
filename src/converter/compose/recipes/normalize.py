@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path, PurePosixPath
 
 from ..errors import ResolutionError
@@ -16,7 +16,7 @@ from ..runtime_manifest.schema import (
 
 _RECIPE_IDENTITY_VERSION = 1
 _COMPOSITE_ID_RE = re.compile(r"composite[\s_-]*id", re.IGNORECASE)
-_TOKEN_RE = re.compile(r"[A-Za-z0-9]+")
+_TOKEN_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _DECLARATION_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_ ]*$")
 
 
@@ -86,7 +86,8 @@ def declaration_name_for(
 
     Runtime image identities use ``/`` as the token separator.  Ren'Py image
     declarations use spaces for the same tokens, so the manifest name is
-    translated back to declaration syntax.  Attributes are appended verbatim;
+    translated back to declaration syntax.  Underscores are part of a Ren'Py
+    identifier and stay inside one token.  Attributes are appended verbatim;
     the optional recipe ID only binds the call to one content-addressed recipe.
     """
 
@@ -158,6 +159,23 @@ def source_folder_for(
     return normalize_source_path("/".join(common), field_name="source folder")
 
 
+def _character_folder(
+    character_ids: Sequence[str],
+    character_slugs: Mapping[str, str],
+) -> str | None:
+    """Return a character folder only for one unambiguous known character."""
+
+    unique = tuple(dict.fromkeys(str(item) for item in character_ids))
+    if len(unique) != 1:
+        return None
+    slug = character_slugs.get(unique[0])
+    if not slug:
+        return None
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
+        return None
+    return "characters/" + slug
+
+
 def generated_image_relative(
     recipe_id: str,
     output_dir: str | Path,
@@ -166,12 +184,15 @@ def generated_image_relative(
     suffix: str = ".png",
     source_paths: Iterable[str] = (),
     image_name: str = "",
+    character_ids: Sequence[str] = (),
+    character_slugs: Mapping[str, str] | None = None,
 ) -> str:
     """Return the safe manifest-relative path of a generated raster.
 
-    Outputs are grouped under ``recipes/<source folder>/`` so the generated
-    tree mirrors the game asset layout instead of flattening every composite
-    into one directory.
+    A recipe tied to exactly one known character is grouped under
+    ``recipes/characters/<slug>/``.  Unassociated, multi-character, and
+    ambiguous stacks keep the source-folder layout so no composite is filed
+    under a character the runtime did not uniquely prove.
     """
 
     root = Path(game_root).resolve()
@@ -183,7 +204,12 @@ def generated_image_relative(
     if relative == Path("."):
         relative = Path("composites")
     normalized_suffix = suffix if suffix.startswith(".") else "." + suffix
-    folder = source_folder_for(source_paths, image_name)
+    folder = _character_folder(
+        character_ids,
+        {} if character_slugs is None else character_slugs,
+    )
+    if folder is None:
+        folder = source_folder_for(source_paths, image_name)
     candidate = relative / "recipes" / folder / f"{recipe_id}{normalized_suffix}"
     return normalize_source_path(candidate.as_posix(), field_name="generated image")
 

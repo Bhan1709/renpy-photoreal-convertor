@@ -2,8 +2,9 @@
 
 from .read import load_runtime_manifest
 from .schema import (
-    MANIFEST_SCHEMA,
     CandidateRecord,
+    CharacterAliasRecord,
+    CharacterRecord,
     ConditionDefinition,
     DisplayableDescriptor,
     GameInfo,
@@ -17,14 +18,16 @@ from .schema import (
     RuntimeManifest,
     ScreenDefinition,
     ScreenNodeDefinition,
+    SpeakerObservationRecord,
     UsageRecord,
     canonical_hash,
 )
 from .write import write_runtime_manifest
 
 __all__ = [
-    "MANIFEST_SCHEMA",
     "CandidateRecord",
+    "CharacterAliasRecord",
+    "CharacterRecord",
     "ConditionDefinition",
     "DisplayableDescriptor",
     "GameInfo",
@@ -38,6 +41,7 @@ __all__ = [
     "RuntimeManifest",
     "ScreenDefinition",
     "ScreenNodeDefinition",
+    "SpeakerObservationRecord",
     "UsageRecord",
     "canonical_hash",
     "load_runtime_manifest",
