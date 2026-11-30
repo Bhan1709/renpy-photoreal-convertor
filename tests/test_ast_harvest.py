@@ -317,7 +317,7 @@ def test_literal_show_expression_unwraps_the_quoted_operand(
     specs, _, _ = probe["_ast_show_specs"]()
 
     assert specs == [
-        ("bgs/playerCabin/broken/q1BrokenEv.jpg", (), "script.rpy", 7643)
+        ("bgs/playerCabin/broken/q1BrokenEv.jpg", (), "script.rpy", 7643, False)
     ]
     assert not probe["_DIAGNOSTICS"]
 
@@ -335,7 +335,7 @@ def test_literal_show_statement_captures_preceding_python_assignments(
 
     specs, states, _ = probe["_ast_show_specs"]()
 
-    assert specs == [("am", ("ae6", "ab4", "am4"), "script.rpy", 12)]
+    assert specs == [("am", ("ae6", "ab4", "am4"), "script.rpy", 12, False)]
     assert states == [{"amberOutfit": 4.1, "amberHair": 1}]
 
 
@@ -352,6 +352,60 @@ def test_label_boundary_clears_preceding_python_assignments(
     _, states, _ = probe["_ast_show_specs"]()
 
     assert states == [{}]
+
+
+def test_scene_image_excluded_by_background_prefixes_is_diagnosed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scene = _node(Scene, line=17, imspec=(("bg_hall",), [], None))
+    show = _node(Show, line=18, imspec=(("bg_hall",), [], None))
+    probe = load_probe(monkeypatch, [scene, show])
+    probe["_SCOPE"] = {
+        "include_layered": True,
+        "background_prefixes": ("bgs/",),
+    }
+    probe["_IMAGES"] = [
+        {
+            "name": "bg_hall",
+            "kind": "image",
+            "asset_paths": ("chars/bg_hall.png",),
+        }
+    ]
+    probe["_LAYERED_IMAGE_NAMES"] = set()
+
+    assert probe["_ast_candidate_proposals"]() == []
+    assert [
+        item
+        for item in probe["_DIAGNOSTICS"]
+        if item.startswith("scope_scene_excluded_by_background_prefixes:")
+    ] == ["scope_scene_excluded_by_background_prefixes:bg_hall:script.rpy:17"]
+
+
+def test_in_scope_scene_image_has_no_scope_coverage_diagnostic(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scene = _node(Scene, line=21, imspec=(("bg_hall",), [], None))
+    probe = load_probe(monkeypatch, [scene])
+    probe["_SCOPE"] = {
+        "include_layered": True,
+        "background_prefixes": ("bgs/",),
+    }
+    probe["_IMAGES"] = [
+        {
+            "name": "bg_hall",
+            "kind": "image",
+            "asset_paths": ("bgs/hall.png",),
+        }
+    ]
+    probe["_LAYERED_IMAGE_NAMES"] = set()
+
+    candidates = probe["_ast_candidate_proposals"]()
+
+    assert len(candidates) == 1
+    assert not any(
+        item.startswith("scope_scene_excluded_by_background_prefixes:")
+        for item in probe["_DIAGNOSTICS"]
+    )
 
 
 def test_candidate_projection_uses_only_preceding_relevant_assignments(
@@ -548,8 +602,8 @@ def test_sticky_attributes_carry_across_consecutive_shows(
     specs, _, _ = probe["_ast_show_specs"]()
 
     assert specs == [
-        ("eileen", ("happy", "casual"), "script.rpy", 10),
-        ("eileen", ("sad", "casual"), "script.rpy", 11),
+        ("eileen", ("happy", "casual"), "script.rpy", 10, False),
+        ("eileen", ("sad", "casual"), "script.rpy", 11, False),
     ]
 
 
