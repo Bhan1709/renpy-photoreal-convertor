@@ -40,6 +40,7 @@ from converter.compose.compose_pass.validation_receipt import (
     manifest_probe_inputs,
     previous_validation_receipt,
     probe_inputs_fingerprint,
+    probe_inputs_fingerprint_from_contract,
     probe_validity_fingerprint,
     receipt_is_current,
 )
@@ -603,6 +604,8 @@ def test_condition_switch_resolution_still_requires_a_pixel_proof(
             "host_capable": True,
             "condition_switch_resolved": True,
             "placement_valid": True,
+            "canvas_known": True,
+            "no_animations": True,
         },
     )
     manifest = replace(runtime_manifest, proofs=(proof,))
@@ -614,6 +617,54 @@ def test_condition_switch_resolution_still_requires_a_pixel_proof(
     assert guards["pillow_exact"] is False
     assert guards["renderer"] == "unresolved"
     assert any("lacks a decoded pixel proof" in item for item in guards["reasons"])
+
+
+def test_condition_switch_receipt_restores_the_host_path(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    recipe = replace(
+        runtime_manifest.recipes[0],
+        pixel_hash=None,
+        guards={
+            **runtime_manifest.recipes[0].guards,
+            "host_capable": True,
+            "condition_switch_resolved": True,
+            "placement_valid": True,
+            "canvas_known": True,
+            "no_animations": True,
+        },
+    )
+    stack_hash = recipe.stack_hash
+    assert stack_hash
+    receipt = {
+        "accepted": True,
+        "validation_mode": "validate",
+        "probe_inputs_fingerprint": probe_inputs_fingerprint_from_contract(
+            runtime_manifest.probe_inputs
+        ),
+        "validated_stack_hashes": (stack_hash,),
+        "proof_backed_host_matches": 1,
+        "mismatches": 0,
+        "outcomes": {},
+    }
+    manifest = replace(
+        runtime_manifest,
+        guards={**runtime_manifest.guards, "condition_switch_validation": receipt},
+    )
+    proof = replace(runtime_manifest.proofs[0], pixel_hash=None)
+
+    guards = evaluate_guards(
+        recipe,
+        replace(manifest, proofs=(proof,)),
+        "capability",
+        True,
+        validated_stacks=frozenset({stack_hash}),
+    )
+
+    assert guards["condition_switch_receipt_validated"] is True
+    assert guards["pixel_proven"] is False
+    assert guards["pillow_exact"] is True
+    assert guards["renderer"] == "pillow"
 
 
 def test_recipe_build_evaluates_guards_once_per_group(
@@ -2367,6 +2418,33 @@ def test_verification_accepts_a_consistent_resolution_only_manifest(
     assert result.checks["renderer_mode"] is True
 
 
+def test_verification_accepts_a_consistent_proof_manifest(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    manifest = replace(
+        runtime_manifest,
+        guards={
+            **runtime_manifest.guards,
+            "renderer_mode": "proof",
+            "renderer_started": True,
+        },
+        runtime=replace(
+            runtime_manifest.runtime,
+            capabilities={
+                "renderer_mode": "proof",
+                "renderer_prepared": True,
+                "renderer_started": True,
+            },
+        ),
+    )
+
+    result = verify_runtime_manifest(manifest, runtime_config)
+
+    assert result.ok
+    assert result.checks["renderer_mode"] is True
+
+
 def test_validation_fingerprint_tracks_configured_character_map_content(
     runtime_config: GameConfig,
     tmp_path: Path,
@@ -2786,6 +2864,93 @@ def test_host_capable_stack_renders_without_a_runtime_pixel_proof(
     output_image = rendered.guards["output_image"]
     assert isinstance(output_image, str)
     assert (runtime_config.game_root / output_image).is_file()
+    assert not any(
+        "lacks a decoded pixel proof" in item for item in result.diagnostics
+    )
+
+
+def test_optimized_condition_switch_renders_with_an_accepted_receipt(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    resolved_stack = dict(runtime_manifest.proofs[0].resolved_stack)
+    resolved_stack.update(
+        {
+            "host_capable": True,
+            "placement_valid": True,
+            "condition_switch_resolved": 1,
+        }
+    )
+    proof = replace(
+        runtime_manifest.proofs[0],
+        pixel_hash=None,
+        proof_image=None,
+        proof_sha256=None,
+        resolved_stack=resolved_stack,
+        diagnostics=("pixel_proof_skipped_host_capable",),
+    )
+    recipe = replace(
+        runtime_manifest.recipes[0],
+        pixel_hash=None,
+        guards={
+            **runtime_manifest.recipes[0].guards,
+            "host_capable": True,
+            "condition_switch_resolved": True,
+            "placement_valid": True,
+            "canvas_known": True,
+            "no_animations": True,
+        },
+    )
+    stack_hash = recipe.stack_hash
+    assert stack_hash
+    receipt = {
+        "accepted": True,
+        "validation_mode": "validate",
+        "probe_inputs_fingerprint": probe_inputs_fingerprint_from_contract(
+            runtime_manifest.probe_inputs
+        ),
+        "validated_stack_hashes": (stack_hash,),
+        "proof_backed_host_matches": 1,
+        "mismatches": 0,
+        "outcomes": {},
+    }
+    manifest = replace(
+        runtime_manifest,
+        determinism={
+            **runtime_manifest.determinism,
+            "validation_mode": "optimized",
+        },
+        guards={
+            **runtime_manifest.guards,
+            "validation_mode": "optimized",
+            "condition_switch_validation": receipt,
+        },
+        proofs=(proof,),
+        recipes=(recipe,),
+    )
+
+    def fake_probe(
+        _self: Composer,
+        *,
+        publish: bool = True,
+        progress: Callable[[str, int, int], None] | None = None,
+        probe_inputs: dict[str, object] | None = None,
+    ) -> RuntimeManifest:
+        return manifest
+
+    monkeypatch.setattr(Composer, "probe", fake_probe)
+    optimized_config = replace(runtime_config, validation_mode="optimized")
+
+    result = Composer(optimized_config).compose()
+
+    rendered = result.recipes[0]
+    assert rendered.renderer == "pillow"
+    assert rendered.pixel_hash is not None
+    assert rendered.guards["condition_switch_receipt_validated"] is True
+    output_image = rendered.guards["output_image"]
+    assert isinstance(output_image, str)
+    assert (optimized_config.game_root / output_image).is_file()
     assert not any(
         "lacks a decoded pixel proof" in item for item in result.diagnostics
     )

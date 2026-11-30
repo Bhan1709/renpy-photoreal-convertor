@@ -310,15 +310,15 @@ def verify_runtime_manifest(
         started_state = guard_started is True and cap_started is True
         expected_started = renderer_mode == "proof"
         retained_proofs = (
-            ()
-            if renderer_mode == "resolution_only"
-            else tuple(
+            tuple(
                 proof.proof_id
                 for proof in manifest.proofs
                 if proof.pixel_hash is not None
                 or proof.proof_image is not None
                 or proof.proof_sha256 is not None
             )
+            if renderer_mode == "resolution_only"
+            else ()
         )
         checks["renderer_mode"] = (
             renderer_mode in ("proof", "resolution_only")

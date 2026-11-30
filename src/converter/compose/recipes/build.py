@@ -10,6 +10,10 @@ from typing import cast
 from PIL import Image
 
 from ...utility.immutability import JsonValue, freeze_mapping, thaw_json
+from ..compose_pass.validation_receipt import (
+    probe_inputs_fingerprint_from_contract,
+    receipt_is_current,
+)
 from ..declaration_projection import bindings_are_mutually_exclusive, common_projection
 from ..errors import ResolutionError
 from ..render.guards import evaluate_guards, normalize_source_path
@@ -512,6 +516,17 @@ def build_recipe_records(
         for proof in manifest.proofs
         if proof.proof_id and proof.pixel_hash is not None
     )
+    receipt = manifest.guards.get("condition_switch_validation")
+    validated_stacks: frozenset[str] = frozenset()
+    if receipt_is_current(
+        receipt, probe_inputs_fingerprint_from_contract(manifest.probe_inputs)
+    ):
+        receipt_mapping = cast(Mapping[str, object], receipt)
+        validated_stacks = frozenset(
+            item
+            for item in cast(Sequence[object], receipt_mapping["validated_stack_hashes"])
+            if isinstance(item, str)
+        )
     active_scripts: dict[str, str] = {}
     for script in manifest.game.active_script_set:
         try:
@@ -698,6 +713,7 @@ def build_recipe_records(
             hash_keys,
             proof_pixel_ids,
             proofs_by_id=proofs,
+            validated_stacks=validated_stacks,
         )
         renderer_value = evaluated.get("renderer")
         renderer: Renderer = (
