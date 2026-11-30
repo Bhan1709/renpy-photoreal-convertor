@@ -6,14 +6,16 @@ from collections.abc import Mapping
 from io import BytesIO
 from pathlib import Path
 
-from PIL import Image
-
 from ...utility.safe_paths import resolve_under_root
 from ..errors import RenderError
 from ..runtime_manifest.schema import RecipeRecord
 from .encoding import WEBP_LOSSLESS_METHOD
 from .guards import normalize_source_path
-from .hashes import decoded_pixel_hash, memoized_sha256_file
+from .hashes import (
+    decoded_pixel_hash,
+    memoized_decoded_rgba,
+    memoized_sha256_file,
+)
 from .host_compose import HostLayer, composite_host
 
 _PNG_COMPRESS_LEVEL = 6
@@ -142,12 +144,13 @@ def render_pillow(
         if source_path is None:
             raise RenderError(f"recipe source is unavailable: {relative}")
         expected_hash = hashes.get(relative)
-        if expected_hash is None or memoized_sha256_file(source_path) != expected_hash:
+        if expected_hash is None:
+            raise RenderError(f"recipe source hash mismatch: {relative}")
+        actual_hash = memoized_sha256_file(source_path)
+        if actual_hash != expected_hash:
             raise RenderError(f"recipe source hash mismatch: {relative}")
         try:
-            with Image.open(source_path) as opened:
-                opened.load()
-                decoded = opened.convert("RGBA")
+            decoded = memoized_decoded_rgba(source_path, digest=actual_hash)
         except (OSError, ValueError) as exc:
             raise RenderError(
                 f"could not decode recipe source {relative}: {exc}"

@@ -71,10 +71,15 @@ from converter.compose.render import (
 from converter.compose.render import pillow as pillow_render
 from converter.compose.render.encoding import WEBP_LOSSLESS_METHOD
 from converter.compose.render.hashes import (
+    clear_decoded_image_cache,
     clear_file_hash_cache,
+    configure_decoded_image_cache,
     configure_file_hash_cache,
+    decoded_image_cache_stats,
     file_hash_cache_stats,
+    memoized_decoded_rgba,
     memoized_sha256_file,
+    reset_decoded_image_cache,
     reset_file_hash_cache,
 )
 from converter.compose.render.pygame_blend import BLEND_PIPELINE_VERSION
@@ -169,6 +174,114 @@ def test_memoized_sha256_file_is_byte_bounded_lru(tmp_path: Path) -> None:
         assert stats.bytes == 2
     finally:
         reset_file_hash_cache()
+
+
+def test_memoized_decoded_rgba_tracks_file_versions(tmp_path: Path) -> None:
+    reset_file_hash_cache()
+    reset_decoded_image_cache()
+    try:
+        path = tmp_path / "source.png"
+        Image.new("RGBA", (2, 2), (10, 20, 30, 255)).save(path)
+
+        first = memoized_decoded_rgba(path)
+        assert first.getpixel((0, 0))[:3] == (10, 20, 30)
+        stats = decoded_image_cache_stats()
+        assert stats.misses == 1
+        assert stats.insertions == 1
+        assert stats.bytes == 16
+
+        second = memoized_decoded_rgba(path)
+        assert second is not first
+        assert second.getpixel((0, 0))[:3] == (10, 20, 30)
+        assert decoded_image_cache_stats().hits == 1
+
+        Image.new("RGBA", (2, 2), (40, 50, 60, 255)).save(path)
+        stat_result = path.stat()
+        os.utime(
+            path,
+            ns=(stat_result.st_atime_ns, stat_result.st_mtime_ns + 1_000_000),
+        )
+        third = memoized_decoded_rgba(path)
+
+        assert third is not first
+        assert third.getpixel((0, 0))[:3] == (40, 50, 60)
+        assert decoded_image_cache_stats().misses == 2
+    finally:
+        reset_file_hash_cache()
+        reset_decoded_image_cache()
+
+
+def test_memoized_decoded_rgba_returns_private_copies(tmp_path: Path) -> None:
+    reset_file_hash_cache()
+    reset_decoded_image_cache()
+    try:
+        path = tmp_path / "source.png"
+        Image.new("RGBA", (2, 2), (10, 20, 30, 255)).save(path)
+        first = memoized_decoded_rgba(path)
+
+        first.putpixel((0, 0), (200, 210, 220, 255))
+        second = memoized_decoded_rgba(path)
+
+        assert second is not first
+        assert second.getpixel((0, 0))[:3] == (10, 20, 30)
+        assert decoded_image_cache_stats().hits == 1
+    finally:
+        reset_file_hash_cache()
+        reset_decoded_image_cache()
+
+
+def test_clear_decoded_image_cache_resets_accounting(tmp_path: Path) -> None:
+    reset_file_hash_cache()
+    reset_decoded_image_cache()
+    try:
+        path = tmp_path / "source.png"
+        Image.new("RGBA", (2, 2), (10, 20, 30, 255)).save(path)
+        first = memoized_decoded_rgba(path)
+        assert decoded_image_cache_stats().entries == 1
+
+        clear_decoded_image_cache()
+        cleared = decoded_image_cache_stats()
+
+        assert cleared.entries == 0
+        assert cleared.bytes == 0
+        assert cleared.hits == 0
+        assert cleared.misses == 0
+        assert cleared.insertions == 0
+        assert cleared.evictions == 0
+        assert memoized_decoded_rgba(path) is not first
+        assert decoded_image_cache_stats().misses == 1
+    finally:
+        reset_file_hash_cache()
+        reset_decoded_image_cache()
+
+
+def test_memoized_decoded_rgba_is_byte_bounded_lru(tmp_path: Path) -> None:
+    reset_file_hash_cache()
+    reset_decoded_image_cache()
+    configure_decoded_image_cache(max_bytes=32, max_entries=8)
+    try:
+        first = tmp_path / "a.png"
+        second = tmp_path / "b.png"
+        third = tmp_path / "c.png"
+        Image.new("RGBA", (2, 2), (10, 0, 0, 255)).save(first)
+        Image.new("RGBA", (2, 2), (20, 0, 0, 255)).save(second)
+        Image.new("RGBA", (2, 2), (30, 0, 0, 255)).save(third)
+
+        memoized_decoded_rgba(first)
+        memoized_decoded_rgba(second)
+        memoized_decoded_rgba(second)
+        memoized_decoded_rgba(third)
+        memoized_decoded_rgba(first)
+
+        stats = decoded_image_cache_stats()
+        assert stats.hits == 1
+        assert stats.misses == 4
+        assert stats.evictions == 2
+        assert stats.entries == 2
+        assert stats.bytes == 32
+    finally:
+        reset_file_hash_cache()
+        reset_decoded_image_cache()
 
 
 def _execute_init_blocks(text: str, namespace: dict[str, Any], priority: int) -> None:
