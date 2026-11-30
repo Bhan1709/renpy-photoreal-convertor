@@ -93,7 +93,10 @@ All paths are normalized relative to the game directory. All identifiers are
 stable and content-derived. There are no compatibility aliases, split bundles,
 JSONL fallbacks, or optional legacy sections. The generated `config.json` has
 no schema field and uses one render policy, `capability`; output format is
-WebP, and worker count and cache settings are wired into the render phase.
+WebP, and worker count and cache settings are wired into the render phase. The
+scripted-play audit is opt-in through `probe.script_play_audit`; generated
+configs default it to `false` with a 64-statement budget via
+`probe.script_play_audit_max_statements`.
 
 ## Phase 1: runtime introspection
 
@@ -130,6 +133,12 @@ workspaces. Inside the runtime:
   unsupported expressions emit `unsupported_threshold_condition` and contribute
   no guessed state, while the runtime still decides which layers actually
   display;
+- when explicitly enabled, a scripted-play audit replays a bounded active-script
+  sequence after authoritative usage capture. Rollback checkpointing is
+  suspended for the replay, store/scene/context state is restored, and hooked
+  calls are excluded from manifest usages. It only compares observed displayable
+  states with already-proven candidates and emits nonfatal
+  `script_play_audit_*` diagnostics; it never becomes the primary enumerator;
 - usage replay resolves each candidate tag with
   `renpy.exports.default_layer(None, tag)` and shows it on that explicit layer,
   so custom-layer games bind to the layer Ren'Py would use while default games
@@ -148,8 +157,8 @@ launch it.
 
 Interactive `compose` and `probe` runs show a checkpointed progress bar for the
 probe: graph extraction, renderer startup, AST candidate harvesting, proof
-generation, usage replay, and host-side validation all report into the same
-0–100 display. Every checkpoint carries a `detail` label, and checkpoints that
+generation, usage replay, the optional scripted-play audit, and host-side
+validation all report into the same 0–100 display. Every checkpoint carries a `detail` label, and checkpoints that
 do not supply a label keep the previous one, so a later integer update cannot
 erase the stage that identified a stall. A pause can therefore be attributed
 to a specific operation even when the percent is unchanged. Proof and usage

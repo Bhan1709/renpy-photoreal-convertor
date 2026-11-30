@@ -181,6 +181,10 @@ def _budget_payload(config: GameConfig) -> dict[str, JsonValue]:
         "max_usages": config.probe_max_usages,
         "max_candidates": config.probe_max_candidates,
         "max_output_bytes": config.probe_max_output_bytes,
+        "script_play_audit": config.probe_script_play_audit,
+        "script_play_audit_max_statements": (
+            config.probe_script_play_audit_max_statements
+        ),
     }
 
 

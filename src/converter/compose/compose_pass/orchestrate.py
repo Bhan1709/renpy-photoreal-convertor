@@ -147,6 +147,10 @@ class Composer:
             max_usages=self.config.probe_max_usages,
             max_candidates=self.config.probe_max_candidates,
             max_output_bytes=self.config.probe_max_output_bytes,
+            script_play_audit=self.config.probe_script_play_audit,
+            script_play_audit_max_statements=(
+                self.config.probe_script_play_audit_max_statements
+            ),
             determinism=dict(self.config.determinism),
             active_script_set=self.config.active_script_set,
             candidates=candidates,

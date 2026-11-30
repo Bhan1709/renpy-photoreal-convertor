@@ -29,6 +29,8 @@ import renpy  # type: ignore[import-not-found]
 MAX_STORE_ENTRIES = 64
 MAX_USAGES = 20000
 MAX_CANDIDATES = 512
+MAX_SCRIPT_PLAY_AUDIT_STATEMENTS = 64
+MAX_SCRIPT_PLAY_ASSIGNMENTS = 8
 MAX_STRING_CHARS = 2000
 MAX_ITEMS = 200
 MAX_DEPTH = 8
@@ -94,6 +96,12 @@ _MAX_FUZZ_LITERALS_PER_CONDITION = 8
 _MAX_FUZZ_VALUES_PER_VARIABLE = 4
 _MAX_FUZZ_PROJECTIONS_PER_IMAGE = 8
 _MAX_FUZZ_CONDITIONS_PER_IMAGE = 16
+_SCRIPT_PLAY_AUDIT = False
+_SCRIPT_PLAY_AUDIT_MAX_STATEMENTS = MAX_SCRIPT_PLAY_AUDIT_STATEMENTS
+_SCRIPT_PLAY_AUDIT_ACTIVE = False
+_SCRIPT_PLAY_STATEMENTS = 0
+_SCRIPT_PLAY_OBSERVATIONS = []  # type: list[str]
+_SCRIPT_PLAY_MISSING = set()  # type: set[str]
 
 _IMAGES = []  # type: list[dict[str, object]]
 _SCREENS = []  # type: list[dict[str, object]]
@@ -2441,6 +2449,11 @@ def _stable_usage_id(payload):
 
 
 def _record_usage(kind, args, kwargs):
+    # A scripted-play audit is a diagnostic overlay.  Its replay must never
+    # become authoritative usage evidence, so hooked calls made during it are
+    # deliberately not recorded.
+    if _SCRIPT_PLAY_AUDIT_ACTIVE:
+        return
     if len(_USAGES) >= _MAX_USAGES:
         return
     script, line = _statement_loc()
@@ -4712,6 +4725,357 @@ def _simulate_usages():
         _write_progress(90, detail="usages:complete")
 
 
+def _audit_copy_value(value, depth=0):
+    """Copy nested scene-list containers without copying displayable entries."""
+
+    if depth >= 4:
+        return value
+    if isinstance(value, dict):
+        return {
+            key: _audit_copy_value(item, depth + 1)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return list(value)
+    if isinstance(value, tuple):
+        return tuple(value)
+    return value
+
+
+def _audit_scene_snapshot():
+    """Snapshot scene-list attributes so an audit replay can be rolled back."""
+
+    try:
+        context = renpy.game.context()
+        scene_lists = getattr(context, "scene_lists", None)
+        if scene_lists is None:
+            return None
+        attributes = {
+            name: _audit_copy_value(value)
+            for name, value in vars(scene_lists).items()
+        }
+        return context, scene_lists, scene_lists, attributes
+    except Exception as exc:
+        _failure("script_play_audit_scene_snapshot_failed", exc)
+        return None
+
+
+def _restore_audit_scene(snapshot):
+    if snapshot is None:
+        return
+    context, scene_lists, original_scene_lists, attributes = snapshot
+    try:
+        current = vars(scene_lists)
+        for name in list(current):
+            if name not in attributes:
+                delattr(scene_lists, name)
+        for name, value in attributes.items():
+            setattr(scene_lists, name, value)
+        if (
+            hasattr(context, "scene_lists")
+            and getattr(context, "scene_lists", None) is not original_scene_lists
+        ):
+            context.scene_lists = original_scene_lists
+    except Exception as exc:
+        _failure("script_play_audit_scene_restore_failed", exc)
+
+
+def _audit_rollback_snapshot():
+    """Suspend rollback checkpoints for the duration of an audit replay."""
+
+    log = getattr(renpy.game, "log", None)
+    if log is None:
+        return None
+    contexts = getattr(renpy.game, "contexts", None)
+    first_context = contexts[0] if contexts else None
+    snapshot = {
+        "log": log,
+        "suspended": getattr(log, "checkpointing_suspended", False),
+        "current": getattr(log, "current", None),
+        "current_not_greedy": getattr(
+            getattr(log, "current", None), "not_greedy", None
+        ),
+        "first_context": first_context,
+        "force_checkpoint": getattr(first_context, "force_checkpoint", None),
+        "force_checkpoint_present": bool(
+            first_context is not None
+            and hasattr(first_context, "force_checkpoint")
+        ),
+    }
+    suspend = getattr(log, "suspend_checkpointing", None)
+    if callable(suspend):
+        try:
+            suspend(True)
+        except Exception as exc:
+            _failure("script_play_audit_rollback_failed", exc)
+    return snapshot
+
+
+def _restore_audit_rollback(snapshot):
+    if snapshot is None:
+        return
+    log = snapshot["log"]
+    suspend = getattr(log, "suspend_checkpointing", None)
+    if callable(suspend):
+        try:
+            suspend(snapshot["suspended"])
+        except Exception as exc:
+            _failure("script_play_audit_rollback_restore_failed", exc)
+    current = snapshot["current"]
+    if current is not None and hasattr(current, "not_greedy"):
+        try:
+            current.not_greedy = snapshot["current_not_greedy"]
+        except Exception as exc:
+            _failure("script_play_audit_rollback_restore_failed", exc)
+    if snapshot["force_checkpoint_present"]:
+        try:
+            snapshot["first_context"].force_checkpoint = snapshot[
+                "force_checkpoint"
+            ]
+        except Exception as exc:
+            _failure("script_play_audit_rollback_restore_failed", exc)
+
+
+def _audit_store_assignments(node):
+    code = getattr(node, "code", None)
+    source = getattr(code, "source", code)
+    if not isinstance(source, str):
+        return {}
+    assignments = {}
+    for raw_name, raw_value in re.findall(
+        r"(?m)^\s*([A-Za-z_][A-Za-z0-9_]*)\s*=\s*([^\r\n#]+)", source
+    ):
+        name = raw_name.strip()
+        value, valid = _ast_literal(raw_value.strip())
+        if not valid or not _IDENTIFIER.match(name):
+            continue
+        assignments[name] = value
+        if len(assignments) >= MAX_SCRIPT_PLAY_ASSIGNMENTS:
+            break
+    return assignments
+
+
+def _audit_image_tokens(node):
+    imspec = getattr(node, "imspec", None)
+    if not isinstance(imspec, (tuple, list)) or not imspec:
+        return ()
+    expression = _imspec_expression(imspec)
+    if expression:
+        literal_path = _literal_expression_path(expression)
+        return (literal_path,) if literal_path else ()
+    name = imspec[0]
+    if isinstance(name, (tuple, list)):
+        return tuple(str(item) for item in name if isinstance(item, str))
+    return tuple(str(name).split())
+
+
+def _audit_line(node):
+    try:
+        return int(getattr(node, "linenumber", 0) or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _audit_store_projection(image_name):
+    """Return the condition-relevant store values observed by an audit show."""
+
+    result = {}
+    store = renpy.store
+    for name in _image_condition_names(image_name)[:16]:
+        try:
+            value = getattr(store, name)
+        except Exception:
+            continue
+        if value is None or isinstance(value, (bool, int, float, str)):
+            if isinstance(value, float) and not _isfinite(value):
+                continue
+            result[name] = value
+    return result
+
+
+def _audit_candidate_present(image_name, attributes, projection):
+    for candidate in _PROOF_CANDIDATES:
+        if candidate.get("image_name") != image_name:
+            continue
+        candidate_attributes = tuple(
+            str(item) for item in _to_list(candidate.get("attributes", ()))
+        )
+        if candidate_attributes != attributes:
+            continue
+        candidate_projection = candidate.get("store_projection")
+        if not isinstance(candidate_projection, dict):
+            continue
+        normalized = {
+            key: value
+            for key, value in candidate_projection.items()
+            if key in projection
+        }
+        if normalized == projection:
+            return True
+    return False
+
+
+def _audit_observe_show(image_name, attributes):
+    if not _scope_allows(image_name):
+        return
+    resolved_name, displayable = _find_registered_image(image_name)
+    if displayable is None:
+        _diagnose("script_play_audit_image_unavailable:" + image_name)
+        return
+    name = _name_tuple(resolved_name)
+    if not name:
+        return
+    layer = _candidate_layer(name)
+    renpy.config.show(name=name + tuple(attributes), layer=layer)
+    _, visible_stack, _ = _scene_snapshot()
+    projection = _audit_store_projection(image_name)
+    digest = _canonical_hash(
+        {
+            "image_name": image_name,
+            "attributes": list(attributes),
+            "store_projection": projection,
+            "visible_stack": list(visible_stack),
+        }
+    )[:16]
+    if digest not in _SCRIPT_PLAY_OBSERVATIONS:
+        _SCRIPT_PLAY_OBSERVATIONS.append(digest)
+    if not _audit_candidate_present(image_name, attributes, projection):
+        _SCRIPT_PLAY_MISSING.add(digest)
+        _diagnose("script_play_audit_missing_candidate:" + image_name + ":" + digest)
+
+
+def _script_play_audit():
+    """Replay a bounded active-script sequence as non-authoritative diagnostics."""
+
+    global _SCRIPT_PLAY_AUDIT_ACTIVE
+    global _SCRIPT_PLAY_STATEMENTS
+    global _CURRENT_CANDIDATE_ID
+    global _CURRENT_STATEMENT
+    if not _SCRIPT_PLAY_AUDIT:
+        return
+    budget = max(0, int(_SCRIPT_PLAY_AUDIT_MAX_STATEMENTS))
+    if budget <= 0:
+        _diagnose("script_play_audit_budget_exceeded:0")
+        return
+    script = getattr(renpy, "game", None)
+    parsed = getattr(getattr(script, "script", None), "all_stmts", ())
+    statements = [
+        node
+        for node in _to_list(parsed)
+        if _normalize_script_path(getattr(node, "filename", "")) in _ACTIVE_SCRIPTS
+    ]
+    if len(statements) > budget:
+        _diagnose("script_play_audit_budget_exceeded:" + str(budget))
+        statements = statements[:budget]
+
+    ast_module = getattr(renpy, "ast", None)
+    show_types = _audit_statement_types(ast_module, ("Show", "ShowIf"))
+    scene_types = _audit_statement_types(ast_module, ("Scene",))
+    hide_types = _audit_statement_types(ast_module, ("Hide",))
+    label_types = _audit_statement_types(ast_module, ("Label",))
+    python_types = _audit_statement_types(ast_module, ("Python",))
+
+    context = renpy.game.context()
+    previous_init = context.init_phase
+    previous_candidate = _CURRENT_CANDIDATE_ID
+    previous_statement = _CURRENT_STATEMENT
+    rollback_snapshot = _audit_rollback_snapshot()
+    scene_snapshot = _audit_scene_snapshot()
+    store_saved = {}
+    active_attributes = {}
+    _SCRIPT_PLAY_AUDIT_ACTIVE = True
+    try:
+        context.init_phase = False
+        _CURRENT_CANDIDATE_ID = ""
+        for node in statements:
+            _SCRIPT_PLAY_STATEMENTS += 1
+            script_name = _normalize_script_path(
+                getattr(node, "filename", "")
+            ) or ""
+            line = _audit_line(node)
+            _CURRENT_STATEMENT = ("script_play_audit", script_name, line)
+            if label_types and isinstance(node, label_types):
+                active_attributes = {}
+                continue
+            if python_types and isinstance(node, python_types):
+                saved = _set_store_projection(_audit_store_assignments(node))
+                for key, value in saved.items():
+                    if key not in store_saved:
+                        store_saved[key] = value
+                continue
+            if scene_types and isinstance(node, scene_types):
+                active_attributes = {}
+                try:
+                    renpy.exports.scene()
+                except Exception as exc:
+                    _failure("script_play_audit_scene_failed", exc)
+                continue
+            if hide_types and isinstance(node, hide_types):
+                tag = _imspec_tag(getattr(node, "imspec", None))
+                if tag:
+                    active_attributes.pop(tag, None)
+                    try:
+                        renpy.exports.hide(tag)
+                    except Exception as exc:
+                        _failure("script_play_audit_hide_failed", exc)
+                continue
+            if show_types and isinstance(node, show_types):
+                tokens = _audit_image_tokens(node)
+                if not tokens or not tokens[0]:
+                    continue
+                image_name = tokens[0]
+                attributes = tuple(tokens[1:])
+                tag = _imspec_tag(getattr(node, "imspec", None)) or image_name
+                explicit = getattr(node, "attrs", None) or getattr(
+                    node, "attributes", None
+                )
+                if isinstance(explicit, (tuple, list)):
+                    attributes = tuple(
+                        sorted(
+                            set(attributes)
+                            | set(item for item in explicit if isinstance(item, str))
+                        )
+                    )
+                attributes = _merge_sticky_attributes(
+                    attributes, active_attributes.get(tag, ()), image_name
+                )
+                active_attributes[tag] = attributes
+                _audit_observe_show(image_name, attributes)
+    except Exception as exc:
+        _failure("script_play_audit_failed", exc)
+    finally:
+        _SCRIPT_PLAY_AUDIT_ACTIVE = False
+        if store_saved:
+            _restore_store(dict(reversed(list(store_saved.items()))))
+        _restore_audit_scene(scene_snapshot)
+        _restore_audit_rollback(rollback_snapshot)
+        context.init_phase = previous_init
+        _CURRENT_CANDIDATE_ID = previous_candidate
+        _CURRENT_STATEMENT = previous_statement
+    _write_progress(
+        92,
+        detail="script_play_audit:%d:%d"
+        % (_SCRIPT_PLAY_STATEMENTS, len(_SCRIPT_PLAY_OBSERVATIONS)),
+    )
+    _diagnose(
+        "script_play_audit_complete:%d:%d:%d"
+        % (
+            _SCRIPT_PLAY_STATEMENTS,
+            len(_SCRIPT_PLAY_OBSERVATIONS),
+            len(_SCRIPT_PLAY_MISSING),
+        )
+    )
+
+
+def _audit_statement_types(ast_module, names):
+    result = []
+    for name in names:
+        candidate = getattr(ast_module, name, None)
+        if isinstance(candidate, type):
+            result.append(candidate)
+    return tuple(result)
+
+
 def _construct_interface():
     """Construct the interface the runtime needs to resolve displayables.
 
@@ -4865,6 +5229,10 @@ def _stats():
         "candidate_count": len(_PROOF_CANDIDATES),
         "proof_count": len(_PROOFS),
         "diagnostic_count": len(set(_DIAGNOSTICS)),
+        "script_play_audit_enabled": _SCRIPT_PLAY_AUDIT,
+        "script_play_audit_statements": _SCRIPT_PLAY_STATEMENTS,
+        "script_play_audit_observations": len(_SCRIPT_PLAY_OBSERVATIONS),
+        "script_play_audit_missing_candidates": len(_SCRIPT_PLAY_MISSING),
         "validation_mode": _VALIDATION_MODE,
         "validation_outcomes": dict(_VALIDATION_OUTCOMES),
         "timings_ms": _TIMER.snapshot() if _TIMER is not None else {},
@@ -5076,6 +5444,8 @@ def _finish():
         _TIMER.lap("generate_proofs")
         _simulate_usages()
         _TIMER.lap("simulate_usages")
+        _script_play_audit()
+        _TIMER.lap("script_play_audit")
         payload = _build_manifest()
         _TIMER.lap("build_manifest")
         _write_manifest(payload, output_path)
@@ -5139,6 +5509,8 @@ def main():
     global _SCOPE
     global _CHARACTER_MAP
     global _HARVEST_AST_USAGES
+    global _SCRIPT_PLAY_AUDIT
+    global _SCRIPT_PLAY_AUDIT_MAX_STATEMENTS
     global _PROOF_PNG_DIR
     global _PROOF_DIR
     global _PROGRESS_PATH
@@ -5178,6 +5550,19 @@ def main():
     curated = _REQUEST.get("character_map") or {}
     _CHARACTER_MAP = dict(curated) if isinstance(curated, dict) else {}
     _HARVEST_AST_USAGES = bool(_REQUEST.get("harvest_ast_usages", True))
+    _SCRIPT_PLAY_AUDIT = bool(_REQUEST.get("script_play_audit", False))
+    try:
+        _SCRIPT_PLAY_AUDIT_MAX_STATEMENTS = max(
+            0,
+            int(
+                _REQUEST.get(
+                    "script_play_audit_max_statements",
+                    MAX_SCRIPT_PLAY_AUDIT_STATEMENTS,
+                )
+            ),
+        )
+    except (TypeError, ValueError):
+        _SCRIPT_PLAY_AUDIT_MAX_STATEMENTS = MAX_SCRIPT_PLAY_AUDIT_STATEMENTS
     _PROOF_PNG_DIR = str(_REQUEST.get("proof_png_dir") or "")
     _PROOF_DIR = str(_REQUEST.get("proof_dir") or "")
     _force_software_renderer()

@@ -271,8 +271,35 @@ def _json(payload: dict[str, Any]) -> str:
 def test_config_factory_uses_expected_game_config(runtime_config: GameConfig) -> None:
     assert runtime_config.active_script_set == ("script.rpy",)
     assert runtime_config.probe_max_candidates == 512
+    assert runtime_config.probe_script_play_audit is False
+    assert runtime_config.probe_script_play_audit_max_statements == 64
     assert runtime_config.strict_proofs is True
     assert runtime_config.validation_mode == "validate"
+
+
+def test_config_rejects_negative_script_play_audit_budget(
+    runtime_config: GameConfig,
+) -> None:
+    with pytest.raises(ConfigError, match="script_play_audit_max_statements"):
+        replace(runtime_config, probe_script_play_audit_max_statements=-1)
+
+
+def test_config_round_trips_script_play_audit_options(
+    runtime_config: GameConfig,
+    tmp_path: Path,
+) -> None:
+    enabled = replace(
+        runtime_config,
+        probe_script_play_audit=True,
+        probe_script_play_audit_max_statements=7,
+    )
+    config_path = tmp_path / "config.json"
+    config_path.write_text(_json(enabled.to_dict()), encoding="utf-8")
+
+    loaded = load_config(config_path)
+
+    assert loaded.probe_script_play_audit is True
+    assert loaded.probe_script_play_audit_max_statements == 7
 
 
 def test_config_loads_the_configured_character_map(

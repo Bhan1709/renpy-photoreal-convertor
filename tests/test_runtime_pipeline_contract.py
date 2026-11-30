@@ -1752,7 +1752,12 @@ def test_compose_probe_lets_runtime_harvest_authoritative_states(
         ),
         encoding="utf-8",
     )
-    config = replace(runtime_config, character_map_path=map_path)
+    config = replace(
+        runtime_config,
+        character_map_path=map_path,
+        probe_script_play_audit=True,
+        probe_script_play_audit_max_statements=12,
+    )
     seen: list[ProbeRequest] = []
     events: list[tuple[str, int, int]] = []
 
@@ -1778,6 +1783,8 @@ def test_compose_probe_lets_runtime_harvest_authoritative_states(
     assert len(seen) == 1
     assert seen[0].candidates == ()
     assert seen[0].harvest_ast_usages is True
+    assert seen[0].script_play_audit is True
+    assert seen[0].script_play_audit_max_statements == 12
     assert seen[0].scope["include_layered"] is True
     assert seen[0].character_map["characters"][0]["display_name"] == (
         "Configured Helper"
@@ -2820,6 +2827,38 @@ def test_proven_proof_with_missing_asset_is_dropped(
         "required_asset_unavailable:chars/missing.png"
         in review["unresolved_candidates"][0]["diagnostics"]
     )
+
+
+def test_probe_request_binds_script_play_audit(
+    runtime_config: GameConfig,
+) -> None:
+    request = ProbeRequest(
+        game_base=runtime_config.runtime_base,
+        game_dir=runtime_config.game_root,
+    )
+
+    payload = request.payload()
+    assert payload["script_play_audit"] is False
+    assert payload["script_play_audit_max_statements"] == 64
+
+    enabled = replace(
+        request,
+        script_play_audit=True,
+        script_play_audit_max_statements=7,
+    )
+    enabled_payload = enabled.payload()
+
+    assert enabled_payload["script_play_audit"] is True
+    assert enabled_payload["script_play_audit_max_statements"] == 7
+    assert probe_validity_fingerprint(runtime_config) != probe_validity_fingerprint(
+        replace(
+            runtime_config,
+            probe_script_play_audit=True,
+            probe_script_play_audit_max_statements=7,
+        )
+    )
+    with pytest.raises(ValueError, match="script_play_audit_max_statements"):
+        replace(request, script_play_audit_max_statements=-1)
 
 
 def test_probe_request_binds_validation_mode(

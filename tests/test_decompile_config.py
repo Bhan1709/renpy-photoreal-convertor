@@ -36,7 +36,11 @@ def test_write_config_preserves_only_runtime_fields(
                 "schema": 1,
                 "compose_modes": ["cfg"],
                 "path_aliases": {"chars/a/a.png": "chars/a/b.png"},
-                "probe": {"max_candidates": 17},
+                "probe": {
+                    "max_candidates": 17,
+                    "script_play_audit": True,
+                    "script_play_audit_max_statements": 9,
+                },
                 "determinism_profiles": {"custom": {"seed": 9}},
                 "render": {"policy": "unresolved-only"},
                 "output_dir": "custom/composites",
@@ -69,6 +73,8 @@ def test_write_config_preserves_only_runtime_fields(
     assert "schema" not in payload
     assert payload["active_script_set"] == ["script.rpy"]
     assert payload["probe"]["max_candidates"] == 17
+    assert payload["probe"]["script_play_audit"] is True
+    assert payload["probe"]["script_play_audit_max_statements"] == 9
     assert "default" in payload["determinism_profiles"]
     assert payload["determinism_profiles"]["custom"] == {"seed": 9}
     assert payload["render"]["policy"] == "unresolved-only"
@@ -81,6 +87,11 @@ def test_write_config_preserves_only_runtime_fields(
     for obsolete in ("compose_modes", "path_aliases", "extracted_archives"):
         assert obsolete not in payload
     assert not list(config_path.parent.glob("*.tmp"))
+
+
+def test_default_probe_keeps_script_play_audit_off() -> None:
+    assert config_module.DEFAULT_PROBE["script_play_audit"] is False
+    assert config_module.DEFAULT_PROBE["script_play_audit_max_statements"] == 64
 
 
 def test_load_config_returns_empty_dict_for_non_object_json(tmp_path: Path) -> None:

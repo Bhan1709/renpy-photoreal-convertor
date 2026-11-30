@@ -45,6 +45,8 @@ class ProbeRequest:
     max_usages: int = 20000
     max_candidates: int = 512
     max_output_bytes: int = 64 * 1024 * 1024
+    script_play_audit: bool = False
+    script_play_audit_max_statements: int = 64
     determinism: Mapping[str, JsonValue] = field(default_factory=dict)
     active_script_set: tuple[str, ...] = ()
     candidates: tuple[CandidateRecord, ...] = ()
@@ -77,6 +79,8 @@ class ProbeRequest:
             raise ValueError("max_candidates cannot be negative")
         if self.max_output_bytes <= 0:
             raise ValueError("max_output_bytes must be positive")
+        if self.script_play_audit_max_statements < 0:
+            raise ValueError("script_play_audit_max_statements cannot be negative")
         if self.validation_mode not in {"validate", "optimized"}:
             raise ValueError(f"invalid validation mode: {self.validation_mode!r}")
         object.__setattr__(self, "active_script_set", tuple(self.active_script_set))
@@ -128,6 +132,10 @@ class ProbeRequest:
             "max_usages": self.max_usages,
             "max_candidates": self.max_candidates,
             "max_output_bytes": self.max_output_bytes,
+            "script_play_audit": self.script_play_audit,
+            "script_play_audit_max_statements": (
+                self.script_play_audit_max_statements
+            ),
             "determinism": thaw_json(self.determinism),
             "determinism_context": self.determinism_context,
             "active_script_set": list(self.active_script_set),

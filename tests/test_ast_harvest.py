@@ -1718,3 +1718,156 @@ def test_simulate_usages_uses_the_explicit_candidate_layer(
         ("show", "custom", ("hero", "happy", "smile")),
         ("hide", "hero happy"),
     ]
+
+
+class FakeRollbackLog:
+    def __init__(self) -> None:
+        self.calls: list[bool] = []
+        self.checkpointing_suspended = False
+        self.current = types.SimpleNamespace(not_greedy=False)
+
+    def suspend_checkpointing(self, flag: bool) -> None:
+        self.calls.append(flag)
+        self.checkpointing_suspended = flag
+
+
+def _install_script_play_audit_fixture(
+    probe: dict[str, Any],
+    *,
+    with_candidate: bool = True,
+) -> tuple[Any, FakeRollbackLog, Any, list[tuple[Any, ...]]]:
+    renpy = probe["renpy"]
+    store = types.ModuleType("renpy.store")
+    store.stage = 0
+    store.unrelated = 9
+    renpy.store = store
+
+    scene_lists = types.SimpleNamespace(
+        layers={"master": [object()], "transient": []}
+    )
+    context = types.SimpleNamespace(
+        init_phase=True,
+        scene_lists=scene_lists,
+        force_checkpoint=True,
+    )
+    log = FakeRollbackLog()
+    renpy.game.context = lambda: context
+    renpy.game.contexts = [context]
+    renpy.game.log = log
+
+    calls: list[tuple[Any, ...]] = []
+
+    def record_show(**kwargs: Any) -> None:
+        calls.append(("show", kwargs["layer"], kwargs["name"]))
+        probe["_record_usage"]("show", (), kwargs)
+
+    renpy.config.show = record_show
+    renpy.exports = types.SimpleNamespace(
+        scene=lambda *args: calls.append(("scene", args)),
+        hide=lambda name: calls.append(("hide", name)),
+    )
+    probe["_find_registered_image"] = lambda name: (name, object())
+    probe["_candidate_layer"] = lambda _name: "master"
+    probe["_scene_snapshot"] = lambda: (("master:hero",), ("stack",), [])
+    probe["_write_progress"] = lambda *_args, **_kwargs: None
+
+    probe["_IMAGES"] = [_layered_image("hero", "stage >= 3")]
+    probe["_LAYERED_IMAGE_NAMES"] = {"hero"}
+    probe["_SCRIPT_PLAY_AUDIT"] = True
+    probe["_SCRIPT_PLAY_AUDIT_MAX_STATEMENTS"] = 10
+    probe["_SCRIPT_PLAY_STATEMENTS"] = 0
+    probe["_SCRIPT_PLAY_OBSERVATIONS"] = []
+    probe["_SCRIPT_PLAY_MISSING"] = set()
+    probe["_CURRENT_CANDIDATE_ID"] = "before"
+    probe["_CURRENT_STATEMENT"] = ("before", "script.rpy", 1)
+    probe["_PROOF_CANDIDATES"] = (
+        [
+            probe["_ast_candidate_record"](
+                "hero",
+                ("smile",),
+                "script.rpy",
+                2,
+                {"stage": 4},
+                [],
+            )
+        ]
+        if with_candidate
+        else []
+    )
+    return context, log, scene_lists, calls
+
+
+def test_script_play_audit_is_default_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    show = _node(Show, line=2, imspec=(("hero", "smile"), [], None))
+    probe = load_probe(monkeypatch, [_python_node("stage = 4", line=1), show])
+    context, log, _scene_lists, calls = _install_script_play_audit_fixture(probe)
+    probe["_SCRIPT_PLAY_AUDIT"] = False
+
+    probe["_script_play_audit"]()
+
+    assert calls == []
+    assert log.calls == []
+    assert probe["_USAGES"] == []
+    assert probe["_DIAGNOSTICS"] == []
+    assert probe["_SCRIPT_PLAY_STATEMENTS"] == 0
+    assert probe["renpy"].store.stage == 0
+    assert context.init_phase is True
+
+
+def test_script_play_audit_is_diagnostic_only_and_isolated(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    show = _node(Show, line=2, imspec=(("hero", "smile"), [], None))
+    probe = load_probe(monkeypatch, [_python_node("stage = 4", line=1), show])
+    context, log, scene_lists, calls = _install_script_play_audit_fixture(probe)
+    original_entries = list(scene_lists.layers["master"])
+
+    probe["_script_play_audit"]()
+
+    store = probe["renpy"].store
+    assert store.stage == 0
+    assert store.unrelated == 9
+    assert context.init_phase is True
+    assert context.force_checkpoint is True
+    assert log.calls == [True, False]
+    assert log.checkpointing_suspended is False
+    assert log.current.not_greedy is False
+    assert scene_lists.layers["master"] == original_entries
+    assert probe["_CURRENT_CANDIDATE_ID"] == "before"
+    assert probe["_CURRENT_STATEMENT"] == ("before", "script.rpy", 1)
+    assert calls == [("show", "master", ("hero", "smile"))]
+    assert probe["_USAGES"] == []
+    assert probe["_DIAGNOSTICS"] == ["script_play_audit_complete:2:1:0"]
+
+
+def test_script_play_audit_reports_uncovered_states(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    show = _node(Show, line=2, imspec=(("hero", "smile"), [], None))
+    probe = load_probe(monkeypatch, [_python_node("stage = 4", line=1), show])
+    _install_script_play_audit_fixture(probe, with_candidate=False)
+
+    probe["_script_play_audit"]()
+
+    assert any(
+        item.startswith("script_play_audit_missing_candidate:hero:")
+        for item in probe["_DIAGNOSTICS"]
+    )
+    assert "script_play_audit_complete:2:1:1" in probe["_DIAGNOSTICS"]
+
+
+def test_script_play_audit_honours_the_statement_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    show = _node(Show, line=2, imspec=(("hero", "smile"), [], None))
+    probe = load_probe(monkeypatch, [_python_node("stage = 4", line=1), show])
+    _install_script_play_audit_fixture(probe)
+    probe["_SCRIPT_PLAY_AUDIT_MAX_STATEMENTS"] = 1
+
+    probe["_script_play_audit"]()
+
+    assert "script_play_audit_budget_exceeded:1" in probe["_DIAGNOSTICS"]
+    assert "script_play_audit_complete:1:0:0" in probe["_DIAGNOSTICS"]
+    assert probe["_SCRIPT_PLAY_STATEMENTS"] == 1

@@ -34,6 +34,8 @@
     "max_usages": 40000,
     "max_candidates": 12000,
     "max_output_bytes": 536870912,
+    "script_play_audit": false,
+    "script_play_audit_max_statements": 64,
     "workspace_root": null
   },
   "determinism_profiles": {

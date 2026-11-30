@@ -232,6 +232,10 @@ def probe_game(config: GameConfig, *, publish: bool = True) -> RuntimeManifest:
         max_usages=config.probe_max_usages,
         max_candidates=config.probe_max_candidates,
         max_output_bytes=config.probe_max_output_bytes,
+        script_play_audit=config.probe_script_play_audit,
+        script_play_audit_max_statements=(
+            config.probe_script_play_audit_max_statements
+        ),
         determinism=dict(config.determinism),
         active_script_set=config.active_script_set,
         candidates=candidates,
