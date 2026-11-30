@@ -32,6 +32,12 @@ from converter.compose.compose_pass.orchestrate import (
     clean_render_cache,
     prune_stale_proof_artifacts,
 )
+from converter.compose.compose_pass.validation_receipt import (
+    build_validation_receipt,
+    previous_validation_receipt,
+    probe_inputs_fingerprint,
+    receipt_is_current,
+)
 from converter.compose.compose_pass.verify import verify_runtime_manifest
 from converter.compose.config import GameConfig
 from converter.compose.errors import (
@@ -1330,9 +1336,13 @@ def test_compose_report_records_four_way_validation_outcomes(
         }
     )
 
-    report = Composer(runtime_config)._build_report(
-        runtime_manifest, {}, outcomes
+    fingerprint = probe_inputs_fingerprint(runtime_config)
+    receipt = build_validation_receipt(outcomes, runtime_config, fingerprint, {})
+    manifest = replace(
+        runtime_manifest,
+        guards={**runtime_manifest.guards, "condition_switch_validation": receipt},
     )
+    report = Composer(runtime_config)._build_report(manifest, {}, outcomes)
 
     assert report["validation"]["outcomes"] == {
         "proof_backed_host_matches": 2,
@@ -1342,9 +1352,9 @@ def test_compose_report_records_four_way_validation_outcomes(
         "proof_mismatches": 0,
     }
     validation = report["condition_switch_validation"]
-    assert validation["accepted"] is False
+    assert validation["accepted"] is True
     assert validation["validation_mode"] == "validate"
-    assert validation["probe_inputs_fingerprint"]
+    assert validation["probe_inputs_fingerprint"] == fingerprint
     assert validation["validated_stack_hashes"] == ("ab" * 32, "cd" * 32)
     assert validation["proof_backed_host_matches"] == 2
     assert validation["mismatches"] == 0
@@ -1674,6 +1684,136 @@ def test_verification_rejects_a_validation_mode_mismatch(
     assert any("validation mode does not match" in item for item in result.diagnostics)
 
 
+def test_validation_fingerprint_tracks_assets_but_not_validation_mode(
+    runtime_config: GameConfig,
+) -> None:
+    reset_file_hash_cache()
+    try:
+        first = probe_inputs_fingerprint(runtime_config)
+        assert probe_inputs_fingerprint(runtime_config) == first
+
+        optimized = replace(runtime_config, validation_mode="optimized")
+        assert probe_inputs_fingerprint(optimized) == first
+
+        output = runtime_config.game_root / "generated"
+        output.mkdir()
+        custom = replace(runtime_config, output_dir=output)
+        before_output = probe_inputs_fingerprint(custom)
+        Image.new("RGBA", (2, 2), (10, 20, 30, 255)).save(output / "derived.webp")
+        assert probe_inputs_fingerprint(custom) == before_output
+
+        asset = runtime_config.game_root / "chars" / "base.png"
+        asset.write_bytes(b"changed asset bytes")
+        assert probe_inputs_fingerprint(runtime_config) != first
+    finally:
+        reset_file_hash_cache()
+
+
+def test_validation_receipt_requires_clean_evidence_and_survives_mode_switch(
+    runtime_config: GameConfig,
+) -> None:
+    fingerprint = probe_inputs_fingerprint(runtime_config)
+    outcomes = compose_orchestrate._new_render_outcomes()
+    outcomes.update(
+        {
+            "condition_switch_proof_backed_host_matches": 1,
+            "condition_switch_proof_mismatches": 0,
+            "condition_switch_validated_stacks": ("ab" * 32,),
+        }
+    )
+
+    accepted = build_validation_receipt(outcomes, runtime_config, fingerprint, {})
+    assert accepted["accepted"] is True
+    assert accepted["validation_mode"] == "validate"
+    assert accepted["validated_stack_hashes"] == ("ab" * 32,)
+    assert receipt_is_current(accepted, fingerprint)
+
+    mismatched = dict(outcomes)
+    mismatched["condition_switch_proof_mismatches"] = 1
+    rejected = build_validation_receipt(mismatched, runtime_config, fingerprint, {})
+    assert rejected["accepted"] is False
+    assert not receipt_is_current(rejected, fingerprint)
+
+    optimized = replace(runtime_config, validation_mode="optimized")
+    carried = build_validation_receipt(
+        compose_orchestrate._new_render_outcomes(),
+        optimized,
+        fingerprint,
+        accepted,
+    )
+    assert carried["accepted"] is True
+    assert carried["validation_mode"] == "validate"
+    assert carried["validated_stack_hashes"] == ("ab" * 32,)
+
+    drifted = build_validation_receipt(
+        compose_orchestrate._new_render_outcomes(),
+        optimized,
+        "drifted",
+        accepted,
+    )
+    assert drifted["accepted"] is False
+    assert not receipt_is_current(drifted, "drifted")
+
+
+def test_previous_validation_receipt_is_ignored_when_stale(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    fingerprint = probe_inputs_fingerprint(runtime_config)
+    outcomes = compose_orchestrate._new_render_outcomes()
+    outcomes.update(
+        {
+            "condition_switch_proof_backed_host_matches": 1,
+            "condition_switch_validated_stacks": ("ab" * 32,),
+        }
+    )
+    receipt = build_validation_receipt(outcomes, runtime_config, fingerprint, {})
+    manifest = replace(
+        runtime_manifest,
+        guards={**runtime_manifest.guards, "condition_switch_validation": receipt},
+    )
+
+    assert previous_validation_receipt(manifest, fingerprint) == receipt
+    assert previous_validation_receipt(manifest, "drifted") == {}
+
+
+def test_verification_rejects_a_stale_accepted_receipt(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    fingerprint = probe_inputs_fingerprint(runtime_config)
+    outcomes = compose_orchestrate._new_render_outcomes()
+    outcomes.update(
+        {
+            "condition_switch_proof_backed_host_matches": 1,
+            "condition_switch_validated_stacks": ("ab" * 32,),
+        }
+    )
+    receipt = build_validation_receipt(outcomes, runtime_config, fingerprint, {})
+    manifest = replace(
+        runtime_manifest,
+        guards={**runtime_manifest.guards, "condition_switch_validation": receipt},
+    )
+
+    assert verify_runtime_manifest(manifest, runtime_config).ok
+
+    stale = replace(
+        manifest,
+        guards={
+            **manifest.guards,
+            "condition_switch_validation": {
+                **receipt,
+                "probe_inputs_fingerprint": "00" * 32,
+            },
+        },
+    )
+    result = verify_runtime_manifest(stale, runtime_config)
+
+    assert not result.ok
+    assert result.checks["validation_receipt"] is False
+    assert any("validation receipt is stale" in item for item in result.diagnostics)
+
+
 def test_verification_ignores_unproven_missing_asset_proofs(
     runtime_config: GameConfig,
     runtime_manifest: RuntimeManifest,
@@ -1905,6 +2045,25 @@ def test_probe_request_binds_validation_mode(
     )
 
     assert request.payload()["validation_mode"] == "optimized"
+
+    receipt = build_validation_receipt(
+        compose_orchestrate._new_render_outcomes(),
+        runtime_config,
+        "fingerprint",
+        {},
+    )
+    request_with_receipt = replace(
+        request,
+        validation_receipt=receipt,
+        validation_fingerprint="fingerprint",
+    )
+    payload = request_with_receipt.payload()
+
+    assert payload["validation_receipt"] == {
+        **receipt,
+        "validated_stack_hashes": [],
+    }
+    assert payload["validation_fingerprint"] == "fingerprint"
 
     mismatched = replace(
         runtime_manifest,

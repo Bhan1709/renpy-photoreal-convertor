@@ -786,9 +786,89 @@ def test_condition_switch_proofs_are_retained_during_validation(
     probe["_RENDERER_POLICY"] = "capability"
 
     assert probe["_skip_host_pixel_proof"](
-        {"host_capable": True, "condition_switch_resolved": 1}
+        {"host_capable": True, "condition_switch_resolved": 1}, "ab" * 32
     ) is False
     assert probe["_skip_host_pixel_proof"]({"host_capable": True}) is True
+
+
+def _accepted_receipt(stack_hash: str, fingerprint: str) -> dict[str, object]:
+    return {
+        "accepted": True,
+        "validation_mode": "validate",
+        "probe_inputs_fingerprint": fingerprint,
+        "validated_stack_hashes": [stack_hash],
+        "proof_backed_host_matches": 1,
+        "mismatches": 0,
+        "outcomes": {"condition_switch_proof_backed_host_matches": 1},
+    }
+
+
+def test_optimized_skip_requires_a_current_matching_receipt(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    stack_hash = "ab" * 32
+    stack = {"host_capable": True, "condition_switch_resolved": 1}
+    probe["_RENDERER_POLICY"] = "capability"
+    probe["_VALIDATION_MODE"] = "optimized"
+    probe["_VALIDATION_FINGERPRINT"] = "11" * 32
+    probe["_VALIDATION_RECEIPT"] = _accepted_receipt(stack_hash, "11" * 32)
+
+    assert probe["_skip_host_pixel_proof"](stack, stack_hash) is True
+    assert probe["_skip_host_pixel_proof"](stack, "cd" * 32) is False
+
+    probe["_VALIDATION_FINGERPRINT"] = "22" * 32
+    assert probe["_skip_host_pixel_proof"](stack, stack_hash) is False
+
+
+def test_optimized_skip_rejects_incomplete_or_non_validate_receipts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    stack_hash = "ab" * 32
+    stack = {"host_capable": True, "condition_switch_resolved": 1}
+    probe["_VALIDATION_MODE"] = "optimized"
+    probe["_VALIDATION_FINGERPRINT"] = "11" * 32
+    probe["_VALIDATION_RECEIPT"] = _accepted_receipt(stack_hash, "11" * 32)
+
+    probe["_VALIDATION_MODE"] = "validate"
+    assert probe["_skip_host_pixel_proof"](stack, stack_hash) is False
+
+    probe["_VALIDATION_MODE"] = "optimized"
+    probe["_VALIDATION_RECEIPT"]["mismatches"] = 1
+    assert probe["_skip_host_pixel_proof"](stack, stack_hash) is False
+
+    probe["_VALIDATION_RECEIPT"] = _accepted_receipt(stack_hash, "11" * 32)
+    probe["_VALIDATION_RECEIPT"]["proof_backed_host_matches"] = 0
+    assert probe["_skip_host_pixel_proof"](stack, stack_hash) is False
+
+    probe["_VALIDATION_RECEIPT"] = _accepted_receipt(stack_hash, "11" * 32)
+    probe["_VALIDATION_RECEIPT"]["validation_mode"] = "optimized"
+    assert probe["_skip_host_pixel_proof"](stack, stack_hash) is False
+
+
+def test_current_receipt_is_preserved_in_the_probe_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    renpy = probe["renpy"]
+    renpy.version = "8.3"
+    renpy.display = types.SimpleNamespace(
+        draw=types.SimpleNamespace(info={"renderer": "sw"})
+    )
+    renpy.store = types.SimpleNamespace()
+    stack_hash = "ab" * 32
+    probe["_VALIDATION_MODE"] = "optimized"
+    probe["_VALIDATION_FINGERPRINT"] = "11" * 32
+    probe["_VALIDATION_RECEIPT"] = _accepted_receipt(stack_hash, "11" * 32)
+
+    payload = probe["_build_manifest"]()
+    receipt = payload["guards"]["condition_switch_validation"]
+
+    assert receipt["accepted"] is True
+    assert receipt["validation_mode"] == "validate"
+    assert receipt["probe_inputs_fingerprint"] == "11" * 32
+    assert receipt["validated_stack_hashes"] == [stack_hash]
 
 
 def test_validation_mode_is_bound_into_the_probe_manifest(

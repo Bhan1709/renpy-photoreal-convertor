@@ -291,8 +291,11 @@ _CONDITION_SWITCH_VALIDATION_KEYS = frozenset(
     {
         "accepted",
         "validation_mode",
-        "outcomes",
+        "probe_inputs_fingerprint",
         "validated_stack_hashes",
+        "proof_backed_host_matches",
+        "mismatches",
+        "outcomes",
     }
 )
 
@@ -504,6 +507,13 @@ def _validate_condition_switch_validation(value: object, label: str) -> None:
     if not isinstance(payload["accepted"], bool):
         raise ManifestError(f"{label} accepted must be a boolean")
     _validate_validation_mode(payload["validation_mode"], f"{label} validation mode")
+    fingerprint = payload["probe_inputs_fingerprint"]
+    if not isinstance(fingerprint, str):
+        raise ManifestError(f"{label} probe inputs fingerprint must be a string")
+    for count_key in ("proof_backed_host_matches", "mismatches"):
+        value = payload[count_key]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ManifestError(f"{label} {count_key} must be a non-negative integer")
     outcomes = _require_mapping(payload["outcomes"], f"{label} outcomes")
     for key, count in outcomes.items():
         if not isinstance(key, str) or not key:

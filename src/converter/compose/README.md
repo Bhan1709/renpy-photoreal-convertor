@@ -176,13 +176,21 @@ records how many resolved `ConditionSwitch` proofs were retained, reused,
 skipped, or failed. The compose report adds a four-way outcome taxonomy —
 proof-backed host matches, host-only renders, Ren'Py proof transcodes, and
 unresolved stacks — plus a `condition_switch_validation` receipt with a
-probe-input fingerprint and validated stack hashes. The receipt is deliberately
-unaccepted in Phase 1a: `optimized` cannot flip the skip guard until a full
-validation run proves host output matches the retained runtime proofs. If a
-resolved `ConditionSwitch` host composite disagrees with its retained proof,
-the mismatch is counted and the runtime proof transcode is kept as the
-published artifact. Declaration hashes are recomputed from the final recipe
-set, so a fallback renderer change cannot leave a stale rewrite binding.
+probe-input fingerprint, validated stack hashes, match count, and mismatch
+count. A receipt is accepted only from a `validate` run that produced at least
+one proof-backed host match and zero mismatches. In `optimized` mode, a resolved
+`ConditionSwitch` stack skips its runtime proof only when the accepted receipt
+still matches the canonical fingerprint, covers that exact stack hash, and the
+probe is running in `optimized` mode. The fingerprint binds scripts, current
+game assets, runtime and launcher bytes, determinism, scope, character map,
+budgets, store defaults, renderer policy, strict proofs, output settings, and
+the proof/receipt code version; switching `validation_mode` alone does not
+invalidate it. Any drift, missing evidence, or mismatch fails closed to
+retained proofs. If a resolved `ConditionSwitch` host composite disagrees with
+its retained proof, the mismatch is counted and the runtime proof transcode is
+kept as the published artifact. Declaration hashes are recomputed from the
+final recipe set, so a fallback renderer change cannot leave a stale rewrite
+binding.
 
 On cache hits, Tier 2 output is checked against the runtime PNG proof with an
 alpha-canonical pixel hash: RGB under fully transparent alpha may differ after

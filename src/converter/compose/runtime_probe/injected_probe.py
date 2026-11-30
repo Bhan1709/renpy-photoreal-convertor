@@ -63,6 +63,19 @@ _DETERMINISM_CONTEXT = ""
 _STRICT_PROOFS = True
 _RENDERER_POLICY = "capability"
 _VALIDATION_MODE = "validate"
+_VALIDATION_RECEIPT = {}  # type: dict[str, object]
+_VALIDATION_FINGERPRINT = ""
+_VALIDATION_RECEIPT_KEYS = frozenset(
+    (
+        "accepted",
+        "validation_mode",
+        "probe_inputs_fingerprint",
+        "validated_stack_hashes",
+        "proof_backed_host_matches",
+        "mismatches",
+        "outcomes",
+    )
+)
 _VALIDATION_OUTCOMES = {
     "condition_switch_proofs_retained": 0,
     "condition_switch_proofs_reused": 0,
@@ -2976,6 +2989,65 @@ def _record_validation_outcome(name):
     _VALIDATION_OUTCOMES[name] = int(_VALIDATION_OUTCOMES[name]) + 1
 
 
+def _is_sha256(value):
+    """Return whether one value is a lowercase SHA-256 digest."""
+
+    if not isinstance(value, str) or len(value) != 64:
+        return False
+    return all(item in "0123456789abcdef" for item in value)
+
+
+def _receipt_count(value):
+    """Return a non-negative receipt count without accepting malformed data."""
+
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        return -1
+    return value
+
+
+def _validation_receipt_is_current():
+    """Return whether the supplied receipt carries usable, drift-free evidence."""
+
+    receipt = _VALIDATION_RECEIPT if isinstance(_VALIDATION_RECEIPT, dict) else {}
+    if frozenset(receipt) != _VALIDATION_RECEIPT_KEYS:
+        return False
+    if receipt.get("accepted") is not True:
+        return False
+    if receipt.get("validation_mode") != "validate":
+        return False
+    fingerprint = receipt.get("probe_inputs_fingerprint")
+    if not _is_sha256(fingerprint):
+        return False
+    if fingerprint != _VALIDATION_FINGERPRINT:
+        return False
+    stacks = receipt.get("validated_stack_hashes")
+    if not isinstance(stacks, (list, tuple)) or not stacks:
+        return False
+    if any(not _is_sha256(item) for item in stacks):
+        return False
+    if _receipt_count(receipt.get("proof_backed_host_matches")) <= 0:
+        return False
+    if _receipt_count(receipt.get("mismatches")) != 0:
+        return False
+    outcomes = receipt.get("outcomes")
+    if not isinstance(outcomes, dict):
+        return False
+    return all(_receipt_count(value) >= 0 for value in outcomes.values())
+
+
+def _validation_receipt_allows_skip(stack_hash):
+    """Return whether one stack is covered by an accepted validation receipt."""
+
+    if _VALIDATION_MODE != "optimized":
+        return False
+    if not isinstance(stack_hash, str) or not stack_hash:
+        return False
+    if not _validation_receipt_is_current():
+        return False
+    stacks = _VALIDATION_RECEIPT["validated_stack_hashes"]
+    return stack_hash in stacks
+
+
 def _contains_dynamic_content(value, depth=0, seen=None):
     """Return whether one displayable tree can change with the store state.
 
@@ -3013,21 +3085,18 @@ def _contains_dynamic_content(value, depth=0, seen=None):
     return False
 
 
-def _skip_host_pixel_proof(resolved_stack):
-    """Host-composable stacks do not need a runtime pixel proof.
+def _skip_host_pixel_proof(resolved_stack, stack_hash=""):
+    """Return whether one resolved stack may skip its runtime pixel proof.
 
-    Under the capability policy their pixels are recomputed by the host
-    compositor from the same source assets and resolved stack.  Skipping the
-    in-runtime render and PNG write is the single largest probe saving.
-
-    Staged ConditionSwitch resolution is excluded: its proof must first be
-    rendered and compared with the host composite.  ``validation_mode`` is
-    recorded on the request and in the manifest, but Phase 1a has no accepted
-    receipt yet, so ``optimized`` cannot enable the skip here.
+    Plain host-capable stacks skip under the capability policy because the
+    host compositor recomputes their pixels from the same resolved inputs.
+    Resolved ConditionSwitch stacks only skip in ``optimized`` mode when an
+    accepted validation receipt covers this exact stack hash and all recorded
+    probe inputs still match.  Every other case retains the runtime proof.
     """
 
     if bool(resolved_stack) and resolved_stack.get("condition_switch_resolved"):
-        return False
+        return _validation_receipt_allows_skip(stack_hash)
     return (
         _RENDERER_POLICY == "capability"
         and bool(resolved_stack)
@@ -3084,7 +3153,7 @@ def _finish_proof(
         diagnostics.append("stack_proof_reused")
         if is_condition_switch:
             _record_validation_outcome("condition_switch_proofs_reused")
-    elif _skip_host_pixel_proof(proof["resolved_stack"]):
+    elif _skip_host_pixel_proof(proof["resolved_stack"], proof["stack_hash"]):
         pixel_hash = None
         issue = None
         # A fitted layered image reports the available screen area through its
@@ -4433,21 +4502,32 @@ def _build_manifest():
     determinism["validation_mode"] = _VALIDATION_MODE
     guards = _guard_summary()
     guards["validation_mode"] = _VALIDATION_MODE
-    guards["condition_switch_validation"] = {
-        "accepted": False,
-        "validation_mode": _VALIDATION_MODE,
-        "outcomes": dict(_VALIDATION_OUTCOMES),
-        "validated_stack_hashes": sorted(
-            set(
-                str(proof.get("stack_hash", ""))
-                for proof in _PROOFS
-                if proof.get("pixel_hash")
-                and dict(proof.get("resolved_stack") or {}).get(
-                    "condition_switch_resolved"
-                )
+    current_stacks = sorted(
+        set(
+            str(proof.get("stack_hash", ""))
+            for proof in _PROOFS
+            if proof.get("pixel_hash")
+            and dict(proof.get("resolved_stack") or {}).get(
+                "condition_switch_resolved"
             )
-        ),
-    }
+        )
+    )
+    if _validation_receipt_is_current():
+        receipt = dict(_VALIDATION_RECEIPT)
+        receipt["accepted"] = True
+        receipt["validation_mode"] = "validate"
+        receipt["probe_inputs_fingerprint"] = _VALIDATION_FINGERPRINT
+    else:
+        receipt = {
+            "accepted": False,
+            "validation_mode": _VALIDATION_MODE,
+            "probe_inputs_fingerprint": _VALIDATION_FINGERPRINT,
+            "validated_stack_hashes": current_stacks,
+            "proof_backed_host_matches": 0,
+            "mismatches": 0,
+            "outcomes": dict(_VALIDATION_OUTCOMES),
+        }
+    guards["condition_switch_validation"] = receipt
     return {
         "runtime": {
             "version": str(getattr(renpy, "version", "unknown")),
@@ -4590,6 +4670,8 @@ def main():
     global _STRICT_PROOFS
     global _RENDERER_POLICY
     global _VALIDATION_MODE
+    global _VALIDATION_RECEIPT
+    global _VALIDATION_FINGERPRINT
     global _MAX_USAGES
     global _MAX_CANDIDATES
     global _SCOPE
@@ -4618,6 +4700,11 @@ def main():
     _RENDERER_POLICY = str(_REQUEST.get("renderer_policy", "capability"))
     requested_mode = str(_REQUEST.get("validation_mode", "validate"))
     _VALIDATION_MODE = requested_mode if requested_mode in ("validate", "optimized") else "validate"
+    supplied_receipt = _REQUEST.get("validation_receipt") or {}
+    _VALIDATION_RECEIPT = (
+        dict(supplied_receipt) if isinstance(supplied_receipt, dict) else {}
+    )
+    _VALIDATION_FINGERPRINT = str(_REQUEST.get("validation_fingerprint") or "")
     _reset_validation_outcomes()
     _MAX_USAGES = int(_REQUEST.get("max_usages", MAX_USAGES))
     _MAX_CANDIDATES = int(_REQUEST.get("max_candidates", MAX_CANDIDATES))
