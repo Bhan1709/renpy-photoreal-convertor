@@ -262,6 +262,17 @@ manifest is never edited in place to adopt newer asset hashes while retaining
 proofs from the older bytes. The compose report records `probe_reused` and the
 exact `probe_inputs` contract used for the run.
 
+The same report includes a read-only `restyle` metric derived from the manifest:
+`states` is the full candidate-state count, while `unique_layer_sources` is the
+normalized set of `proof.selected_sources` linked to those candidates. The
+`multiplier` is `states ÷ unique_layer_sources` (JSON `null` when no sources
+exist), with `states_with_sources` showing replay coverage. Orphan proofs,
+empty source strings, unsafe paths, and duplicate paths after normalization are
+excluded. Partial coverage or unavailable sources emit nonfatal advisories under
+`restyle.advisories`; verification output is unchanged. This metric supports the
+layer-versus-composite product decision but does not choose a renderer policy or
+change generated output.
+
 On cache hits, Tier 2 output is checked against the runtime PNG proof with an
 alpha-canonical pixel hash: RGB under fully transparent alpha may differ after
 lossless WebP encoding, but every visible pixel must still match the proof.

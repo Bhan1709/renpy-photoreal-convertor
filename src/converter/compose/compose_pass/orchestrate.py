@@ -32,7 +32,11 @@ from ..character_manifest import build_character_manifest, write_character_manif
 from ..config import GameConfig
 from ..errors import ComposeError, RenderError
 from ..manifest import load_runtime_manifest, write_runtime_manifest
-from ..reachability import collect_store_defaults, generate_candidates
+from ..reachability import (
+    collect_store_defaults,
+    generate_candidates,
+    layer_reuse_report,
+)
 from ..recipes import (
     build_recipe_records,
     generated_declaration_text,
@@ -898,6 +902,7 @@ class Composer:
             if isinstance(raw_advisories, (list, tuple))
             else ()
         )
+        restyle = layer_reuse_report(manifest)
         return {
             "runtime": {
                 "version": manifest.runtime.version,
@@ -923,6 +928,7 @@ class Composer:
                 ),
                 "rewrites": len(manifest.rewrites),
             },
+            "restyle": restyle,
             "renderer_counts": {
                 name: sum(1 for recipe in manifest.recipes if recipe.renderer == name)
                 for name in ("pillow", "renpy", "unresolved")
