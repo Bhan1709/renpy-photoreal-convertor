@@ -13,8 +13,6 @@ from typing import Any
 from ...utility.immutability import JsonValue, thaw_json
 from ..runtime_manifest.schema import CandidateRecord
 
-PROBE_REVISION = "renpy-runtime-probe-v14"
-
 
 def _freeze_string_mapping(value: Mapping[str, str]) -> Mapping[str, str]:
     """Return a detached, read-only string mapping."""
@@ -38,6 +36,7 @@ class ProbeRequest:
     game_base: Path
     game_dir: Path
     manifest_path: Path | None = None
+    character_manifest_path: Path | None = None
     workspace_root: Path | None = None
     proof_dir: Path | None = None
     python_executable: Path | None = None
@@ -55,7 +54,9 @@ class ProbeRequest:
     store_defaults: Mapping[str, JsonValue] = field(default_factory=dict)
     strict_proofs: bool = True
     renderer_policy: str = "capability"
+    validation_mode: str = "validate"
     scope: Mapping[str, JsonValue] = field(default_factory=dict)
+    character_map: Mapping[str, JsonValue] = field(default_factory=dict)
     harvest_ast_usages: bool = True
     copy_assets: bool = True
     keep_workspace: bool = False
@@ -73,6 +74,8 @@ class ProbeRequest:
             raise ValueError("max_candidates cannot be negative")
         if self.max_output_bytes <= 0:
             raise ValueError("max_output_bytes must be positive")
+        if self.validation_mode not in {"validate", "optimized"}:
+            raise ValueError(f"invalid validation mode: {self.validation_mode!r}")
         object.__setattr__(self, "active_script_set", tuple(self.active_script_set))
         object.__setattr__(self, "candidates", tuple(self.candidates))
         object.__setattr__(self, "determinism", _freeze_json_mapping(self.determinism))
@@ -85,6 +88,9 @@ class ProbeRequest:
             self, "store_defaults", _freeze_json_mapping(self.store_defaults)
         )
         object.__setattr__(self, "scope", _freeze_json_mapping(self.scope))
+        object.__setattr__(
+            self, "character_map", _freeze_json_mapping(self.character_map)
+        )
 
     @property
     def determinism_context(self) -> str:
@@ -98,7 +104,6 @@ class ProbeRequest:
     def payload(self) -> dict[str, Any]:
         """Return the deterministic JSON payload consumed by the injected probe."""
         payload: dict[str, Any] = {
-            "probe_revision": PROBE_REVISION,
             "game_base": str(self.game_base.resolve()),
             "game_dir": str(self.game_dir.resolve()),
             "manifest_path": None if self.manifest_path is None else str(self.manifest_path),
@@ -124,7 +129,9 @@ class ProbeRequest:
             "store_defaults": thaw_json(self.store_defaults),
             "strict_proofs": self.strict_proofs,
             "renderer_policy": self.renderer_policy,
+            "validation_mode": self.validation_mode,
             "scope": thaw_json(self.scope),
+            "character_map": thaw_json(self.character_map),
             "harvest_ast_usages": self.harvest_ast_usages,
             "copy_assets": self.copy_assets,
             "keep_workspace": self.keep_workspace,
@@ -134,4 +141,4 @@ class ProbeRequest:
         return thaw_json(payload)  # type: ignore[return-value]
 
 
-__all__ = ["PROBE_REVISION", "CandidateRecord", "ProbeRequest"]
+__all__ = ["CandidateRecord", "ProbeRequest"]

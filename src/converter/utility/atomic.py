@@ -26,7 +26,20 @@ _COMPARE_AND_SWAP_JOURNAL_VERSION = 2
 
 def json_payload_bytes(payload: Mapping[str, Any]) -> bytes:
     """Return the exact UTF-8 bytes used for an atomic JSON payload."""
-    return (json.dumps(payload, indent=2) + "\n").encode("utf-8")
+
+    # Compact, canonical JSON keeps large manifests small. The same serializer
+    # is used for publication and byte digests, so verification never depends
+    # on whitespace or platform newline conventions.
+    return (
+        json.dumps(
+            payload,
+            sort_keys=True,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        + "\n"
+    ).encode("utf-8")
 
 
 def json_payload_digest(payload: Mapping[str, Any]) -> str:

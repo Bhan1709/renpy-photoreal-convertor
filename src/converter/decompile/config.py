@@ -28,6 +28,7 @@ PRESERVED_CONFIG_FIELDS = (
     "output_dir",
     "report_dir",
     "runtime_manifest_path",
+    "character_manifest_path",
     "declaration_path",
     "report_path",
 )
@@ -171,7 +172,6 @@ def write_config(
     render.update(preserved.get("render") or {})
 
     config: dict[str, Any] = {
-        "schema": 3,
         "source_game": source_game,
         "game_folder": _project_relative(game_folder),
         "source_path": _project_relative(source_path),
@@ -200,6 +200,12 @@ def write_config(
             "runtime_manifest_path",
             _project_relative(
                 game_folder / "composites" / "reports" / "runtime_manifest.json"
+            ),
+        ),
+        "character_manifest_path": preserved.get(
+            "character_manifest_path",
+            _project_relative(
+                game_folder / "composites" / "reports" / "character_manifest.json"
             ),
         ),
         "declaration_path": preserved.get(

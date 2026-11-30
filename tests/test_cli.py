@@ -84,7 +84,7 @@ def test_compose_menu_runs_selected_compose_action(monkeypatch) -> None:
 
     def fake_compose_game(_config: object, **kwargs: object) -> SimpleNamespace:
         observed.update(kwargs)
-        return SimpleNamespace(schema="renpy-compose-runtime-v2")
+        return SimpleNamespace()
 
     monkeypatch.setattr(compose_cli, "compose_game", fake_compose_game)
     monkeypatch.setattr(
@@ -123,18 +123,23 @@ def test_compose_menu_cleans_generated_output(monkeypatch) -> None:
     assert result.exit_code == 0
     assert "clean-output" in menu_values
     assert observed == [compose_cli.CONFIG_PATH]
-    assert "Generated compose output removed." in result.output
+    assert "Generated compose output removed; render cache preserved." in result.output
 
 
 def test_compose_menu_cleans_output_without_config(monkeypatch, tmp_path) -> None:
-    observed: list[tuple[object, object | None]] = []
+    observed: list[tuple[object, object | None, bool]] = []
 
     monkeypatch.setattr(compose_cli, "is_interactive", lambda: True)
     monkeypatch.setattr(compose_cli, "select", lambda *_args, **_kwargs: "clean-output")
     monkeypatch.setattr(compose_cli, "confirm", lambda *_args, **_kwargs: True)
 
-    def fake_clean_dir(game_root: object, output_dir: object | None = None) -> None:
-        observed.append((game_root, output_dir))
+    def fake_clean_dir(
+        game_root: object,
+        output_dir: object | None = None,
+        *,
+        preserve_cache: bool = False,
+    ) -> None:
+        observed.append((game_root, output_dir, preserve_cache))
 
     monkeypatch.setattr(compose_cli, "clean_generated_output_dir", fake_clean_dir)
     missing_config = tmp_path / "missing-config.json"
@@ -142,8 +147,10 @@ def test_compose_menu_cleans_output_without_config(monkeypatch, tmp_path) -> Non
     result = runner.invoke(compose_cli.app, ["--config", str(missing_config)])
 
     assert result.exit_code == 0, result.output
-    assert observed == [(compose_cli.PROJECT_ROOT / compose_cli.GAME_FOLDER, None)]
-    assert "Generated compose output removed." in result.output
+    assert observed == [
+        (compose_cli.PROJECT_ROOT / compose_cli.GAME_FOLDER, None, True)
+    ]
+    assert "Generated compose output removed; render cache preserved." in result.output
     assert "No game configuration was found" not in result.output
 
 
@@ -168,7 +175,28 @@ def test_compose_game_wires_progress_display(monkeypatch) -> None:
 
     assert observed["dry_run"] is False
     assert observed["clean_output"] is False
+    assert observed["clean_cache"] is False
     assert callable(observed["progress"])
+
+
+def test_compose_cli_wires_clean_cache_option(monkeypatch) -> None:
+    observed: dict[str, object] = {}
+
+    monkeypatch.setattr(compose_cli, "_require_config", lambda _path: object())
+    monkeypatch.setattr(
+        compose_cli,
+        "compose_game",
+        lambda _config, **kwargs: observed.update(kwargs),
+    )
+    monkeypatch.setattr(
+        compose_cli, "print_review_instructions", lambda *_args: None
+    )
+
+    result = runner.invoke(compose_cli.app, ["compose", "--clean-cache"])
+
+    assert result.exit_code == 0, result.output
+    assert observed["clean"] is False
+    assert observed["clean_cache"] is True
 
 
 def test_probe_stage_uses_a_progress_bar(monkeypatch) -> None:
@@ -214,7 +242,7 @@ def test_compose_dry_run_does_not_print_review_instructions(monkeypatch) -> None
     monkeypatch.setattr(
         compose_cli,
         "compose_game",
-        lambda _config, **_kwargs: SimpleNamespace(schema="renpy-compose-runtime-v2"),
+        lambda _config, **_kwargs: SimpleNamespace(),
     )
     monkeypatch.setattr(compose_cli, "print_review_instructions", fail_review)
 

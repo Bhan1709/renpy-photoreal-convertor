@@ -7,10 +7,14 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
 
-from ...utility.immutability import JsonValue, freeze_mapping
+from PIL import Image
+
+from ...utility.immutability import JsonValue, freeze_mapping, thaw_json
+from ..declaration_projection import bindings_are_mutually_exclusive, common_projection
 from ..errors import ResolutionError
 from ..render.guards import evaluate_guards, normalize_source_path
 from ..render.hashes import sha256_bytes
+from ..render.pillow import resolve_source
 from ..resolution import (
     ResolutionResult,
     resolve_expression,
@@ -20,6 +24,7 @@ from ..resolution import (
 from ..resolution.layered import _parse_size
 from ..runtime_manifest.schema import (
     Compositor,
+    ImageDefinition,
     ProofRecord,
     RecipeLayer,
     RecipeRecord,
@@ -49,11 +54,18 @@ class _StackGroup:
     attributes: tuple[str, ...]
     proof_ids: tuple[str, ...]
     usage_ids: tuple[str, ...]
+    character_ids: tuple[str, ...]
     guards: Mapping[str, JsonValue]
     diagnostics: tuple[str, ...]
     pixel_hash: str | None
     stack_hash: str
     renderer: Renderer
+
+
+def _mutable_guards(value: Mapping[str, JsonValue]) -> dict[str, JsonValue]:
+    """Detach immutable guard mappings before records cross a process boundary."""
+
+    return {key: cast(JsonValue, thaw_json(item)) for key, item in value.items()}
 
 
 def _append_unique(values: tuple[str, ...], additions: tuple[str, ...]) -> tuple[str, ...]:
@@ -72,11 +84,22 @@ def _reason_strings(value: JsonValue) -> tuple[str, ...]:
     return ()
 
 
+def _declaration_projection(
+    proof_ids: Sequence[str],
+    proofs: Mapping[str, ProofRecord],
+) -> dict[str, JsonValue]:
+    """Return the store values every proof for one stack agrees on."""
+
+    return common_projection(
+        [proofs[item].store_projection for item in proof_ids if item in proofs]
+    )
+
+
 def _mark_declaration_conflicts(
     recipes: Sequence[RecipeRecord],
     diagnostics: list[str],
 ) -> tuple[RecipeRecord, ...]:
-    """Fail closed when two published recipes need the same image name."""
+    """Fail closed unless one image name has exclusive runtime bindings."""
 
     by_name: dict[str, list[int]] = {}
     for index, recipe in enumerate(recipes):
@@ -90,9 +113,24 @@ def _mark_declaration_conflicts(
         recipe_ids = {recipes[index].recipe_id for index in indices}
         if len(recipe_ids) < 2:
             continue
+        projections = [
+            result[index].guards.get("declaration_projection") for index in indices
+        ]
+        if bindings_are_mutually_exclusive(projections):
+            for index in indices:
+                recipe = result[index]
+                result[index] = replace(
+                    recipe,
+                    guards={
+                        **recipe.guards,
+                        "declaration_projection_disambiguated": True,
+                    },
+                )
+            continue
         diagnostics.append(
             f"generated declaration {name!r} is ambiguous across recipes "
             + ", ".join(sorted(recipe_ids))
+            + "; runtime projections do not distinguish them"
         )
         for index in indices:
             recipe = result[index]
@@ -199,6 +237,7 @@ def _build_rewrites(
                     guard="pillow_exact" if recipe.renderer == "pillow" else "renpy_proof",
                     kind="override",
                     declaration_hash=declaration_hash,
+                    character_ids=recipe.character_ids,
                     metadata={
                         "proof_ids": recipe.proof_ids,
                         "renderer": recipe.renderer,
@@ -266,20 +305,31 @@ def _layers_from_proof(proof: ProofRecord, image_name: str) -> tuple[RecipeLayer
     )
 
 
-def _resolve(manifest: RuntimeManifest, proof: ProofRecord) -> ResolutionResult:
+def _resolve(
+    manifest: RuntimeManifest,
+    proof: ProofRecord,
+    *,
+    size_hint: tuple[int, int] | None = None,
+    images_by_name: Mapping[str, ImageDefinition] | None = None,
+) -> ResolutionResult:
     if proof.compositor == "layeredimage":
-        return resolve_layered_proof(manifest, proof)
+        return resolve_layered_proof(manifest, proof, images_by_name=images_by_name)
     if proof.compositor == "screen":
         return resolve_screen(manifest, proof.image_name, proof.store_projection)
     if proof.compositor == "expression" and proof.selected_sources:
         return resolve_expression(
-            proof.selected_sources[0], manifest, size=proof.output_size
+            proof.selected_sources[0],
+            manifest,
+            size=proof.output_size or size_hint,
         )
     return ResolutionResult()
 
 
-def _manifest_size(manifest: RuntimeManifest, proof: ProofRecord) -> tuple[int, int] | None:
-    image = next((item for item in manifest.images if item.name == proof.image_name), None)
+def _manifest_size(
+    proof: ProofRecord,
+    images_by_name: Mapping[str, ImageDefinition],
+) -> tuple[int, int] | None:
+    image = images_by_name.get(proof.image_name)
     if image is None:
         return None
     parsed = _parse_size(image.metadata.get("size"))
@@ -298,6 +348,44 @@ def _proof_size(proof: ProofRecord) -> tuple[int, int] | None:
     """Use the runtime-observed output size captured by the probe."""
 
     return proof.output_size
+
+
+def _source_image_size(
+    proof: ProofRecord,
+    *,
+    game_root: str | Path,
+    hash_keys: frozenset[str],
+) -> tuple[tuple[int, int] | None, str | None, str | None]:
+    """Return `(size, provenance note, error)` for one selected asset.
+
+    This is intentionally narrow: a single, manifest-proven source with no
+    crop or transform can only produce an output the size of that source.
+    Multiple sources or an unproven path stay unresolved instead of guessing a
+    canvas.
+    """
+
+    if len(proof.selected_sources) != 1:
+        return None, None, None
+    try:
+        relative = normalize_source_path(
+            proof.selected_sources[0], field_name="source asset"
+        )
+    except ValueError as exc:
+        return None, None, f"unsafe source asset path: {exc}"
+    if relative not in hash_keys:
+        return None, None, f"source asset {relative} is not manifest-proven"
+    source = resolve_source(Path(game_root).resolve(), relative)
+    if source is None:
+        return None, None, f"source asset {relative} is unavailable"
+    try:
+        with Image.open(source) as opened:
+            width, height = opened.size
+    except (OSError, ValueError) as exc:
+        return None, None, f"cannot read source asset {relative}: {exc}"
+    if width <= 0 or height <= 0:
+        return None, None, f"source asset {relative} has an invalid size"
+    note = f"output size derived from source asset {relative} ({width}x{height})"
+    return (width, height), note, None
 
 
 def _stack_key(group: _StackGroup) -> tuple[object, ...]:
@@ -348,6 +436,7 @@ def _merge_groups(
                 group,
                 proof_ids=tuple(sorted(set(group.proof_ids))),
                 usage_ids=tuple(sorted(set(group.usage_ids))),
+                character_ids=tuple(sorted(set(group.character_ids))),
                 attributes=tuple(sorted(set(group.attributes))),
                 guards=guards,
                 diagnostics=tuple(dict.fromkeys(group.diagnostics)),
@@ -406,6 +495,14 @@ def build_recipe_records(
     diagnostics = list(manifest.diagnostics)
     proofs = {proof.proof_id: proof for proof in manifest.proofs}
     usages = {usage.statement_id: usage for usage in manifest.usages}
+    images_by_name: dict[str, ImageDefinition] = {}
+    for image in manifest.images:
+        images_by_name.setdefault(image.name, image)
+    usages_by_proof: dict[str, list[UsageRecord]] = {}
+    for usage in manifest.usages:
+        if usage.proof_id is None:
+            continue
+        usages_by_proof.setdefault(usage.proof_id, []).append(usage)
     policy = str(manifest.guards.get("renderer_policy", "capability"))
     suffix = ".webp" if output_format.casefold() == "webp" else ".png"
     asset_hashes = _normalized_asset_hashes(manifest)
@@ -421,6 +518,11 @@ def build_recipe_records(
             active_scripts[normalize_source_path(script)] = script
         except ValueError:
             diagnostics.append(f"unsafe active script path in manifest: {script!r}")
+    character_slugs = {
+        character.character_id: character.slug
+        for character in manifest.characters
+        if character.status != "ambiguous"
+    }
 
     groups: dict[tuple[object, ...], _StackGroup] = {}
     references = sorted(manifest.candidates, key=lambda item: item.candidate_id)
@@ -437,24 +539,59 @@ def build_recipe_records(
             diagnostics.append(f"proof {proof.proof_id} has no selected sources")
             continue
 
-        resolved = _resolve(manifest, proof)
+        proof_size = _proof_size(proof)
+        manifest_size = _manifest_size(proof, images_by_name)
+        source_size: tuple[int, int] | None = None
+        source_note: str | None = None
+        source_error: str | None = None
+        if proof_size is None and manifest_size is None:
+            source_size, source_note, source_error = _source_image_size(
+                proof,
+                game_root=game_root,
+                hash_keys=hash_keys,
+            )
+        resolved = _resolve(
+            manifest,
+            proof,
+            size_hint=source_size,
+            images_by_name=images_by_name,
+        )
         try:
             layers = _layers_from_proof(proof, proof.image_name)
         except ResolutionError as exc:
             diagnostics.append(f"{label} has an unsafe source stack: {exc}")
             continue
-        size = resolved.size or _proof_size(proof) or _manifest_size(manifest, proof)
+        size = resolved.size or proof_size or manifest_size or source_size
+        size_diagnostics: tuple[str, ...] = ()
         if size is None:
+            if source_error is not None:
+                diagnostics.append(f"{label} {source_error}")
             diagnostics.append(f"{label} has no proven output size")
             continue
+        if source_note is not None and size == source_size:
+            note = f"{label} {source_note}"
+            diagnostics.append(note)
+            size_diagnostics = (note,)
 
         guards = dict(resolved.guards)
+        if size_diagnostics:
+            guards["canvas_known"] = True
+            guards["source_size"] = True
         guards.update(_proof_artifact_guards(proof, Path(game_root), diagnostics))
         resolved_stack = proof.resolved_stack
         canvas = resolved_stack.get("canvas")
         if isinstance(canvas, (list, tuple)) and len(canvas) == 2:
             guards["canvas_known"] = True
         guards["host_capable"] = resolved_stack.get("host_capable") is True
+        guards["placement_valid"] = (
+            resolved_stack.get("placement_valid", True) is True
+        )
+        condition_count = resolved_stack.get("condition_switch_resolved", 0)
+        guards["condition_switch_resolved"] = (
+            isinstance(condition_count, int)
+            and not isinstance(condition_count, bool)
+            and condition_count > 0
+        )
         guards["selection_resolved"] = proof.selection_resolved
         if proof.compositor == "screen":
             guards.setdefault("no_animations", guards.get("no_interaction", False))
@@ -466,10 +603,10 @@ def build_recipe_records(
             else "unresolved"
         )
         pixel_hash = proof.pixel_hash
-        usage_ids = tuple(
-            usage.statement_id
-            for usage in manifest.usages
-            if usage.proof_id == proof.proof_id
+        linked_usages = tuple(usages_by_proof.get(proof.proof_id, ()))
+        usage_ids = tuple(usage.statement_id for usage in linked_usages)
+        character_ids = tuple(
+            sorted({item for usage in linked_usages for item in usage.character_ids})
         )
         group = _StackGroup(
             layers=layers,
@@ -479,8 +616,9 @@ def build_recipe_records(
             attributes=tuple(sorted({*candidate.attributes, *proof.attributes})),
             proof_ids=(proof.proof_id,),
             usage_ids=usage_ids,
+            character_ids=character_ids,
             guards=guards,
-            diagnostics=_append_unique((), resolved.diagnostics),
+            diagnostics=_append_unique((), (*resolved.diagnostics, *size_diagnostics)),
             pixel_hash=pixel_hash,
             stack_hash=proof.stack_hash,
             renderer=preliminary_renderer,
@@ -494,6 +632,9 @@ def build_recipe_records(
             existing,
             proof_ids=tuple(sorted({*existing.proof_ids, *group.proof_ids})),
             usage_ids=tuple(sorted({*existing.usage_ids, *group.usage_ids})),
+            character_ids=tuple(
+                sorted({*existing.character_ids, *group.character_ids})
+            ),
             attributes=tuple(sorted({*existing.attributes, *group.attributes})),
             diagnostics=_append_unique(existing.diagnostics, group.diagnostics),
             guards={
@@ -536,11 +677,17 @@ def build_recipe_records(
                     suffix=suffix,
                     source_paths=source_paths,
                     image_name=group.image_name,
+                    character_ids=group.character_ids,
+                    character_slugs=character_slugs,
                 ),
                 "declaration_hash": "",
+                "declaration_projection": _declaration_projection(
+                    group.proof_ids, proofs
+                ),
             },
             pixel_hash=group.pixel_hash,
             stack_hash=group.stack_hash,
+            character_ids=group.character_ids,
             diagnostics=group.diagnostics,
         )
         evaluated = evaluate_guards(
@@ -550,6 +697,7 @@ def build_recipe_records(
             strict_proofs,
             hash_keys,
             proof_pixel_ids,
+            proofs_by_id=proofs,
         )
         renderer_value = evaluated.get("renderer")
         renderer: Renderer = (
@@ -581,12 +729,14 @@ def build_recipe_records(
                 suffix=suffix,
                 source_paths=source_paths,
                 image_name=group.image_name,
+                character_ids=group.character_ids,
+                character_slugs=character_slugs,
             )
             final_guards["reasons"] = _finalize_guard_reasons(
                 evaluated, preliminary_id, recipe_id
             )
             evaluated = freeze_mapping(final_guards)
-        guards = dict(evaluated)
+        guards = _mutable_guards(evaluated)
         try:
             declaration_name = declaration_name_for(
                 group.image_name, group.attributes, recipe_id
@@ -611,21 +761,28 @@ def build_recipe_records(
             guards=guards,
             pixel_hash=group.pixel_hash,
             stack_hash=group.stack_hash,
+            character_ids=group.character_ids,
             diagnostics=_append_unique(
                 group.diagnostics,
                 _reason_strings(guards.get("reasons", ())),
             ),
         )
         recipes.append(recipe)
-        declaration_text = rendered_declaration_text(recipe)
-        declaration_hash = sha256_bytes(declaration_text.encode("utf-8"))
-        recipe = replace(
-            recipe,
-            guards={**guards, "declaration_hash": declaration_hash},
-        )
-        recipes[-1] = recipe
 
     recipes = list(_mark_declaration_conflicts(tuple(recipes), diagnostics))
+    published = replace(manifest, recipes=tuple(recipes))
+    finalized: list[RecipeRecord] = []
+    for recipe in recipes:
+        if recipe.renderer in _RENDERED_RENDERERS and recipe.declaration_name:
+            declaration_hash = sha256_bytes(
+                rendered_declaration_text(recipe, published).encode("utf-8")
+            )
+            recipe = replace(
+                recipe,
+                guards={**recipe.guards, "declaration_hash": declaration_hash},
+            )
+        finalized.append(recipe)
+    recipes = finalized
     rewrites = _build_rewrites(recipes, usages, active_scripts, diagnostics)
     recipes.sort(key=lambda item: item.recipe_id)
     rewrites.sort(key=lambda item: item.statement_id)

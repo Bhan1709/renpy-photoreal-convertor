@@ -15,8 +15,9 @@ from converter.compose.config import GameConfig
 from converter.compose.recipes import rendered_declaration_text
 from converter.compose.render.hashes import decoded_pixel_hash
 from converter.compose.runtime_manifest.schema import (
-    MANIFEST_SCHEMA,
     CandidateRecord,
+    CharacterAliasRecord,
+    CharacterRecord,
     GameInfo,
     ImageDefinition,
     LayerDefinition,
@@ -26,6 +27,7 @@ from converter.compose.runtime_manifest.schema import (
     RewriteRecord,
     RuntimeInfo,
     RuntimeManifest,
+    SpeakerObservationRecord,
     UsageRecord,
 )
 
@@ -100,17 +102,16 @@ def _manifest(
                 attributes=attributes,
                 guard="pillow_exact",
                 declaration_hash="",
+                character_ids=("hero",),
             ),
         )
         if rewrites is None
         else rewrites
     )
     manifest = RuntimeManifest(
-        schema=MANIFEST_SCHEMA,
         runtime=RuntimeInfo(
             version="8.3",
             executable="python",
-            probe_revision="renpy-runtime-probe-v14",
         ),
         game=GameInfo(
             root="",
@@ -119,8 +120,14 @@ def _manifest(
             asset_hashes={"chars/base.png": asset_hash},
             active_script_set=("script.rpy",),
         ),
-        determinism={"context_id": digest(b"context")},
-        guards={"renderer_policy": "capability"},
+        determinism={
+            "context_id": digest(b"context"),
+            "validation_mode": "validate",
+        },
+        guards={
+            "renderer_policy": "capability",
+            "validation_mode": "validate",
+        },
         images=(
             ImageDefinition(
                 name=image_name,
@@ -138,6 +145,61 @@ def _manifest(
             ),
         ),
         screens=(),
+        characters=(
+            CharacterRecord(
+                character_id="hero",
+                slug="hero",
+                display_name="Hero",
+                status="runtime",
+                aliases=("Hero", "hero"),
+                image_tags=("hero",),
+                say_count=1,
+                source_file="script.rpy",
+                source_line=1,
+                class_name="ADVCharacter",
+                primary_alias="hero",
+                provenance="runtime:fixture",
+            ),
+        ),
+        character_aliases=(
+            CharacterAliasRecord(
+                alias="hero",
+                alias_kind="store_variable",
+                character_id="hero",
+                confidence="runtime",
+                source="store",
+                script="script.rpy",
+                line=1,
+            ),
+            CharacterAliasRecord(
+                alias="hero",
+                alias_kind="image_tag",
+                character_id="hero",
+                confidence="runtime",
+                source="runtime",
+                script="script.rpy",
+                line=1,
+            ),
+            CharacterAliasRecord(
+                alias="Hero",
+                alias_kind="display_name",
+                character_id="hero",
+                confidence="runtime",
+                source="runtime",
+                script="script.rpy",
+                line=1,
+            ),
+        ),
+        speaker_observations=(
+            SpeakerObservationRecord(
+                alias="hero",
+                count=1,
+                script="script.rpy",
+                line=1,
+                resolution="character",
+                matched_character_id="hero",
+            ),
+        ),
         usages=(
             UsageRecord(
                 statement_id=usage_id,
@@ -148,6 +210,7 @@ def _manifest(
                 attributes=attributes,
                 compositor="layeredimage",
                 proof_id=proof_id,
+                character_ids=("hero",),
             ),
         ),
         candidates=(
@@ -175,7 +238,6 @@ def _manifest(
                 selection_resolved=True,
                 stack_hash=digest(b"fixture-stack"),
                 resolved_stack={
-                    "schema": 1,
                     "canvas": [2, 2],
                     "host_capable": True,
                     "layers": [
@@ -209,6 +271,7 @@ def _manifest(
                 source_hashes={"chars/base.png": asset_hash},
                 guards=effective_guards,
                 stack_hash=digest(b"fixture-stack"),
+                character_ids=("hero",),
                 pixel_hash=recipe_pixel_hash
                 if recipe_pixel_hash is not None
                 else pixel_hash,

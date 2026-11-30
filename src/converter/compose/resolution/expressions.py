@@ -107,6 +107,18 @@ def resolve_expression(
     """
 
     reasons: list[str] = []
+    proven_candidates = (
+        *manifest.game.asset_hashes.keys(),
+        *(source for item in manifest.images for source in item.asset_paths),
+        *(source for screen in manifest.screens for source in screen.displayables),
+    )
+    proven_paths: set[str] = set()
+    for candidate in proven_candidates:
+        try:
+            proven_paths.add(_normalize_source(candidate))
+        except ValueError:
+            continue
+
     guards: dict[str, JsonValue] = {
         "literal": False,
         "proven": False,
@@ -129,6 +141,17 @@ def resolve_expression(
         return fail("expression interpolation is unsupported")
 
     token = _literal_text(value)
+    if token is None:
+        # An unquoted asset path like ``bgs/forest/shadow.png`` parses as
+        # Python division, but the runtime can still show it as a literal
+        # image name.  Accept it only when the manifest already proved that
+        # exact path, never as a general expression.
+        try:
+            normalized_value = _normalize_source(value)
+        except ValueError:
+            normalized_value = ""
+        if normalized_value and normalized_value in proven_paths:
+            token = value
     if token is None:
         return fail("expression is not a safe literal")
 
@@ -156,17 +179,6 @@ def resolve_expression(
             None,
         )
 
-    proven_candidates = (
-        *manifest.game.asset_hashes.keys(),
-        *(source for item in manifest.images for source in item.asset_paths),
-        *(source for screen in manifest.screens for source in screen.displayables),
-    )
-    proven_paths: set[str] = set()
-    for candidate in proven_candidates:
-        try:
-            proven_paths.add(_normalize_source(candidate))
-        except ValueError:
-            continue
     normalized_source = ""
     try:
         normalized_source = _normalize_source(source)

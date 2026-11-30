@@ -1,5 +1,4 @@
 {
-  "schema": 3,
   "source_game": "CampMourningWood-0.25.0.1-pc",
   "game_folder": "src/renpy_game/game",
   "source_path": "src/renpy_game/CampMourningWood-0.25.0.1-pc",
@@ -51,6 +50,7 @@
   "active_determinism_profile": "default",
   "render": {
     "policy": "capability",
+    "validation_mode": "validate",
     "cache_enabled": true,
     "workers": 4,
     "output_format": "webp",
@@ -67,6 +67,7 @@
   "output_dir": "src/renpy_game/game/composites",
   "report_dir": "src/renpy_game/game/composites/reports",
   "runtime_manifest_path": "src/renpy_game/game/composites/reports/runtime_manifest.json",
+  "character_manifest_path": "src/renpy_game/game/composites/reports/character_manifest.json",
   "declaration_path": "src/renpy_game/game/zz_generated_composites.rpy",
   "report_path": "src/renpy_game/game/composites/reports/compose_report.json"
 }

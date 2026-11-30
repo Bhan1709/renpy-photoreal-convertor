@@ -8,6 +8,7 @@ from ...utility.immutability import JsonValue
 from ...utility.safe_paths import safe_relative_path
 from ..runtime_manifest.schema import (
     ConditionDefinition,
+    ImageDefinition,
     LayerDefinition,
     ProofRecord,
     RecipeLayer,
@@ -237,6 +238,8 @@ def _conditions_agree(
 def resolve_layered_proof(
     manifest: RuntimeManifest,
     proof: ProofRecord,
+    *,
+    images_by_name: Mapping[str, ImageDefinition] | None = None,
 ) -> ResolutionResult:
     """Resolve one runtime proof into an immutable, ordered source stack.
 
@@ -266,7 +269,11 @@ def resolve_layered_proof(
         "reasons": (),
         "source_provenance": (),
     }
-    image = next((item for item in manifest.images if item.name == proof.image_name), None)
+    image = (
+        images_by_name.get(proof.image_name)
+        if images_by_name is not None
+        else next((item for item in manifest.images if item.name == proof.image_name), None)
+    )
     if image is None:
         guards["reasons"] = (f"proof {proof.proof_id} references unknown image",)
         diagnostics.append(f"proof {proof.proof_id} references unknown image {proof.image_name!r}")

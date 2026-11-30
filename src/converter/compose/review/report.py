@@ -11,11 +11,12 @@ def manifest_review_report(manifest: RuntimeManifest) -> dict[str, JsonValue]:
     unresolved = [item for item in manifest.candidates if not item.proven]
     proven = [item for item in manifest.candidates if item.proven]
     return {
-        "schema": "renpy-compose-review-v1",
-        "manifest_schema": manifest.schema,
         "counts": {
             "images": len(manifest.images),
             "screens": len(manifest.screens),
+            "characters": len(manifest.characters),
+            "character_aliases": len(manifest.character_aliases),
+            "speaker_observations": len(manifest.speaker_observations),
             "usages": len(manifest.usages),
             "candidates": len(manifest.candidates),
             "proven_candidates": len(proven),

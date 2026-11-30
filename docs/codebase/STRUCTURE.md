@@ -41,10 +41,10 @@ List only meaningful top-level directories and files.
 |----------|-------------------|------------------------|
 | `src/agent/` | Profile loading/validation (`config.py`), CLI launcher (`cli.py`), NVIDIA rate-limit proxy (`nvidia_proxy.py`), context monitor (`monitor.py`), constants, Modelfiles | Ren'Py asset processing, `.rpy`/`.rpa` handling, image compositing |
 | `src/converter/` | Shared utilities (`utility/`: safe paths, immutability, atomic/CAS publication, manifest paths) plus `decompile`, `compose`, `restore` | OpenCode/profile/proxy logic |
-| `src/converter/decompile/` | Discover game folders, stage files, extract `.rpa`, decompile `.rpyc`, scan image categories, write/load schema-3 `config.json` | Compositing, script rewriting, OpenCode launching |
-| `src/converter/compose/` | Strict config/domain models, CLI, errors, two-phase orchestration, generated declarations, read-only review | Game discovery, `.rpa` extraction, `.rpyc` decompilation, OpenCode orchestration |
-| `src/converter/compose/runtime_probe/` | Disposable workspace and injected probe that resolves displayables and emits the authoritative v2 manifest; no pixel rendering | Rendering, apply, live script writes |
-| `src/converter/compose/runtime_manifest/` | Strict `renpy-compose-runtime-v2` schema, reader, writer, validator | Rendering heuristics, apply, compatibility shims |
+| `src/converter/decompile/` | Discover game folders, stage files, extract `.rpa`, decompile `.rpyc`, scan image categories, write/load versionless `config.json` | Compositing, script rewriting, OpenCode launching |
+| `src/converter/compose/` | Strict versionless config/domain models, editable curated character map, CLI, errors, two-phase orchestration, generated declarations, read-only review | Game discovery, `.rpa` extraction, `.rpyc` decompilation, OpenCode orchestration |
+| `src/converter/compose/runtime_probe/` | Disposable workspace and injected probe that resolves displayables, harvests runtime-backed character evidence, and emits the authoritative versionless manifest; no pixel rendering | Rendering, apply, live script writes |
+| `src/converter/compose/runtime_manifest/` | Strict versionless schema, reader, writer, validator | Rendering heuristics, apply, compatibility shims |
 | `src/converter/compose/reachability/` | `Show`/`Scene` harvesting, condition dependency slicing, dedupe by `(canvas_size, normalized layer stack)` hash | Overriding runtime identity with static guesses |
 | `src/converter/compose/resolution/` | `_duplicate` resolution, displayable-tree walking, expression and screen resolution | Approximate attribute or pixel decisions |
 | `src/converter/compose/render/` | Deterministic capability router, Tier 1 numpy/Pillow compositor, Tier 2 targeted Ren'Py renderer, stack-hash cache, hashes | Manifest semantics, apply |

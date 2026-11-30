@@ -22,9 +22,11 @@ to [Semantic Versioning](https://semver.org/).
 > `proof_sha256` when it does write a proof so recipe construction need not
 > re-read and re-hash every PNG. Adoption publishes attribute-aware
 > generated `DynamicDisplayable` lookup proxies with fallback to the original
-> displayable. The manifest is `renpy-compose-runtime-v2` at probe revision
-> `renpy-runtime-probe-v14`; config is schema `3` with a single `capability`
-> policy. `--dry-run` is probe-free and reports cached versus unrendered stacks.
+> displayable. The manifest and config are versionless and validated strictly
+> by field shape; compose uses one `capability` policy. Character associations
+> come from runtime objects and AST evidence, with curated identities recorded
+> as provenance. `--dry-run` is probe-free and reports cached versus unrendered
+> stacks.
 > No real Ren'Py runtime is available in CI, so there is no bootable end-to-end
 > probe/render fixture.
 
@@ -35,7 +37,9 @@ to [Semantic Versioning](https://semver.org/).
 - Compose/render: deterministic capability router with two tiers — host NumPy/Pillow compositing (premultiplied/uint blending, integer offsets/crop/alpha/zoom, WebP, `ProcessPoolExecutor`, stack-hash cache) and targeted Ren'Py proofs for transforms/ATL, matrixcolor, movie, text, and Live2D. Worker count and cache settings from config are wired into rendering.
 - Compose/apply: generated attribute-aware `DynamicDisplayable` lookup proxies fall back to the original displayable, so dynamic `show eileen sad` keeps working without rewriting live `.rpy` lines or adding a `composite_id` attribute.
 - Compose/dry-run: probe-free reporting of cached versus unrendered unique stacks; no Ren'Py process is launched and no configured output is written.
-- Compose/contract: `renpy-compose-runtime-v2` manifest, `renpy-runtime-probe-v14` probe revision, config schema `3` with one `capability` policy, WebP output, and strict rejection of obsolete fields and legacy compatibility sections.
+- Compose/contract: versionless runtime manifest and config with one `capability` policy, WebP output, and strict rejection of obsolete fields and legacy compatibility sections.
+- Compose/characters: runtime-authoritative character records, aliases, speaker observations, and unique show-statement associations. Curated identities live in an editable `character_map.json` and are verified as provenance by the host.
+- Compose/output: recipes uniquely associated with one character are written under `composites/recipes/characters/<slug>/`; unassociated, multi-character, and ambiguous stacks keep the source-folder layout.
 - `docs/codebase/` — codebase knowledge documentation (stack, structure, architecture, conventions, integrations, testing, concerns).
 - `.github/copilot-instructions.md` — pointer to `AGENTS.md`.
 - `.github/agents/spec-conformance.agent.md` and `.github/agents/blast-radius.agent.md` — reviewer agents.

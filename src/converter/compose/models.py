@@ -7,8 +7,9 @@ runtime manifest schema is the only domain contract used by the pipeline.
 from __future__ import annotations
 
 from .runtime_manifest.schema import (
-    MANIFEST_SCHEMA,
     CandidateRecord,
+    CharacterAliasRecord,
+    CharacterRecord,
     ConditionDefinition,
     DisplayableDescriptor,
     GameInfo,
@@ -22,6 +23,7 @@ from .runtime_manifest.schema import (
     RuntimeManifest,
     ScreenDefinition,
     ScreenNodeDefinition,
+    SpeakerObservationRecord,
     UsageRecord,
     canonical_hash,
 )
@@ -29,8 +31,9 @@ from .runtime_manifest.schema import (
 RuntimeManifestModel = RuntimeManifest
 
 __all__ = [
-    "MANIFEST_SCHEMA",
     "CandidateRecord",
+    "CharacterAliasRecord",
+    "CharacterRecord",
     "ConditionDefinition",
     "DisplayableDescriptor",
     "GameInfo",
@@ -45,6 +48,7 @@ __all__ = [
     "RuntimeManifestModel",
     "ScreenDefinition",
     "ScreenNodeDefinition",
+    "SpeakerObservationRecord",
     "UsageRecord",
     "canonical_hash",
 ]

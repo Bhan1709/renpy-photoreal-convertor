@@ -21,8 +21,8 @@ from .errors import ConfigError
 from .reachability.cfg import CandidateScope
 
 PROJECT_ROOT: Path = Path(__file__).resolve().parents[3]
-CONFIG_SCHEMA = 3
 RENDERER_POLICIES: frozenset[str] = frozenset({"capability"})
+VALIDATION_MODES: frozenset[str] = frozenset({"validate", "optimized"})
 OUTPUT_FORMATS: frozenset[str] = frozenset({"webp", "png"})
 BLEND_POLICIES: frozenset[str] = frozenset({"premultiplied", "proof_exact"})
 DEFAULT_DETERMINISM_PROFILE = "default"
@@ -55,6 +55,7 @@ def _read_config(config_path: Path) -> dict[str, object]:
 def _reject_obsolete_fields(data: Mapping[str, object]) -> None:
     """Reject every field that belonged to the deleted compose pipeline."""
     obsolete = {
+        "schema",
         "compose_modes",
         "fallback_enabled",
         "fallback_command",
@@ -195,7 +196,6 @@ class GameConfig:
     runtime_base: Path
     runtime_executable: Path
     active_script_set: tuple[str, ...]
-    schema: int = CONFIG_SCHEMA
     source_path: Path | None = None
     runtime_version: str = ""
     launcher_name: str = ""
@@ -209,6 +209,7 @@ class GameConfig:
     )
     active_determinism_profile: str = DEFAULT_DETERMINISM_PROFILE
     renderer_policy: Literal["capability"] = "capability"
+    validation_mode: Literal["validate", "optimized"] = "validate"
     render_scope: CandidateScope = field(default_factory=CandidateScope)
     render_cache_enabled: bool = True
     render_cache_dir: Path | None = None
@@ -219,6 +220,7 @@ class GameConfig:
     output_dir: Path | None = None
     report_dir: Path | None = None
     runtime_manifest_path: Path | None = None
+    character_manifest_path: Path | None = None
     declaration_path: Path | None = None
     report_path: Path | None = None
 
@@ -245,6 +247,10 @@ class GameConfig:
             )
         if self.renderer_policy not in RENDERER_POLICIES:
             raise ConfigError(f"unknown renderer policy: {self.renderer_policy!r}")
+        if self.validation_mode not in VALIDATION_MODES:
+            raise ConfigError(
+                f"unknown validation mode: {self.validation_mode!r}"
+            )
         if self.output_format not in OUTPUT_FORMATS:
             raise ConfigError(f"unknown output format: {self.output_format!r}")
         if self.blend_policy not in BLEND_POLICIES:
@@ -279,6 +285,8 @@ class GameConfig:
             "cache_dir": cache,
             "manifest_path": self.runtime_manifest_path
             or (report / "runtime_manifest.json"),
+            "character_manifest_path": self.character_manifest_path
+            or (report / "character_manifest.json"),
             "declaration_path": self.declaration_path
             or (self.game_root / GENERATED_DECLARATION_NAME),
             "report_path": self.report_path or (report / "compose_report.json"),
@@ -288,7 +296,6 @@ class GameConfig:
         """Serialize the config to its canonical JSON shape."""
         paths = self.resolved_paths()
         return {
-            "schema": self.schema,
             "game_folder": str(self.game_root),
             "source_game": self.name,
             "source_path": None if self.source_path is None else str(self.source_path),
@@ -315,6 +322,7 @@ class GameConfig:
             "active_determinism_profile": self.active_determinism_profile,
             "render": {
                 "policy": self.renderer_policy,
+                "validation_mode": self.validation_mode,
                 "scope": {
                     "include_layered": self.render_scope.include_layered,
                     "background_prefixes": list(
@@ -331,6 +339,7 @@ class GameConfig:
             "output_dir": str(paths["output_dir"]),
             "report_dir": str(paths["report_dir"]),
             "runtime_manifest_path": str(paths["manifest_path"]),
+            "character_manifest_path": str(paths["character_manifest_path"]),
             "declaration_path": str(paths["declaration_path"]),
             "report_path": str(paths["report_path"]),
         }
@@ -343,11 +352,6 @@ def load_config(config_path: str | Path) -> GameConfig:
         path = PROJECT_ROOT / path
     data = _read_config(path.resolve())
     _reject_obsolete_fields(data)
-    if data.get("schema") != CONFIG_SCHEMA:
-        raise ConfigError(
-            f"unsupported config schema: {data.get('schema')!r}; "
-            f"expected {CONFIG_SCHEMA}"
-        )
 
     game_root = _path(data, "game_folder")
     if not game_root.is_dir():
@@ -389,6 +393,9 @@ def load_config(config_path: str | Path) -> GameConfig:
     policy = render.get("policy")
     if policy not in RENDERER_POLICIES:
         raise ConfigError(f"invalid render policy: {policy!r}")
+    validation_mode = render.get("validation_mode", "validate")
+    if validation_mode not in VALIDATION_MODES:
+        raise ConfigError(f"invalid validation mode: {validation_mode!r}")
 
     workspace = _optional_path(probe, "workspace_root")
     if workspace is not None:
@@ -416,6 +423,7 @@ def load_config(config_path: str | Path) -> GameConfig:
             data, "active_determinism_profile"
         ),
         renderer_policy=cast(Literal["capability"], policy),
+        validation_mode=cast(Literal["validate", "optimized"], validation_mode),
         render_scope=_scope(render),
         render_cache_enabled=_bool(render, "cache_enabled"),
         render_cache_dir=_optional_path(render, "cache_dir"),
@@ -432,13 +440,13 @@ def load_config(config_path: str | Path) -> GameConfig:
         output_dir=_optional_path(data, "output_dir"),
         report_dir=_optional_path(data, "report_dir"),
         runtime_manifest_path=_optional_path(data, "runtime_manifest_path"),
+        character_manifest_path=_optional_path(data, "character_manifest_path"),
         declaration_path=_optional_path(data, "declaration_path"),
         report_path=_optional_path(data, "report_path"),
     )
 
 
 __all__ = [
-    "CONFIG_SCHEMA",
     "DEFAULT_DETERMINISM_PROFILE",
     "PROJECT_ROOT",
     "GameConfig",

@@ -33,10 +33,9 @@ MAX_STRING_CHARS = 2000
 MAX_ITEMS = 200
 MAX_DEPTH = 8
 MAX_SCREEN_NODES = 4000
-
-MANIFEST_SCHEMA = "renpy-compose-runtime-v2"
-PROBE_REVISION = "renpy-runtime-probe-v14"
-
+MAX_CHARACTERS = 256
+MAX_CHARACTER_ALIASES = 4096
+MAX_SPEAKER_OBSERVATIONS = 4096
 
 class _StageTimer(object):
     """Collect lightweight wall-clock laps without external dependencies."""
@@ -63,6 +62,13 @@ _SOURCE_BINDINGS = {}  # type: dict[str, str]
 _DETERMINISM_CONTEXT = ""
 _STRICT_PROOFS = True
 _RENDERER_POLICY = "capability"
+_VALIDATION_MODE = "validate"
+_VALIDATION_OUTCOMES = {
+    "condition_switch_proofs_retained": 0,
+    "condition_switch_proofs_reused": 0,
+    "condition_switch_proofs_skipped": 0,
+    "condition_switch_proof_failures": 0,
+}  # type: dict[str, int]
 _MAX_USAGES = MAX_USAGES
 _MAX_CANDIDATES = MAX_CANDIDATES
 _SCOPE = {}  # type: dict[str, object]
@@ -70,6 +76,12 @@ _HARVEST_AST_USAGES = True
 
 _IMAGES = []  # type: list[dict[str, object]]
 _SCREENS = []  # type: list[dict[str, object]]
+_CHARACTERS = []  # type: list[dict[str, object]]
+_CHARACTER_ALIASES = []  # type: list[dict[str, object]]
+_SPEAKER_OBSERVATIONS = []  # type: list[dict[str, object]]
+_SHOW_CHARACTERS = {}  # type: dict[tuple[str, int], tuple[str, ...]]
+_IMAGE_TAG_CHARACTERS = {}  # type: dict[str, tuple[str, ...]]
+_CHARACTER_MAP = {}  # type: dict[str, object]
 _USAGES = []  # type: list[dict[str, object]]
 _PROOFS = []  # type: list[dict[str, object]]
 _PROOF_CANDIDATES = []  # type: list[dict[str, object]]
@@ -90,6 +102,7 @@ _PROOF_PNG_DIR = ""
 _PROOF_DIR = ""
 _PROGRESS_PATH = ""
 _PROGRESS_LAST = -1
+_PROGRESS_LAST_DETAIL = ""
 _PROGRESS_TOTAL = 100
 _ASSET_SIZES = {}  # type: dict[str, tuple[int, int]]
 _TIMER = None
@@ -164,10 +177,11 @@ def _sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _write_progress(completed, total=None):
+def _write_progress(completed, total=None, detail=None):
     """Publish one best-effort probe checkpoint for the host progress bar."""
 
     global _PROGRESS_LAST
+    global _PROGRESS_LAST_DETAIL
     if not _PROGRESS_PATH:
         return
     denominator = _PROGRESS_TOTAL if total is None else int(total)
@@ -175,20 +189,44 @@ def _write_progress(completed, total=None):
         return
     percent = (int(completed) * _PROGRESS_TOTAL) // denominator
     percent = max(0, min(percent, _PROGRESS_TOTAL))
-    if percent == _PROGRESS_LAST:
+    # A caller that does not pass ``detail`` keeps the previous label.  This
+    # prevents an unlabeled checkpoint later in the pipeline from erasing the
+    # fine-grained stage that actually identified a stall.
+    detail_text = _PROGRESS_LAST_DETAIL if detail is None else str(detail)
+    if percent == _PROGRESS_LAST and detail_text == _PROGRESS_LAST_DETAIL:
         return
     _PROGRESS_LAST = percent
+    _PROGRESS_LAST_DETAIL = detail_text
     try:
         directory = os.path.dirname(_PROGRESS_PATH)
         if directory and not os.path.isdir(directory):
             os.makedirs(directory)
         temporary = "%s.tmp.%d" % (_PROGRESS_PATH, os.getpid())
         payload = {"completed": percent, "total": _PROGRESS_TOTAL}
+        if detail_text:
+            payload["detail"] = detail_text
         with io.open(temporary, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(payload, sort_keys=True))
         _atomic_replace(temporary, _PROGRESS_PATH)
     except Exception:
         pass
+
+
+def _front_loaded_progress(start, end, index, total):
+    """Map one item to a front-loaded checkpoint between two milestones.
+
+    Large candidate sets would otherwise keep the integer progress bar pinned
+    at ``start`` for hundreds of proofs.  A square-root curve still reaches
+    ``end`` exactly at the last item, but publishes early movement while the
+    first, usually most expensive, candidates are being proven.
+    """
+
+    count = int(total)
+    if count <= 0:
+        return int(end)
+    fraction = min(1.0, max(0.0, (int(index) + 1) / count))
+    value = int(int(start) + (int(end) - int(start)) * (fraction ** 0.5) + 0.999999)
+    return max(int(start), min(int(end), value))
 
 
 def _diagnose(message):
@@ -508,29 +546,56 @@ def _pair_size(value):
     return [width, height]
 
 
-def _dynamic_displayable(value, depth=0, seen=None):
-    """Return the dynamic displayable inside one layer's displayable.
+def _condition_switch_arms(value):
+    """Return the arms of a Runtime ``ConditionSwitch``-shaped wrapper.
 
-    A layered image's conditional layer is a ``ConditionSwitch``.  The
-    runtime builds it as a positioned dynamic displayable that keeps every
-    candidate arm alive until the layer renders, so the layer has to be
-    resolved before its source can be named.
+    Only Ren'Py's own ``condition_switch_show`` callback with a list of
+    ``(condition, displayable)`` pairs qualifies.  Other dynamic displayables
+    keep their conservative treatment; resolving arbitrary callbacks on the
+    host would be a guess about runtime behaviour.
+    """
+
+    if value is None:
+        return None
+    function = getattr(value, "function", None)
+    if _function_name(function) != "condition_switch_show":
+        return None
+    args = getattr(value, "args", None)
+    if not isinstance(args, (tuple, list)) or not args:
+        return None
+    arms = args[0]
+    if not isinstance(arms, (list, tuple)) or not arms:
+        return None
+    for arm in arms:
+        if not isinstance(arm, (list, tuple)) or len(arm) != 2:
+            return None
+        condition, displayable = arm
+        if condition is not None and not isinstance(condition, str):
+            return None
+        if displayable is None:
+            return None
+    return arms
+
+
+def _dynamic_displayable(value, depth=0, seen=None):
+    """Return a nested ``ConditionSwitch`` wrapper without resolving it.
+
+    A layered image's conditional layer is built as a positioned dynamic
+    displayable that keeps every candidate arm alive until the layer renders.
+    The probe asks the runtime for the selected arm, never the host; other
+    dynamic displayables are deliberately left unresolved.
     """
 
     if value is None or depth > 4:
         return None
+    if _condition_switch_arms(value) is not None:
+        return value
     if seen is None:
         seen = set()
     marker = id(value)
     if marker in seen:
         return None
     seen = seen | {marker}
-    function = getattr(value, "function", None)
-    args = getattr(value, "args", None)
-    if callable(function) and isinstance(args, tuple) and args:
-        switch = args[0]
-        if isinstance(switch, (list, tuple)) and switch:
-            return value
     for attr in ("child", "children"):
         nested = getattr(value, attr, None)
         if nested is None:
@@ -547,6 +612,29 @@ def _dynamic_displayable(value, depth=0, seen=None):
     return None
 
 
+def _resolve_condition_switch(value):
+    """Resolve one ConditionSwitch under the currently active store projection.
+
+    The callback is the runtime's own condition evaluator, so even project
+    conditions and ``None`` defaults keep the runtime's pick.  The returned
+    flag distinguishes a confirmed null pick from a failed evaluation.
+    """
+
+    if _condition_switch_arms(value) is None:
+        return None, False
+    function = getattr(value, "function", None)
+    args = tuple(getattr(value, "args", ()) or ())
+    kwargs = dict(getattr(value, "kwargs", {}) or {})
+    try:
+        result = function(0.0, 0.0, *args, **kwargs)
+    except Exception as exc:
+        _failure("condition_resolve_failed", exc)
+        return None, False
+    if isinstance(result, tuple):
+        result = result[0] if result else None
+    return result, True
+
+
 def _resolve_layer_displayable(value):
     """Return the displayable a layer really shows for the current state.
 
@@ -558,17 +646,8 @@ def _resolve_layer_displayable(value):
     dynamic = _dynamic_displayable(value)
     if dynamic is None:
         return value
-    function = getattr(dynamic, "function", None)
-    args = tuple(getattr(dynamic, "args", ()) or ())
-    kwargs = dict(getattr(dynamic, "kwargs", {}) or {})
-    try:
-        result = function(0.0, 0.0, *args, **kwargs)
-    except Exception as exc:
-        _failure("condition_resolve_failed", exc)
-        return None
-    if isinstance(result, tuple) and result:
-        return result[0]
-    return result
+    result, resolved = _resolve_condition_switch(dynamic)
+    return result if resolved else None
 
 
 def _is_null_displayable(value):
@@ -1018,13 +1097,90 @@ def _stack_properties(value, inherited):
     return props
 
 
+_PLACEMENT_KEYS = (
+    "xpos",
+    "ypos",
+    "xanchor",
+    "yanchor",
+    "xoffset",
+    "yoffset",
+    "subpixel",
+)
+
+
+def _placement_values(value, props):
+    """Read one node's authoritative placement tuple from the runtime.
+
+    A runtime that cannot report placement before first render falls back to
+    the static properties already merged by ``_stack_properties``; ``xalign``
+    and ``yalign`` are included there because they are anchors and must not be
+    silently dropped from the stack identity.
+    """
+
+    getter = getattr(value, "get_placement", None)
+    if callable(getter):
+        try:
+            placement = getter()
+        except Exception:
+            placement = None
+        if isinstance(placement, (tuple, list)) and len(placement) == 7:
+            return tuple(placement)
+    xanchor = props.get("xanchor")
+    if xanchor is None:
+        xanchor = props.get("xalign")
+    yanchor = props.get("yanchor")
+    if yanchor is None:
+        yanchor = props.get("yalign")
+    return (
+        props.get("xpos"),
+        props.get("ypos"),
+        xanchor,
+        yanchor,
+        props.get("xoffset"),
+        props.get("yoffset"),
+        props.get("subpixel"),
+    )
+
+
+def _finite_number(value):
+    if value is None:
+        return 0.0
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if _isfinite(number) else None
+
+
+def _placement_is_host_exact(placement):
+    """Return whether the host offset-only compositor reproduces a placement."""
+
+    if placement is None or len(placement) != 7:
+        return False
+    xpos, ypos, xanchor, yanchor, xoffset, yoffset, subpixel = placement
+    for value in (xpos, ypos, xanchor, yanchor):
+        number = _finite_number(value)
+        if number is None or abs(number) > 1e-9:
+            return False
+    for value in (xoffset, yoffset):
+        number = _finite_number(value)
+        if number is None or abs(number - round(number)) > 1e-9:
+            return False
+    return subpixel is None or subpixel is False
+
+
 def _stack_is_host_composable(value, props):
     """Return False when a displayable needs the runtime's Tier 2 renderer."""
 
+    # The exact wrapper is resolved by ``_resolved_layer_stack`` before the
+    # selected arm is walked, so its runtime class name is not evidence of
+    # unresolved dynamic content.  Every geometry/effect guard below still
+    # applies to the properties inherited from its ancestors.
+    resolved_condition_switch = _condition_switch_arms(value) is not None
     name = _class_name(value).casefold()
-    for marker in ("movie", "live2d", "text", "video", "dynamic", "atl"):
-        if marker in name:
-            return False
+    if not resolved_condition_switch:
+        for marker in ("movie", "live2d", "text", "video", "dynamic", "atl"):
+            if marker in name:
+                return False
     for attr in ("matrixcolor", "matrix", "filter", "filters", "blur", "colorize"):
         candidate = getattr(value, attr, None)
         if candidate is not None and candidate is not False:
@@ -1051,20 +1207,27 @@ def _resolved_layer_stack(displayable, canvas=None):
 
     This is the in-runtime tree walk that replaces host-side displayable
     reimplementation.  No pixels are rendered: only the resolved leaf assets,
-    their geometry, and their blend flags are recorded.
+    their geometry, placement, and blend flags are recorded.  A
+    ``ConditionSwitch``-shaped wrapper is resolved through the runtime under
+    the active store projection; other dynamic displayables stay unsupported.
     """
 
     stack = {
-        "schema": 1,
         "canvas": list(canvas) if canvas else [0, 0],
         "layers": [],
         "host_capable": True,
+        "placement_valid": True,
+        "placement_invalid": [],
+        "condition_switch_resolved": 0,
+        "condition_switch_unresolved": 0,
     }
     supported = True
+    placement_valid = True
     seen = set()
     seen_sources = set()
 
     def walk(node, props, depth):
+        nonlocal placement_valid
         nonlocal_supported = True
         if depth > MAX_DEPTH or node is None:
             return True
@@ -1075,6 +1238,34 @@ def _resolved_layer_stack(displayable, canvas=None):
             return True
         seen.add(marker)
         current = _stack_properties(node, props)
+        placement = _placement_values(node, current)
+        current["placement"] = _safe(placement)
+        if not _placement_is_host_exact(placement):
+            placement_valid = False
+            nonlocal_supported = False
+            if len(stack["placement_invalid"]) < 8:
+                stack["placement_invalid"].append(
+                    {
+                        "class": _class_name(node),
+                        "placement": _safe(placement),
+                        "source": _own_source(node),
+                    }
+                )
+
+        if _condition_switch_arms(node) is not None:
+            selected, resolved = _resolve_condition_switch(node)
+            if not resolved:
+                stack["condition_switch_unresolved"] += 1
+                return False
+            stack["condition_switch_resolved"] += 1
+            if (
+                selected is not None
+                and not _is_null_displayable(selected)
+                and not walk(selected, current, depth + 1)
+            ):
+                nonlocal_supported = False
+            return nonlocal_supported
+
         if not _stack_is_host_composable(node, current):
             nonlocal_supported = False
         source = _own_source(node)
@@ -1094,6 +1285,7 @@ def _resolved_layer_stack(displayable, canvas=None):
                     "zoom": _safe_number(current.get("zoom", 1.0), 1.0),
                     "matrixcolor": current.get("matrixcolor"),
                     "blend": current.get("blend"),
+                    "placement": current.get("placement"),
                 }
             )
         for child in _child_displayables(node):
@@ -1102,16 +1294,20 @@ def _resolved_layer_stack(displayable, canvas=None):
         return nonlocal_supported
 
     supported = walk(displayable, {}, 0)
+    stack["placement_valid"] = bool(placement_valid)
+    stack["placement_hash"] = _canonical_hash(
+        [layer.get("placement") for layer in stack["layers"]]
+    )
     stack["host_capable"] = bool(supported)
     return stack, supported
 
 
-def _stack_key_for(proof, render_size, displayable):
+def _stack_key_for(proof, render_size, displayable, canvas_size=None):
     """Return the pre-render dedupe key for one resolved displayable."""
 
     if displayable is None:
         return None
-    canvas = render_size or proof.get("output_size") or ()
+    canvas = canvas_size or render_size or proof.get("output_size") or ()
     try:
         canvas = (int(canvas[0]), int(canvas[1]))
     except (TypeError, ValueError, IndexError):
@@ -1124,6 +1320,550 @@ def _stack_key_for(proof, render_size, displayable):
     if not stack["layers"]:
         return None
     return _canonical_hash(stack), stack
+
+
+def _character_classes():
+    """Return the runtime's Character classes without guessing by name alone."""
+
+    found = []
+    modules = [getattr(renpy, "store", None), sys.modules.get("renpy.character")]
+    for module in modules:
+        if module is None:
+            continue
+        for name in ("ADVCharacter", "Character"):
+            candidate = getattr(module, name, None)
+            if isinstance(candidate, type) and candidate not in found:
+                found.append(candidate)
+    return tuple(found)
+
+
+def _character_slug(value):
+    tokens = re.findall(r"[a-z0-9]+", _safe_text(value).casefold())
+    return "-".join(tokens) if tokens else "character"
+
+
+def _store_label(value):
+    text = str(value or "store")
+    prefix = "store."
+    if text.startswith(prefix):
+        return text[len(prefix) :]
+    return text
+
+
+def _variable_label(store_label, variable):
+    return variable if store_label == "store" else store_label + "." + variable
+
+
+def _iter_ast_statements():
+    script = getattr(renpy, "game", None)
+    parsed = getattr(getattr(script, "script", None), "all_stmts", ())
+    return _to_list(parsed)
+
+
+def _ast_node_types(names):
+    module = getattr(renpy, "ast", None)
+    result = []
+    for name in names:
+        candidate = getattr(module, name, None)
+        if isinstance(candidate, type):
+            result.append(candidate)
+    return tuple(result)
+
+
+def _ast_define_locations():
+    """Map ``(store, variable)`` to the active script line that defines it."""
+
+    define_types = _ast_node_types(("Define",))
+    locations = {}
+    for node in _iter_ast_statements():
+        if not define_types or not isinstance(node, define_types):
+            continue
+        script = _normalize_script_path(getattr(node, "filename", ""))
+        if script is None:
+            continue
+        variable = _safe_text(getattr(node, "varname", ""))
+        if not variable:
+            continue
+        key = (_store_label(getattr(node, "store", "store")), variable)
+        if key not in locations:
+            locations[key] = (script, int(getattr(node, "linenumber", 0) or 0))
+    return locations
+
+
+def _character_display_name(value):
+    for item in _to_list(getattr(value, "name", None)):
+        text = _safe_text(item)
+        if text:
+            return text
+    return ""
+
+
+def _runtime_image_tags():
+    """Return runtime-confirmed image tags as ``{lowercase: actual}``."""
+
+    tags = {}
+    image_module = getattr(renpy, "display", None)
+    image_module = getattr(image_module, "image", None)
+    exports = getattr(renpy, "exports", None)
+    available = getattr(image_module, "get_available_image_tags", None)
+    if not callable(available):
+        available = getattr(exports, "get_available_image_tags", None)
+    if callable(available):
+        for item in _to_list(available()):
+            text = _safe_text(item)
+            if text:
+                tags.setdefault(text.casefold(), text)
+    list_images = getattr(image_module, "list_images", None)
+    if not callable(list_images):
+        list_images = getattr(exports, "list_images", None)
+    if callable(list_images):
+        for item in _to_list(list_images()):
+            tokens = str(_name_key(item)).split("/")
+            if tokens and tokens[0]:
+                tags.setdefault(tokens[0].casefold(), tokens[0])
+    can_show = getattr(exports, "can_show", None)
+    if callable(can_show):
+        for key in list(tags)[:MAX_CHARACTERS]:
+            try:
+                if not can_show((tags[key],)):
+                    tags.pop(key, None)
+            except Exception:
+                tags.pop(key, None)
+    return tags
+
+
+def _add_alias(entries, seen, character_id, alias, alias_kind, source, confidence, script="", line=0):
+    text = _safe_text(alias)
+    if not text:
+        return
+    key = (text.casefold(), alias_kind, character_id)
+    if key in seen:
+        return
+    seen.add(key)
+    entries.append(
+        {
+            "alias": text,
+            "alias_kind": alias_kind,
+            "character_id": character_id,
+            "confidence": confidence,
+            "source": source,
+            "script": script,
+            "line": int(line or 0),
+        }
+    )
+
+
+def _collect_runtime_characters():
+    """Discover Character objects from the authoritative runtime stores."""
+
+    classes = _character_classes()
+    if not classes:
+        _diagnose("character_class_unavailable")
+        return []
+    definitions = _ast_define_locations()
+    identities = {}
+    try:
+        stores = list(getattr(renpy.python, "store_dicts", {}).items())
+    except Exception:
+        stores = []
+    for store_name, mapping in stores:
+        if not hasattr(mapping, "items"):
+            continue
+        store_label = _store_label(store_name)
+        uncurated_seen = 0
+        for variable, value in list(mapping.items()):
+            name = _safe_text(variable)
+            defined = (store_label, name) in definitions
+            if not defined:
+                # Only the AST-seeded pass is unbounded.  Runtime-created
+                # objects still get a bounded discovery window so a large
+                # store cannot flood the manifest with unrelated values.
+                uncurated_seen += 1
+                if uncurated_seen > MAX_ITEMS:
+                    continue
+            if not isinstance(value, classes):
+                continue
+            if not name or name.startswith("_") or name in ("adv", "Character", "ADVCharacter"):
+                continue
+            marker = id(value)
+            identity = identities.get(marker)
+            if identity is None:
+                if len(identities) >= MAX_CHARACTERS:
+                    _diagnose("character_limit_exceeded")
+                    break
+                identity = {
+                    "object": value,
+                    "display_name": _character_display_name(value),
+                    "image_tag": _safe_text(getattr(value, "image_tag", None)),
+                    "class_name": type(value).__name__,
+                    "aliases": [],
+                    "diagnostics": [],
+                    "source_file": "",
+                    "source_line": 0,
+                }
+                identities[marker] = identity
+            label = _variable_label(store_label, name)
+            alias_kind = "store_variable" if store_label == "store" else "namespaced_variable"
+            identity["aliases"].append((label, alias_kind, store_label))
+            location = definitions.get((store_label, name))
+            if location is not None and not identity["source_file"]:
+                identity["source_file"], identity["source_line"] = location
+    return list(identities.values())
+
+
+def _curated_character_entries():
+    entries = _CHARACTER_MAP.get("characters") if isinstance(_CHARACTER_MAP, dict) else ()
+    return [item for item in _to_list(entries) if isinstance(item, dict)]
+
+
+def _speaker_target(who, speaker_aliases, curated_aliases, runtime_by_id):
+    """Resolve one Say speaker token using the runtime, then aliases."""
+
+    if who is None:
+        return "narration", "", None
+    eval_who = getattr(getattr(renpy, "ast", None), "eval_who", None)
+    if callable(eval_who) and isinstance(who, str):
+        try:
+            evaluated = eval_who(who)
+        except Exception:
+            evaluated = None
+        if evaluated is not None:
+            marker = id(evaluated)
+            if marker in runtime_by_id:
+                label = _safe_text(who).strip()
+                return "character", label or runtime_by_id[marker], runtime_by_id[marker]
+            if isinstance(evaluated, str):
+                alias = evaluated.strip()
+                if not alias:
+                    return "narration", "", None
+                matches = speaker_aliases.get(alias.casefold(), set())
+                if len(matches) == 1:
+                    return "character", alias, next(iter(matches))
+                curated = curated_aliases.get(alias.casefold())
+                if curated:
+                    return "character", alias, curated
+                return "quoted_name", alias, None
+    if not isinstance(who, str):
+        return "expression", _safe_text(who), None
+    raw = who.strip()
+    if not raw:
+        return "narration", "", None
+    value, literal = _ast_literal(raw)
+    if literal and isinstance(value, str):
+        alias = value.strip()
+        if not alias:
+            return "narration", "", None
+        matches = speaker_aliases.get(alias.casefold(), set())
+        if len(matches) == 1:
+            return "character", alias, next(iter(matches))
+        curated = curated_aliases.get(alias.casefold())
+        if curated:
+            return "character", alias, curated
+        return "quoted_name", alias, None
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$", raw):
+        matches = speaker_aliases.get(raw.casefold(), set())
+        if len(matches) == 1:
+            return "character", raw, next(iter(matches))
+        return "character", raw, None
+    return "expression", raw[:MAX_STRING_CHARS], None
+
+
+def _harvest_characters():
+    """Harvest character identities, aliases, and speaker evidence.
+
+    Character objects and Ren'Py AST statements are the only sources of truth.
+    The curated JSON map contributes identities that have no runtime object and
+    is recorded on every record it touches.
+    """
+
+    global _CHARACTERS
+    global _CHARACTER_ALIASES
+    global _SPEAKER_OBSERVATIONS
+    global _SHOW_CHARACTERS
+    global _IMAGE_TAG_CHARACTERS
+
+    records = []
+    record_by_id = {}
+    alias_entries = []
+    alias_keys = set()
+    used_ids = set()
+    used_slugs = set()
+    speaker_aliases = {}  # type: dict[str, set[str]]
+    display_aliases = {}  # type: dict[str, set[str]]
+    tag_aliases = {}  # type: dict[str, set[str]]
+    curated_aliases = {}  # type: dict[str, str]
+
+    def add_speaker_alias(alias, character_id):
+        speaker_aliases.setdefault(alias.casefold(), set()).add(character_id)
+
+    def add_display_alias(alias, character_id):
+        display_aliases.setdefault(alias.casefold(), set()).add(character_id)
+
+    def add_tag_alias(alias, character_id):
+        tag_aliases.setdefault(alias.casefold(), set()).add(character_id)
+
+    for item in _curated_character_entries():
+        character_id = _safe_text(item.get("character_id"))
+        slug = _safe_text(item.get("slug")) or _character_slug(character_id)
+        if not character_id or character_id in used_ids or slug in used_slugs:
+            _diagnose("curated_character_skipped")
+            continue
+        used_ids.add(character_id)
+        used_slugs.add(slug)
+        provenance = _safe_text(item.get("provenance")) or "curated"
+        label = _safe_text(item.get("display_name")) or character_id
+        record = {
+            "character_id": character_id,
+            "slug": slug,
+            "display_name": label,
+            "status": "curated",
+            "image_tags": (),
+            "say_count": 0,
+            "say_with_image_count": 0,
+            "source_file": "",
+            "source_line": 0,
+            "class_name": "",
+            "primary_alias": "",
+            "provenance": provenance,
+            "diagnostics": [],
+        }
+        records.append(record)
+        record_by_id[character_id] = record
+        aliases = item.get("aliases") or ()
+        if isinstance(aliases, str):
+            aliases = (aliases,)
+        for alias in _to_list(aliases)[:MAX_CHARACTER_ALIASES]:
+            text = _safe_text(alias)
+            if not text:
+                continue
+            _add_alias(
+                alias_entries,
+                alias_keys,
+                character_id,
+                text,
+                "curated",
+                "curated",
+                "curated",
+            )
+            add_speaker_alias(text, character_id)
+            curated_aliases[text.casefold()] = character_id
+        add_display_alias(label, character_id)
+
+    runtime = _collect_runtime_characters()
+    runtime_tags = _runtime_image_tags()
+    runtime_by_id = {}
+    for identity in runtime:
+        display = identity["display_name"]
+        primary = ""
+        for alias, _kind, _store in identity["aliases"]:
+            if alias and "." not in alias:
+                primary = alias
+                break
+        base = _character_slug(display or primary)
+        character_id = base
+        if character_id in used_ids:
+            character_id = base + "-" + _canonical_hash(
+                {"display": display, "aliases": [item[0] for item in identity["aliases"]]}
+            )[:8]
+        slug = character_id
+        while slug in used_slugs:
+            slug = slug + "-c"
+        used_ids.add(character_id)
+        used_slugs.add(slug)
+        image_tag = identity["image_tag"]
+        status = "runtime" if image_tag else "unbound"
+        diagnostics = list(identity["diagnostics"])
+        if image_tag and image_tag.casefold() not in runtime_tags:
+            diagnostics.append("image_tag_unavailable:" + image_tag)
+        provenance = "runtime:store"
+        record = {
+            "character_id": character_id,
+            "slug": slug,
+            "display_name": display or primary,
+            "status": status,
+            "image_tags": (image_tag,) if image_tag else (),
+            "say_count": 0,
+            "say_with_image_count": 0,
+            "source_file": identity["source_file"],
+            "source_line": identity["source_line"],
+            "class_name": identity["class_name"],
+            "primary_alias": primary,
+            "provenance": provenance,
+            "diagnostics": diagnostics,
+        }
+        records.append(record)
+        record_by_id[character_id] = record
+        runtime_by_id[id(identity["object"])] = character_id
+        for alias, alias_kind, store_label in identity["aliases"]:
+            script = identity["source_file"] if identity["source_file"] == store_label else ""
+            _add_alias(
+                alias_entries,
+                alias_keys,
+                character_id,
+                alias,
+                alias_kind,
+                store_label,
+                "runtime",
+                identity["source_file"],
+                identity["source_line"],
+            )
+            add_speaker_alias(alias, character_id)
+        if display:
+            _add_alias(
+                alias_entries,
+                alias_keys,
+                character_id,
+                display,
+                "display_name",
+                "runtime",
+                "runtime",
+                identity["source_file"],
+                identity["source_line"],
+            )
+            add_display_alias(display, character_id)
+        if image_tag:
+            _add_alias(
+                alias_entries,
+                alias_keys,
+                character_id,
+                image_tag,
+                "image_tag",
+                "runtime",
+                "runtime",
+                identity["source_file"],
+                identity["source_line"],
+            )
+            add_tag_alias(image_tag, character_id)
+
+    for alias, ids in list(display_aliases.items()) + list(tag_aliases.items()):
+        if len(ids) < 2:
+            continue
+        for character_id in sorted(ids):
+            record = record_by_id.get(character_id)
+            if record is not None:
+                record["status"] = "ambiguous"
+                record["diagnostics"].append("ambiguous_alias:" + alias)
+        for entry in alias_entries:
+            if entry["alias"].casefold() == alias and entry["character_id"] in ids:
+                entry["confidence"] = "ambiguous"
+
+    image_tag_characters = {}  # type: dict[str, tuple[str, ...]]
+    for tag, ids in tag_aliases.items():
+        if len(ids) == 1:
+            image_tag_characters[tag] = tuple(sorted(ids))
+
+    show_characters = {}  # type: dict[tuple[str, int], tuple[str, ...]]
+    if _HARVEST_AST_USAGES:
+        show_types = _ast_node_types(("Show", "Scene"))
+        for node in _iter_ast_statements():
+            if not show_types or not isinstance(node, show_types):
+                continue
+            script = _normalize_script_path(getattr(node, "filename", ""))
+            if script is None:
+                continue
+            tag = _imspec_tag(getattr(node, "imspec", None))
+            if not tag:
+                continue
+            matches = image_tag_characters.get(tag.casefold(), ())
+            if matches:
+                line = int(getattr(node, "linenumber", 0) or 0)
+                show_characters[(script, line)] = matches
+
+    observations = {}
+    say_types = _ast_node_types(("Say",))
+    for node in _iter_ast_statements():
+        if not say_types or not isinstance(node, say_types):
+            continue
+        script = _normalize_script_path(getattr(node, "filename", ""))
+        if script is None:
+            continue
+        who = getattr(node, "who", None)
+        resolution, alias, matched = _speaker_target(
+            who, speaker_aliases, curated_aliases, runtime_by_id
+        )
+        if not alias:
+            continue
+        line = int(getattr(node, "linenumber", 0) or 0)
+        with_image = bool(
+            getattr(node, "attributes", None) or getattr(node, "temporary_attributes", None)
+        )
+        if matched is not None:
+            record = record_by_id.get(matched)
+            if record is not None:
+                record["say_count"] += 1
+                if with_image:
+                    record["say_with_image_count"] += 1
+        key = (alias, resolution, matched or "")
+        observation = observations.get(key)
+        if observation is None:
+            if len(observations) >= MAX_SPEAKER_OBSERVATIONS:
+                _diagnose("speaker_observation_limit_exceeded")
+                continue
+            observation = {
+                "alias": alias[:MAX_STRING_CHARS],
+                "count": 0,
+                "script": script,
+                "line": line,
+                "resolution": resolution,
+                "matched_character_id": matched,
+                "say_with_image_count": 0,
+            }
+            observations[key] = observation
+        observation["count"] += 1
+        if with_image:
+            observation["say_with_image_count"] += 1
+        if line < observation["line"]:
+            observation["script"] = script
+            observation["line"] = line
+
+    aliases_by_character = {}  # type: dict[str, set[str]]
+    for entry in alias_entries:
+        aliases_by_character.setdefault(entry["character_id"], set()).add(entry["alias"])
+    for record in records:
+        record["aliases"] = tuple(sorted(aliases_by_character.get(record["character_id"], ())))
+        record["diagnostics"] = tuple(sorted(set(record["diagnostics"])))
+
+    _CHARACTERS = tuple(
+        {
+            "character_id": item["character_id"],
+            "slug": item["slug"],
+            "display_name": item["display_name"],
+            "status": item["status"],
+            "aliases": item["aliases"],
+            "image_tags": item["image_tags"],
+            "say_count": item["say_count"],
+            "say_with_image_count": item["say_with_image_count"],
+            "source_file": item["source_file"],
+            "source_line": item["source_line"],
+            "class_name": item["class_name"],
+            "primary_alias": item["primary_alias"],
+            "provenance": item["provenance"],
+            "diagnostics": item["diagnostics"],
+        }
+        for item in sorted(records, key=lambda item: item["character_id"])
+    )
+    _CHARACTER_ALIASES = tuple(
+        sorted(
+            alias_entries,
+            key=lambda item: (
+                item["alias"].casefold(),
+                item["alias_kind"],
+                item["character_id"],
+            ),
+        )
+    )[:MAX_CHARACTER_ALIASES]
+    _SPEAKER_OBSERVATIONS = tuple(
+        sorted(
+            observations.values(),
+            key=lambda item: (
+                item["alias"].casefold(),
+                item["resolution"],
+                item["matched_character_id"] or "",
+            ),
+        )
+    )
+    _SHOW_CHARACTERS = show_characters
+    _IMAGE_TAG_CHARACTERS = image_tag_characters
 
 
 def _extract_images():
@@ -1225,6 +1965,8 @@ def _extract_images():
                 break
         if size is None:
             size = _displayable_size(displayable)
+        if size is None:
+            size = _asset_image_size(displayable)
 
         kind = "layeredimage" if layered is not None else (
             "expression" if asset_paths else "passthrough"
@@ -1624,6 +2366,28 @@ def _split_image_arg(tokens):
     return tokens[0], tuple(tokens[1:])
 
 
+def _usage_image_tag(kind, kwargs, image_name):
+    """Return the tag a show/scene call acts on, not its full image name.
+
+    Ren'Py image names are slash-separated and the first token is the tag.
+    An explicit ``as`` tag overrides that inference.  Programmatic calls may
+    not have an AST show statement to bind, so this keeps the runtime fallback
+    consistent with ``_imspec_tag``.
+    """
+
+    if kind not in ("show", "scene"):
+        return ""
+    explicit = _safe_text(kwargs.get("tag"))
+    if explicit:
+        return explicit
+    if not image_name:
+        return ""
+    token = re.split(
+        r"[\s/]+", str(image_name).replace("\\", "/").strip(), maxsplit=1
+    )[0]
+    return _safe_text(token)
+
+
 def _usage_attributes(kind, args, kwargs):
     if kind not in ("show", "scene"):
         return ()
@@ -1679,10 +2443,17 @@ def _record_usage(kind, args, kwargs):
         }
     )
     proof_id = _CANDIDATE_PROOFS.get(_CURRENT_CANDIDATE_ID)
+    character_ids = tuple(_SHOW_CHARACTERS.get((script, line), ()))
+    if not character_ids:
+        tag = _usage_image_tag(kind, kwargs, image_name)
+        if tag:
+            character_ids = _IMAGE_TAG_CHARACTERS.get(tag.casefold(), ())
     existing = _USAGE_BY_ID.get(statement_id)
     if existing is not None:
         if existing.get("proof_id") is None and proof_id is not None:
             existing["proof_id"] = proof_id
+        if not existing.get("character_ids") and character_ids:
+            existing["character_ids"] = list(character_ids)
         return
     usage = {
         "statement_id": statement_id,
@@ -1701,6 +2472,7 @@ def _record_usage(kind, args, kwargs):
         "determinism_context": _DETERMINISM_CONTEXT,
         "compositor": _usage_compositor(kind, args, kwargs),
         "proof_id": proof_id,
+        "character_ids": list(character_ids),
         "store": store,
         "metadata": {
             "candidate_id": _CURRENT_CANDIDATE_ID,
@@ -2184,12 +2956,35 @@ def _proof_payload(candidate_id, compositor, image_name, attributes, projection)
 _DYNAMIC_CONTENT_MARKERS = ("dynamic", "text", "parameterized")
 
 
+def _reset_validation_outcomes():
+    """Reset the in-runtime counters that record proof-retention evidence."""
+
+    global _VALIDATION_OUTCOMES
+    _VALIDATION_OUTCOMES = {
+        "condition_switch_proofs_retained": 0,
+        "condition_switch_proofs_reused": 0,
+        "condition_switch_proofs_skipped": 0,
+        "condition_switch_proof_failures": 0,
+    }
+
+
+def _record_validation_outcome(name):
+    """Increment one bounded validation counter."""
+
+    if name not in _VALIDATION_OUTCOMES:
+        return
+    _VALIDATION_OUTCOMES[name] = int(_VALIDATION_OUTCOMES[name]) + 1
+
+
 def _contains_dynamic_content(value, depth=0, seen=None):
     """Return whether one displayable tree can change with the store state.
 
     A layered image layer may hold a ``DynamicImage`` or a piece of text.
     Those render differently under different store projections even when the
-    resolved source path is the same, so their proofs are never reused.
+    resolved source path is the same, so their proofs are never reused.  An
+    exact Runtime ``ConditionSwitch`` is different: the probe resolves it under
+    the active projection and walks only the selected arm.  The wrapper is
+    therefore transparent here; the selected arm still reaches this check.
     """
 
     if depth > MAX_DEPTH:
@@ -2202,6 +2997,8 @@ def _contains_dynamic_content(value, depth=0, seen=None):
     if marker in seen:
         return False
     seen.add(marker)
+    if _condition_switch_arms(value) is not None:
+        return False
     name = _class_name(value).casefold()
     if any(token in name for token in _DYNAMIC_CONTENT_MARKERS):
         return True
@@ -2222,8 +3019,15 @@ def _skip_host_pixel_proof(resolved_stack):
     Under the capability policy their pixels are recomputed by the host
     compositor from the same source assets and resolved stack.  Skipping the
     in-runtime render and PNG write is the single largest probe saving.
+
+    Staged ConditionSwitch resolution is excluded: its proof must first be
+    rendered and compared with the host composite.  ``validation_mode`` is
+    recorded on the request and in the manifest, but Phase 1a has no accepted
+    receipt yet, so ``optimized`` cannot enable the skip here.
     """
 
+    if bool(resolved_stack) and resolved_stack.get("condition_switch_resolved"):
+        return False
     return (
         _RENDERER_POLICY == "capability"
         and bool(resolved_stack)
@@ -2231,7 +3035,15 @@ def _skip_host_pixel_proof(resolved_stack):
     )
 
 
-def _finish_proof(candidate, proof, displayable, diagnostics, issues, render_size=None):
+def _finish_proof(
+    candidate,
+    proof,
+    displayable,
+    diagnostics,
+    issues,
+    render_size=None,
+    fit_size=None,
+):
     """Resolve, deduplicate, and only then render one proof.
 
     Deduplication is keyed by the in-memory layer stack and canvas size, not
@@ -2242,7 +3054,7 @@ def _finish_proof(candidate, proof, displayable, diagnostics, issues, render_siz
 
     candidate_id = str(candidate.get("candidate_id", ""))
     proof_id = proof["proof_id"]
-    stack_key = _stack_key_for(proof, render_size, displayable)
+    stack_key = _stack_key_for(proof, render_size, displayable, fit_size)
     if stack_key is not None:
         stack_hash, resolved_stack = stack_key
         proof["stack_hash"] = stack_hash
@@ -2253,18 +3065,37 @@ def _finish_proof(candidate, proof, displayable, diagnostics, issues, render_siz
         proof["resolved_stack"] = {}
         diagnostics.append("stack_not_deduplicable")
 
+    resolved_stack = proof["resolved_stack"]
+    if resolved_stack.get("condition_switch_resolved"):
+        diagnostics.append("condition_switch_resolved")
+    if resolved_stack.get("condition_switch_unresolved"):
+        diagnostics.append("condition_switch_unresolved")
+    placement_hash = resolved_stack.get("placement_hash")
+    if isinstance(placement_hash, str) and placement_hash:
+        diagnostics.append("placement_stack:" + placement_hash[:16])
+
     cached = _STACK_PROOFS.get(proof["stack_hash"]) if proof["stack_hash"] else None
+    is_condition_switch = bool(
+        resolved_stack.get("condition_switch_resolved")
+    )
     if cached is not None:
         pixel_hash, rendered_size, proof_image, proof_sha256 = cached
         issue = None
         diagnostics.append("stack_proof_reused")
+        if is_condition_switch:
+            _record_validation_outcome("condition_switch_proofs_reused")
     elif _skip_host_pixel_proof(proof["resolved_stack"]):
         pixel_hash = None
         issue = None
-        rendered_size = _displayable_size(displayable)
+        # A fitted layered image reports the available screen area through its
+        # transform wrapper.  The host compositor needs the Fixed's real
+        # canvas, which is the bounding box of the selected runtime layers.
+        rendered_size = fit_size or _displayable_size(displayable)
         proof_image = ""
         proof_sha256 = ""
         diagnostics.append("pixel_proof_skipped_host_capable")
+        if is_condition_switch:
+            _record_validation_outcome("condition_switch_proofs_skipped")
     else:
         pixel_hash, issue, rendered_size, proof_image, proof_sha256 = _render_pixel_hash(
             displayable, render_size, proof_id
@@ -2276,7 +3107,22 @@ def _finish_proof(candidate, proof, displayable, diagnostics, issues, render_siz
                 proof_image,
                 proof_sha256,
             )
-    proof["output_size"] = rendered_size or _displayable_size(displayable)
+        if is_condition_switch:
+            if pixel_hash is not None and issue is None:
+                _record_validation_outcome("condition_switch_proofs_retained")
+            else:
+                _record_validation_outcome("condition_switch_proof_failures")
+    output_size = rendered_size or _displayable_size(displayable)
+    if output_size is None:
+        # A plain asset Image exposes its pixels through load(), not through
+        # size/offer_size.  Its intrinsic size is the exact output canvas when
+        # no transform was applied.
+        output_size = _asset_image_size(displayable)
+        if output_size is not None:
+            diagnostics.append(
+                "source_size:%dx%d" % (output_size[0], output_size[1])
+            )
+    proof["output_size"] = output_size
     proof["proof_image"] = proof_image if proof_image else None
     proof["proof_sha256"] = proof_sha256 if proof_sha256 else None
     if issue is not None:
@@ -2295,7 +3141,14 @@ def _finish_proof(candidate, proof, displayable, diagnostics, issues, render_siz
         and proof["displayable_identity"]
         and proof["selected_sources"]
         and not any(
-            item.startswith(("duplicate_failed", "screen_proof_failed", "condition_"))
+            item.startswith(
+                (
+                    "duplicate_failed",
+                    "screen_proof_failed",
+                    "condition_resolve_failed",
+                    "condition_evaluation_failed",
+                )
+            )
             for item in proof["diagnostics"]
         )
     )
@@ -2454,6 +3307,41 @@ def _selected_stack(selected, depth=0):
     return stack, dropped
 
 
+def _fitted_layered_canvas(layered, stack):
+    """Return the runtime Fixed canvas for an xfit/yfit layered image.
+
+    Ren'Py sets ``xfit`` and ``yfit`` on a layered image's Fixed by default.
+    The Fixed shrinks to the bounding box of the layers it actually shows, so
+    the screen area is only the available size, not the output canvas.  The
+    bounding box is derived here from runtime-selected layer sizes, never from
+    a host-side guess about the script.
+    """
+
+    fixed_args = _safe_mapping(getattr(layered, "fixed_args", {}))
+    if fixed_args.get("xfit") is not True or fixed_args.get("yfit") is not True:
+        return None
+    if _to_list(getattr(layered, "at", ())) or _safe_mapping(
+        getattr(layered, "transform_args", {})
+    ):
+        return None
+    if not stack or any(not exact for _layer_id, _source, _size, exact in stack):
+        return None
+    sizes = [size for _layer_id, _source, size, _exact in stack]
+    if any(
+        not isinstance(size, (tuple, list))
+        or len(size) != 2
+        or isinstance(size[0], bool)
+        or isinstance(size[1], bool)
+        or not isinstance(size[0], int)
+        or not isinstance(size[1], int)
+        or size[0] <= 0
+        or size[1] <= 0
+        for size in sizes
+    ):
+        return None
+    return [max(int(size[0]) for size in sizes), max(int(size[1]) for size in sizes)]
+
+
 def _prove_layered(candidate):
     candidate_id = str(candidate.get("candidate_id", ""))
     resolved_name, displayable = _find_registered_image(
@@ -2478,6 +3366,7 @@ def _prove_layered(candidate):
     result = None
     stack = []
     dropped_layers = []
+    fit_size = None
     try:
         renpy.config.developer = False
         saved_layers = _wrap_layers(
@@ -2495,6 +3384,7 @@ def _prove_layered(candidate):
         # The stack is resolved while the store projection is still active,
         # because that is the state the runtime would render.
         stack, dropped_layers = _selected_stack(selected)
+        fit_size = _fitted_layered_canvas(layered, stack)
     except Exception as exc:
         _failure("duplicate_failed", exc)
         issues.append("duplicate_failed")
@@ -2577,7 +3467,9 @@ def _prove_layered(candidate):
     # layer may still hold a ``ConditionSwitch``, which re-evaluates its
     # condition against the store at render time.
     try:
-        return _finish_proof(candidate, proof, result, diagnostics, issues)
+        return _finish_proof(
+            candidate, proof, result, diagnostics, issues, fit_size=fit_size
+        )
     finally:
         _restore_store(saved_store)
 
@@ -2797,6 +3689,110 @@ def _ast_literal(text):
     return None, False
 
 
+_CONDITION_KEYWORDS = frozenset(("and", "or", "not", "in", "is", "True", "False", "None"))
+
+
+def _condition_equalities(condition):
+    """Extract exact ``name == literal`` facts from one branch condition.
+
+    A branch condition is evidence, not a guess: if the runtime reached the
+    statements inside that arm, the equality had to hold.  Only plain equality
+    against a scalar literal is read; ranges, modulo, negation, function calls,
+    and comparisons between two variables remain unresolved.
+    """
+
+    if not isinstance(condition, str) or not condition.strip():
+        return {}
+    try:
+        tree = ast.parse(condition.strip(), mode="eval")
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return {}
+    result = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Compare):
+            continue
+        for operator, comparator in zip(node.ops, node.comparators):
+            if not isinstance(operator, ast.Eq):
+                continue
+            for name_node, value_node in (
+                (node.left, comparator),
+                (comparator, node.left),
+            ):
+                if not isinstance(name_node, ast.Name) or not isinstance(
+                    value_node, ast.Constant
+                ):
+                    continue
+                name = name_node.id
+                if name in _CONDITION_KEYWORDS:
+                    continue
+                value = value_node.value
+                if not (value is None or isinstance(value, (bool, int, float, str))):
+                    continue
+                if isinstance(value, float) and not _isfinite(value):
+                    continue
+                result[name] = value
+                break
+    return result
+
+
+def _ast_if_entries(node):
+    entries = getattr(node, "entries", None)
+    if not isinstance(entries, (list, tuple)):
+        return ()
+    result = []
+    for entry in entries:
+        if isinstance(entry, (list, tuple)) and len(entry) >= 2:
+            result.append((entry[0], entry[1]))
+    return tuple(result)
+
+
+def _ast_branch_constraints(statements, if_types, label_types=()):
+    """Map statement identities to exact store facts implied by enclosing if arms."""
+
+    constraints = {}
+    if not if_types:
+        return constraints
+
+    def collect(blocks, inherited, seen):
+        for statement in _to_list(blocks):
+            marker = id(statement)
+            if marker in seen:
+                continue
+            # ``seen`` is path-local.  Add and remove instead of copying a
+            # frozenset at every statement: the old copy made a flat walk over
+            # all statements quadratic even before nested blocks were counted.
+            seen.add(marker)
+            try:
+                current = inherited
+                if label_types and isinstance(statement, label_types):
+                    # A label can be entered directly, bypassing the if arm that
+                    # contains it, so the arm's equalities stop being exact here.
+                    current = {}
+                if isinstance(statement, if_types):
+                    local = dict(current)
+                    for condition, block in _ast_if_entries(statement):
+                        derived = dict(local)
+                        derived.update(_condition_equalities(condition))
+                        collect(block, derived, seen)
+                    # An else arm only proves that the condition was false,
+                    # which is not an exact value.  Keep inherited facts and
+                    # add nothing.  Do not follow ``next`` here: every sibling
+                    # after the ``if`` is already in the enclosing block list,
+                    # and walking the suffix once per ``if`` was the stall.
+                    continue
+                if current:
+                    constraints[marker] = dict(current)
+                # Ren'Py keeps nested statements both in the block container and
+                # in ``all_stmts``.  Walk the container too, but never emit a
+                # second candidate from it here.
+                collect(getattr(statement, "block", None), current, seen)
+            finally:
+                seen.remove(marker)
+
+    collect(tuple(statements), {}, set())
+    return constraints
+
+
 def _imspec_tag(imspec):
     """Return the image tag a show/hide/scene statement acts on.
 
@@ -2892,6 +3888,7 @@ def _ast_show_specs():
     hide_types = ()
     label_types = ()
     python_types = ()
+    if_types = ()
     ast_module = getattr(renpy, "ast", None)
     if ast_module is not None:
         show_types = tuple(
@@ -2913,10 +3910,22 @@ def _ast_show_specs():
             for item in (getattr(ast_module, "Python", None),)
             if isinstance(item, type)
         )
+        if_types = tuple(
+            item for item in (getattr(ast_module, "If", None),) if isinstance(item, type)
+        )
+    _write_progress(18, detail="ast:enter")
+    branch_constraints = _ast_branch_constraints(parsed, if_types, label_types)
+    _write_progress(19, detail="ast:branch_constraints")
     statement_states = []
+    statement_branches = []
     active_assignments = {}
     active_attributes = {}
-    for node in _to_list(parsed):
+    parsed_statements = _to_list(parsed)
+    for index, node in enumerate(parsed_statements):
+        _write_progress(
+            19 + (index + 1) // max(1, len(parsed_statements)),
+            detail="ast:statements:%d" % (index + 1),
+        )
         if python_types and isinstance(node, python_types):
             code = getattr(node, "code", None)
             # Ren'Py 8 stores Python statements as PyCode objects whose source
@@ -3008,9 +4017,16 @@ def _ast_show_specs():
             line = int(getattr(node, "linenumber", 0) or 0)
         except (TypeError, ValueError):
             line = 0
+        branch = dict(branch_constraints.get(id(node), {}))
+        state = dict(active_assignments)
+        # An enclosing if arm is exact evidence, so it outranks any literal
+        # assignment seen earlier on the linearized statement list.
+        state.update(branch)
         specs.append((image_name, attributes, script_name, line))
-        statement_states.append(dict(active_assignments))
-    return specs, statement_states
+        statement_states.append(state)
+        statement_branches.append(branch)
+    _write_progress(20, detail="ast:complete")
+    return specs, statement_states, statement_branches
 
 
 def _ast_candidate_proposals():
@@ -3018,22 +4034,28 @@ def _ast_candidate_proposals():
 
     if not _HARVEST_AST_USAGES:
         return []
-    specs, statement_states = _ast_show_specs()
+    _write_progress(18, detail="ast:candidates:enter")
+    specs, statement_states, statement_branches = _ast_show_specs()
+    _write_progress(20, detail="ast:candidates:harvested")
     seen = set()
     proposals = []
-    for (image_name, attributes, script_name, line), statement_state in zip(
-        specs, statement_states
-    ):
+    for (
+        (image_name, attributes, script_name, line),
+        statement_state,
+        branch_state,
+    ) in zip(specs, statement_states, statement_branches):
         if not _scope_allows(image_name):
             continue
         condition_names = frozenset(_image_condition_names(image_name)[:16])
-        # Only the literal state established before this statement is a
-        # projection hint.  Runtime defaults and every other store variable
-        # remain authoritative during proof generation.
+        # Assignment hints stay limited to variables the image itself reads.
+        # Branch equalities are exact for this statement even when the variable
+        # lives only in the enclosing script condition, so they are always part
+        # of the proposed projection.  Runtime defaults and all other store
+        # variables remain authoritative during proof generation.
         projection = {
             name: value
             for name, value in statement_state.items()
-            if name in condition_names
+            if name in condition_names or name in branch_state
         }
         digest = _canonical_hash(
             {
@@ -3047,6 +4069,9 @@ def _ast_candidate_proposals():
             continue
         seen.add(digest)
         source = "{0}:{1}".format(script_name or "runtime-ast", line)
+        diagnostics = ["ast_harvested"]
+        if branch_state:
+            diagnostics.append("branch_projection:" + _canonical_hash(branch_state)[:16])
         candidate = {
             "candidate_id": digest,
             "source": source,
@@ -3058,11 +4083,13 @@ def _ast_candidate_proposals():
             "store_projection": projection,
             "proof_id": None,
             "proven": False,
-            "diagnostics": ["ast_harvested"],
+            "diagnostics": tuple(diagnostics),
         }
         proposals.append(candidate)
         if len(proposals) >= _MAX_CANDIDATES:
+            _write_progress(20, detail="ast:candidates:limit")
             return proposals
+    _write_progress(20, detail="ast:candidates:complete")
     return proposals
 
 
@@ -3086,7 +4113,8 @@ def _generate_all_proofs():
     if len(unique) > _MAX_CANDIDATES:
         _diagnose("candidate_limit_exceeded")
         unique = unique[:_MAX_CANDIDATES]
-    _write_progress(20)
+    _write_progress(20, detail="proofs:enter")
+    total_candidates = max(1, len(unique))
     for index, candidate in enumerate(unique):
         if not isinstance(candidate, dict):
             continue
@@ -3105,8 +4133,11 @@ def _generate_all_proofs():
             _failure("proof_failed", exc)
             updated = dict(candidate)
         _PROOF_CANDIDATES.append(updated)
-        _write_progress(20 + ((index + 1) * 60) // max(1, len(unique)))
-    _write_progress(80)
+        _write_progress(
+            _front_loaded_progress(20, 80, index, total_candidates),
+            detail="proofs:%d/%d" % (index + 1, total_candidates),
+        )
+    _write_progress(80, detail="proofs:complete")
 
 
 def _candidate_source_location(source):
@@ -3123,8 +4154,9 @@ def _candidate_source_location(source):
 
 def _simulate_usages():
     targets = _PROOF_CANDIDATES[:_MAX_USAGES]
+    total_targets = max(1, len(targets))
     if not targets:
-        _write_progress(90)
+        _write_progress(90, detail="usages:complete")
         return
     context = renpy.game.context()
     previous_init = context.init_phase
@@ -3170,21 +4202,31 @@ def _simulate_usages():
                 _failure("usage_capture_failed", exc)
             finally:
                 _restore_store(saved_store)
-                _write_progress(80 + ((index + 1) * 10) // max(1, len(targets)))
+                _write_progress(
+                    _front_loaded_progress(80, 90, index, total_targets),
+                    detail="usages:%d/%d" % (index + 1, total_targets),
+                )
     finally:
         context.init_phase = previous_init
         _CURRENT_CANDIDATE_ID = ""
         _CURRENT_STATEMENT = ("", "", 0)
-        _write_progress(90)
+        _write_progress(90, detail="usages:complete")
 
 
 def _start_renderer():
     global _RENDERER_STARTED
     try:
+        _write_progress(18, detail="renderer:enter")
         if renpy.game.interface is None:
+            _write_progress(18, detail="renderer:interface_constructing")
             renpy.display.core.Interface()
+            _write_progress(18, detail="renderer:interface_constructed")
+        else:
+            _write_progress(18, detail="renderer:interface_reused")
+        _write_progress(19, detail="renderer:starting")
         renpy.game.interface.start()
         _RENDERER_STARTED = True
+        _write_progress(19, detail="renderer:started")
     except Exception as exc:
         _failure("renderer_unavailable", exc)
 
@@ -3291,10 +4333,15 @@ def _stats():
         "asset_path_count": sum(len(image.get("asset_paths", [])) for image in _IMAGES),
         "screen_count": len(_SCREENS),
         "screen_node_count": sum(len(screen.get("nodes", [])) for screen in _SCREENS),
+        "character_count": len(_CHARACTERS),
+        "character_alias_count": len(_CHARACTER_ALIASES),
+        "speaker_observation_count": len(_SPEAKER_OBSERVATIONS),
         "usage_count": len(_USAGES),
         "candidate_count": len(_PROOF_CANDIDATES),
         "proof_count": len(_PROOFS),
         "diagnostic_count": len(set(_DIAGNOSTICS)),
+        "validation_mode": _VALIDATION_MODE,
+        "validation_outcomes": dict(_VALIDATION_OUTCOMES),
         "timings_ms": _TIMER.snapshot() if _TIMER is not None else {},
     }
 
@@ -3383,8 +4430,25 @@ def _build_manifest():
     determinism["context_id"] = _DETERMINISM_CONTEXT
     determinism["strict_proofs"] = _STRICT_PROOFS
     determinism["renderer_policy"] = _RENDERER_POLICY
+    determinism["validation_mode"] = _VALIDATION_MODE
+    guards = _guard_summary()
+    guards["validation_mode"] = _VALIDATION_MODE
+    guards["condition_switch_validation"] = {
+        "accepted": False,
+        "validation_mode": _VALIDATION_MODE,
+        "outcomes": dict(_VALIDATION_OUTCOMES),
+        "validated_stack_hashes": sorted(
+            set(
+                str(proof.get("stack_hash", ""))
+                for proof in _PROOFS
+                if proof.get("pixel_hash")
+                and dict(proof.get("resolved_stack") or {}).get(
+                    "condition_switch_resolved"
+                )
+            )
+        ),
+    }
     return {
-        "schema": MANIFEST_SCHEMA,
         "runtime": {
             "version": str(getattr(renpy, "version", "unknown")),
             "executable": str(
@@ -3392,7 +4456,6 @@ def _build_manifest():
                 or "bundled-runtime"
             ),
             "runtime_hashes": runtime_hashes,
-            "probe_revision": PROBE_REVISION,
             "capabilities": _capabilities(),
         },
         "game": {
@@ -3409,9 +4472,12 @@ def _build_manifest():
             "active_script_set": list(_ACTIVE_SCRIPTS),
         },
         "determinism": determinism,
-        "guards": _guard_summary(),
+        "guards": guards,
         "images": _IMAGES,
         "screens": _SCREENS,
+        "characters": _CHARACTERS,
+        "character_aliases": _CHARACTER_ALIASES,
+        "speaker_observations": _SPEAKER_OBSERVATIONS,
         "usages": _USAGES,
         "candidates": _PROOF_CANDIDATES,
         "proofs": _PROOFS,
@@ -3424,14 +4490,16 @@ def _build_manifest():
 
 def _write_manifest(payload, output_path):
     temporary = output_path + ".tmp"
-    with io.open(temporary, "w", encoding="utf-8") as handle:
-        json.dump(
-            payload,
-            handle,
-            sort_keys=True,
-            indent=2,
-            ensure_ascii=False,
-            allow_nan=False,
+    with io.open(temporary, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(
+            json.dumps(
+                payload,
+                sort_keys=True,
+                ensure_ascii=False,
+                allow_nan=False,
+                separators=(",", ":"),
+            )
+            + "\n"
         )
     _atomic_replace(temporary, output_path)
 
@@ -3444,28 +4512,25 @@ def _finish():
     if not output_path:
         return
     _TIMER = _StageTimer()
-    _write_progress(10)
+    _write_progress(10, detail="probe:finish")
     try:
-        requested_revision = _REQUEST.get("probe_revision")
-        if requested_revision != PROBE_REVISION:
-            _diagnose("probe_failure:revision_mismatch")
-            _write_manifest(_build_manifest(), output_path)
-            return
         try:
             _apply_store_defaults(_REQUEST.get("store_defaults") or {})
             _TIMER.lap("store_defaults")
-            _write_progress(12)
+            _write_progress(12, detail="probe:store_defaults")
+            _harvest_characters()
+            _TIMER.lap("harvest_characters")
             _IMAGES = _extract_images()
             _TIMER.lap("extract_images")
-            _write_progress(15)
+            _write_progress(15, detail="probe:images")
             _SCREENS = _extract_screens()
             _TIMER.lap("extract_screens")
-            _write_progress(18)
+            _write_progress(18, detail="graph_extraction:complete")
         except Exception as exc:
             _failure("graph_extraction_failed", exc)
         _start_renderer()
         _TIMER.lap("renderer_start")
-        _write_progress(20)
+        _write_progress(20, detail="renderer:complete")
         _generate_all_proofs()
         _TIMER.lap("generate_proofs")
         _simulate_usages()
@@ -3524,16 +4589,20 @@ def main():
     global _DETERMINISM_CONTEXT
     global _STRICT_PROOFS
     global _RENDERER_POLICY
+    global _VALIDATION_MODE
     global _MAX_USAGES
     global _MAX_CANDIDATES
     global _SCOPE
+    global _CHARACTER_MAP
     global _HARVEST_AST_USAGES
     global _PROOF_PNG_DIR
     global _PROOF_DIR
     global _PROGRESS_PATH
     global _PROGRESS_LAST
+    global _PROGRESS_LAST_DETAIL
     _PROGRESS_PATH = os.environ.get("RENPY_COMPOSE_PROGRESS_PATH") or ""
     _PROGRESS_LAST = -1
+    _PROGRESS_LAST_DETAIL = ""
     input_path = os.environ.get("RENPY_COMPOSE_PROBE_INPUT")
     output_path = os.environ.get("RENPY_COMPOSE_PROBE_OUTPUT")
     if not input_path or not output_path:
@@ -3547,14 +4616,19 @@ def main():
     _DETERMINISM_CONTEXT = str(_REQUEST.get("determinism_context", ""))
     _STRICT_PROOFS = bool(_REQUEST.get("strict_proofs", True))
     _RENDERER_POLICY = str(_REQUEST.get("renderer_policy", "capability"))
+    requested_mode = str(_REQUEST.get("validation_mode", "validate"))
+    _VALIDATION_MODE = requested_mode if requested_mode in ("validate", "optimized") else "validate"
+    _reset_validation_outcomes()
     _MAX_USAGES = int(_REQUEST.get("max_usages", MAX_USAGES))
     _MAX_CANDIDATES = int(_REQUEST.get("max_candidates", MAX_CANDIDATES))
     _SCOPE = dict(_REQUEST.get("scope") or {})
+    curated = _REQUEST.get("character_map") or {}
+    _CHARACTER_MAP = dict(curated) if isinstance(curated, dict) else {}
     _HARVEST_AST_USAGES = bool(_REQUEST.get("harvest_ast_usages", True))
     _PROOF_PNG_DIR = str(_REQUEST.get("proof_png_dir") or "")
     _PROOF_DIR = str(_REQUEST.get("proof_dir") or "")
     _force_software_renderer()
-    _write_progress(8)
+    _write_progress(8, detail="probe:init")
     _install_hooks()
     renpy.game.post_init.append(_finish)
 

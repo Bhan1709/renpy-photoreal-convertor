@@ -13,6 +13,7 @@ _SIZE = re.compile(r"^proof_size:(\d+)x(\d+)$")
 _STACK = re.compile(r"^proof_stack:([0-9a-f]+)$")
 _PIXEL = re.compile(r"^pixel_hash:([0-9a-f]+)$")
 _TRANSFORM = re.compile(r"^transform_stack:([0-9a-f]+)$")
+_PLACEMENT = re.compile(r"^placement_stack:([0-9a-f]+)$")
 _UNRESOLVED_PREFIXES = (
     "unsupported",
     "dynamic",
@@ -48,8 +49,10 @@ def _dedupe_key(candidate: CandidateRecord) -> tuple[object, ...]:
         canonical_hash(dict(candidate.store_projection)),
         _diagnostic_value(diagnostics, _STACK),
         _diagnostic_value(diagnostics, _TRANSFORM),
+        _diagnostic_value(diagnostics, _PLACEMENT),
         _diagnostic_value(diagnostics, _SIZE),
         _diagnostic_value(diagnostics, _PIXEL),
+        "condition_switch_resolved" in diagnostics,
         unresolved,
     )
 
@@ -70,9 +73,9 @@ def dedupe_candidates(
     """Collapse candidates that resolve to the same final runtime state.
 
     Statement identity and image name alone are not enough: the source stack,
-    transform identity, output size, decoded pixel hash, and store projection
-    all participate in the key.  Evidence from merged statements is preserved
-    in diagnostics rather than discarded.
+    transform identity, resolved placement, output size, decoded pixel hash,
+    and store projection all participate in the key.  Evidence from merged
+    statements is preserved in diagnostics rather than discarded.
     """
 
     groups: dict[tuple[object, ...], list[CandidateRecord]] = {}

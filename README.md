@@ -129,7 +129,7 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
    Explicit commands:
 
    ```bash
-   python -m converter.compose compose [--dry-run] [--clean]
+   python -m converter.compose compose [--dry-run] [--clean] [--clean-cache]
    python -m converter.compose probe
    python -m converter.compose verify
    python -m converter.compose apply
@@ -170,7 +170,7 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 │   ├── converter/           # Ren'Py conversion toolkit (top-level `converter` package)
 │   │   ├── __init__.py      # Entry point (main())
 │   │   ├── pipeline.py      # End-to-end staged decompile → compose pipeline
-│   │   ├── config.json      # Decompile-generated GameConfig (schema 3)
+│   │   ├── config.json      # Decompile-generated versionless GameConfig
 │   │   ├── py.typed
 │   │   ├── utility/         # Atomic publication, scoped locks, manifest paths, safe-path rules
 │   │   ├── decompile/       # Ren'Py decompile/extract subpackage
@@ -183,11 +183,13 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 │   │   │   └── README.md    # This subpackage documentation
 │   │   ├── compose/         # Two-phase compose: introspect → route → render → adopt
 │   │   │   ├── cli.py       # compose / probe / verify / apply / review / restore
-│   │   │   ├── config.py    # Strict GameConfig (schema 3, policy `capability`)
+│   │   │   ├── config.py    # Strict versionless GameConfig (policy `capability`)
+│   │   │   ├── character_map.json # Editable curated character/alias identities
+│   │   │   ├── character_map.py   # Strict curated map loader and probe payload
 │   │   │   ├── errors.py    # Compose error hierarchy
 │   │   │   ├── models.py    # Immutable domain models
 │   │   │   ├── runtime_probe/   # Disposable workspace + injected Ren'Py introspection probe
-│   │   │   ├── runtime_manifest/ # Strict `renpy-compose-runtime-v2` schema, read/write/validate
+│   │   │   ├── runtime_manifest/ # Strict versionless schema, read/write/validate
 │   │   │   ├── reachability/ # Show/Scene harvesting, condition slicing, stack dedupe
 │   │   │   ├── resolution/   # `_duplicate` resolution and displayable-tree walking
 │   │   │   ├── render/       # Tier 1 host compositor, Tier 2 Ren'Py renderer, hashes
@@ -214,14 +216,14 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 
 ## 🔧 Pipeline Overview
 
-1. **Decompile** `.rpyc` files and extract `.rpa` archives using the `src/converter/decompile/` subpackage (writes `src/converter/config.json`, schema 3).
+1. **Decompile** `.rpyc` files and extract `.rpa` archives using the `src/converter/decompile/` subpackage (writes a versionless `src/converter/config.json`).
 2. **Introspect in the runtime** in `src/converter/compose/`. The injected probe
    resolves displayables through `_duplicate()`, walks displayable trees into
    normalized layer stacks, harvests `Show`/`Scene` combinations from
-   `renpy.game.script.all_stmts`, slices conditions by their dependencies, and
-   deduplicates by `(canvas_size, normalized layer stack)` hash. It renders no
-   pixels and emits one strict `renpy-compose-runtime-v2` manifest with probe
-   revision `renpy-runtime-probe-v14`.
+   `renpy.game.script.all_stmts`, collects runtime-backed character evidence,
+   slices conditions by their dependencies, and deduplicates by
+   `(canvas_size, normalized layer stack)` hash. It renders no pixels and emits
+   one strict versionless runtime manifest.
 3. **Route and render** unique stacks only. The single `capability` policy
    selects the deterministic router: Tier 1 composites supported integer
    geometry, crop/alpha/zoom and premultiplied/uint blends in numpy + Pillow,
@@ -245,9 +247,10 @@ All stages are config-driven via `src/converter/config.json`; none require a `--
 
 The compose subpackage is organized around a strict runtime manifest and a capability router:
 
-- **`GameConfig` / `load_config`** — strict schema-3 config with the active script set, runtime executable/base, probe limits, the single `capability` policy, output format, workers/cache settings, and output/report paths. Obsolete fields are rejected, not aliased.
-- **`runtime_probe/`** — copies active scripts and required runtime files into a disposable workspace, injects the probe, resolves displayables, walks trees, harvests `Show`/`Scene` statements and condition dependencies, and emits one `renpy-compose-runtime-v2` manifest. No pixels are rendered in this phase.
-- **`runtime_manifest/`** — strict v2 schema, reader, writer, and validator. IDs are stable and content-derived; there are no aliases, split bundles, or optional legacy sections.
+- **`GameConfig` / `load_config`** — strict versionless config with the active script set, runtime executable/base, probe limits, the single `capability` policy, output format, workers/cache settings, and output/report paths. Obsolete fields are rejected, not aliased.
+- **`character_map.json` / `character_map.py`** — editable curated identities for speakers with no runtime `Character` object, loaded strictly and recorded as provenance in the manifest.
+- **`runtime_probe/`** — copies active scripts and required runtime files into a disposable workspace, injects the probe, resolves displayables, walks trees, harvests `Show`/`Scene` statements, character/speaker evidence, and condition dependencies, and emits one strict versionless manifest. No pixels are rendered in this phase.
+- **`runtime_manifest/`** — strict versionless schema, reader, writer, and validator. IDs are stable and content-derived; there are no aliases, split bundles, or optional legacy sections.
 - **`reachability/` / `resolution/`** — `Show`/`Scene` harvesting from `renpy.game.script.all_stmts`, condition dependency slicing, `_duplicate` resolution, displayable-tree walking, and deduplication by `(canvas_size, normalized layer stack)` hash.
 - **`render/` / `recipes/`** — deterministic capability routing, the Tier 1 numpy/Pillow compositor (premultiplied/uint blending, integer offsets/crop/alpha/zoom, WebP, `ProcessPoolExecutor`, stack-hash cache), the Tier 2 targeted Ren'Py proof renderer, hashes, and canonical stack identity.
 - **`Composer.compose()`** — runs introspection, routing, rendering, and publication. `--dry-run` performs no probe and writes no configured outputs; it reports cached versus unrendered unique stacks.
@@ -352,10 +355,11 @@ mise run test
 ```
 
 CI runs the same pytest suite together with Ruff and mypy. Tests cover the
-strict v2 manifest schema and validation, config parsing, the compose contract
-(stack dedupe, capability routing, host compositing, generated declarations,
-apply), decompile/config flow, path safety, atomic publication, transactional
-restore, CLI behavior, and operation-scoped module-state guards. Tests use
+strict versionless manifest schema and validation, config parsing, the compose
+contract (stack dedupe, capability routing, host compositing, character
+associations, generated declarations, apply), decompile/config flow, path
+safety, atomic publication, transactional restore, CLI behavior, and
+operation-scoped module-state guards. Tests use
 strict manifest fixtures and mocked boundaries; **no real Ren'Py runtime is
 available in CI**, so there is no bootable end-to-end probe/render fixture.
 Tests must not read or write `src/renpy_game/`.

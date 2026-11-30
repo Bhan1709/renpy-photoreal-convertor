@@ -7,7 +7,7 @@ from collections.abc import Set as AbstractSet
 
 from ...utility.immutability import JsonValue, freeze_mapping
 from ...utility.safe_paths import safe_relative_path
-from ..runtime_manifest.schema import RecipeRecord, RuntimeManifest
+from ..runtime_manifest.schema import ProofRecord, RecipeRecord, RuntimeManifest
 
 
 def normalize_source_path(value: str, *, field_name: str = "source") -> str:
@@ -43,16 +43,19 @@ def evaluate_guards(
     strict_proofs: bool,
     hash_keys: AbstractSet[str] | None = None,
     proof_pixel_ids: AbstractSet[str] | None = None,
+    proofs_by_id: Mapping[str, ProofRecord] | None = None,
 ) -> Mapping[str, JsonValue]:
     """Evaluate all renderer gates for one recipe against the manifest.
 
-    ``hash_keys`` and ``proof_pixel_ids`` are optional precomputed projections
-    of the manifest.  Recipe building has thousands of stack groups, so it
-    normalizes those projections once and passes them to every guard call.
+    ``hash_keys``, ``proof_pixel_ids``, and ``proofs_by_id`` are optional
+    precomputed projections of the manifest.  Recipe building has thousands of
+    stack groups, so it normalizes those projections once and passes them to
+    every guard call.
     """
 
     reasons = list(recipe.diagnostics)
     source_guards = recipe.guards
+    proof_ids = frozenset(recipe.proof_ids)
     hashes = normalized_hash_keys(manifest.game.asset_hashes) if hash_keys is None else hash_keys
     source_paths: list[str] = []
     for layer in recipe.layers:
@@ -78,17 +81,55 @@ def evaluate_guards(
     def _integer(value: float) -> bool:
         return abs(value - round(value)) <= 1e-6
 
-    pillow_geometry_valid = geometry_valid and source_guards.get("canvas_known") is True
+    proof_layer_sizes: dict[str, tuple[int, int]] = {}
+    proof_records = (
+        proofs_by_id.values() if proofs_by_id is not None else manifest.proofs
+    )
+    for proof in proof_records:
+        if proof.proof_id not in proof_ids:
+            continue
+        for layer_id, size in proof.layer_sizes.items():
+            proof_layer_sizes[layer_id] = size
+
+    placement_valid = source_guards.get("placement_valid", True) is True
+    if not placement_valid:
+        reasons.append(
+            f"recipe {recipe.recipe_id} has non-host-exact layer placement"
+        )
+
+    pillow_geometry_valid = (
+        geometry_valid
+        and source_guards.get("canvas_known") is True
+        and placement_valid
+    )
     for layer in recipe.layers:
         crop_valid = layer.crop is None or (
             len(layer.crop) == 4
             and layer.crop[2] > layer.crop[0]
             and layer.crop[3] > layer.crop[1]
         )
+        fits_canvas = True
+        layer_size = proof_layer_sizes.get(layer.layer_id or "")
+        if layer_size is not None:
+            if layer.crop is None:
+                width = float(layer_size[0])
+                height = float(layer_size[1])
+            else:
+                width = float(layer.crop[2] - layer.crop[0])
+                height = float(layer.crop[3] - layer.crop[1])
+            width *= layer.zoom
+            height *= layer.zoom
+            fits_canvas = (
+                layer.pos[0] >= 0.0
+                and layer.pos[1] >= 0.0
+                and layer.pos[0] + width <= recipe.size[0]
+                and layer.pos[1] + height <= recipe.size[1]
+            )
         if not (
             _integer(layer.pos[0])
             and _integer(layer.pos[1])
             and crop_valid
+            and fits_canvas
             and 0.0 <= layer.alpha <= 1.0
             and layer.zoom > 0
             and _integer(layer.zoom)
@@ -113,7 +154,9 @@ def evaluate_guards(
         reasons.append(f"recipe {recipe.recipe_id} depends on interaction state")
 
     host_capable = source_guards.get("host_capable") is True
-    proof_ids = frozenset(recipe.proof_ids)
+    condition_switch_resolved = (
+        source_guards.get("condition_switch_resolved") is True
+    )
     if proof_pixel_ids is None:
         proof_pixels = tuple(
             proof
@@ -130,6 +173,7 @@ def evaluate_guards(
     host_pixel_proven = pixel_proven or (
         policy == "capability"
         and host_capable
+        and not condition_switch_resolved
         and source_hashes_valid
         and pillow_geometry_valid
         and timing_valid
@@ -147,6 +191,7 @@ def evaluate_guards(
 
     pillow_candidate = (
         host_capable
+        and placement_valid
         and source_hashes_valid
         and pillow_geometry_valid
         and timing_valid
@@ -229,6 +274,8 @@ def evaluate_guards(
     guards: dict[str, JsonValue] = {
         "pillow_exact": pillow_exact,
         "host_capable": host_capable,
+        "placement_valid": placement_valid,
+        "condition_switch_resolved": condition_switch_resolved,
         "reasons": tuple(reasons),
         "renderer": renderer,
         "source_hashes_valid": source_hashes_valid,
@@ -247,7 +294,15 @@ def evaluate_guards(
         "strict_proofs": strict_proofs,
         "source_paths": tuple(source_paths),
     }
-    for key in ("output_image", "declaration_hash", "proof_artifact", "proof_sha256"):
+    for key in (
+        "output_image",
+        "declaration_hash",
+        "proof_artifact",
+        "proof_sha256",
+        "source_size",
+        "declaration_projection",
+        "declaration_projection_disambiguated",
+    ):
         if key in source_guards:
             guards[key] = source_guards[key]
     return freeze_mapping(guards)

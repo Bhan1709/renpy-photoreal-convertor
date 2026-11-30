@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pickle
+import textwrap
 from collections.abc import Callable
 from dataclasses import replace
 from io import BytesIO
@@ -16,13 +18,18 @@ import pytest
 from PIL import Image
 
 from converter.compose.apply_pass.applier import Applier
+from converter.compose.compose_pass import orchestrate as compose_orchestrate
 from converter.compose.compose_pass.orchestrate import (
     Composer,
     DryRunReport,
     _alpha_canonical_hash_bytes,
+    _encode_runtime_proof,
+    _recipe_asset_hashes,
     _recipe_cache_path,
     _tier2_cache_hit_hash,
+    clean_generated_output,
     clean_generated_output_dir,
+    clean_render_cache,
     prune_stale_proof_artifacts,
 )
 from converter.compose.compose_pass.verify import verify_runtime_manifest
@@ -39,6 +46,7 @@ from converter.compose.recipes import (
     declaration_name_for,
     generated_declaration_text,
     generated_image_relative,
+    rendered_declaration_text,
     source_folder_for,
 )
 from converter.compose.render import (
@@ -49,6 +57,13 @@ from converter.compose.render import (
     render_pillow,
     to_premultiplied,
 )
+from converter.compose.render.encoding import WEBP_LOSSLESS_METHOD
+from converter.compose.render.hashes import (
+    configure_file_hash_cache,
+    file_hash_cache_stats,
+    memoized_sha256_file,
+    reset_file_hash_cache,
+)
 from converter.compose.resolution import compute_banned, inject_defaults
 from converter.compose.review.report import manifest_review_report
 from converter.compose.runtime_manifest import write_runtime_manifest
@@ -57,18 +72,115 @@ from converter.compose.runtime_manifest.schema import (
     ImageDefinition,
     LayerDefinition,
     ProofRecord,
+    RecipeRecord,
     RuntimeManifest,
     UsageRecord,
 )
+from converter.compose.runtime_manifest.validate import validate_runtime_manifest
 from converter.compose.runtime_probe import PROBE_PROGRESS_TOTAL, ProbeRequest
 from converter.compose.runtime_probe import runner as probe_runner
 from converter.compose.runtime_probe.runner import _link_or_copy
+from converter.utility.atomic import (
+    atomic_write_json,
+    json_payload_bytes,
+    json_payload_digest,
+)
 
 ManifestFactory = Callable[..., RuntimeManifest]
 
 
 def _sha(value: bytes) -> str:
     return hashlib.sha256(value).hexdigest()
+
+
+def test_atomic_json_uses_compact_canonical_bytes(tmp_path: Path) -> None:
+    payload = {"z": 1, "a": {"label": "é"}, "n": [True, None]}
+
+    published = atomic_write_json(tmp_path / "payload.json", payload)
+    raw = published.read_bytes()
+
+    assert raw == b'{"a":{"label":"\xc3\xa9"},"n":[true,null],"z":1}\n'
+    assert raw == json_payload_bytes(payload)
+    assert json_payload_digest(payload) == _sha(raw)
+    assert json.loads(raw) == payload
+
+
+def test_memoized_sha256_file_tracks_file_versions(tmp_path: Path) -> None:
+    reset_file_hash_cache()
+    try:
+        path = tmp_path / "asset.bin"
+        path.write_bytes(b"alpha")
+
+        first = memoized_sha256_file(path)
+        assert first == _sha(b"alpha")
+        assert file_hash_cache_stats().misses == 1
+
+        second = memoized_sha256_file(path)
+        assert second == first
+        stats = file_hash_cache_stats()
+        assert stats.hits == 1
+        assert stats.insertions == 1
+
+        path.write_bytes(b"beta")
+        third = memoized_sha256_file(path)
+        assert third == _sha(b"beta")
+        assert file_hash_cache_stats().misses == 2
+    finally:
+        reset_file_hash_cache()
+
+
+def test_memoized_sha256_file_is_byte_bounded_lru(tmp_path: Path) -> None:
+    reset_file_hash_cache()
+    configure_file_hash_cache(max_bytes=2, max_entries=8)
+    try:
+        first = tmp_path / "a.bin"
+        second = tmp_path / "b.bin"
+        third = tmp_path / "c.bin"
+        first.write_bytes(b"a")
+        second.write_bytes(b"b")
+        third.write_bytes(b"c")
+
+        assert memoized_sha256_file(first) == _sha(b"a")
+        assert memoized_sha256_file(second) == _sha(b"b")
+        assert memoized_sha256_file(second) == _sha(b"b")
+        assert memoized_sha256_file(third) == _sha(b"c")
+        assert memoized_sha256_file(first) == _sha(b"a")
+
+        stats = file_hash_cache_stats()
+        assert stats.hits == 1
+        assert stats.misses == 4
+        assert stats.evictions == 2
+        assert stats.entries == 2
+        assert stats.bytes == 2
+    finally:
+        reset_file_hash_cache()
+
+
+def _execute_init_blocks(text: str, namespace: dict[str, Any], priority: int) -> None:
+    """Execute generated blocks for one init priority in declaration order."""
+
+    blocks: list[tuple[int, list[str]]] = []
+    current: tuple[int, list[str]] | None = None
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[0] == "init" and parts[1].isdigit() and parts[2] == "python:":
+            if current is not None:
+                blocks.append(current)
+            current = (int(parts[1]), [])
+        elif current is not None:
+            if line.startswith("    ") or not line.strip():
+                current[1].append(line)
+            else:
+                blocks.append(current)
+                current = None
+    if current is not None:
+        blocks.append(current)
+    for block_priority, body in blocks:
+        if block_priority == priority:
+            exec(  # noqa: S102 - generated declaration blocks are the subject under test
+                textwrap.dedent("\n".join(body)),
+                namespace,
+            )
 
 
 def test_candidates_are_bounded_and_cover_declared_images(tmp_path: Path) -> None:
@@ -289,6 +401,78 @@ def test_guarded_renderer_rejects_timing_uncertainty(
     assert guards["renderer"] == "unresolved"
 
 
+def test_guarded_renderer_rejects_non_exact_placement(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    recipe = replace(
+        runtime_manifest.recipes[0],
+        guards={**runtime_manifest.recipes[0].guards, "placement_valid": False},
+    )
+
+    guards = evaluate_guards(recipe, runtime_manifest, "capability", True)
+
+    assert guards["placement_valid"] is False
+    assert guards["pillow_exact"] is False
+    assert guards["renderer"] == "unresolved"
+    assert any("non-host-exact layer placement" in item for item in guards["reasons"])
+
+
+def test_candidate_dedupe_keeps_distinct_placements_separate(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    from converter.compose.reachability.candidates import make_candidate
+    from converter.compose.reachability.dedupe import dedupe_candidates
+
+    base = runtime_manifest.candidates[0]
+    first = make_candidate(
+        source=base.source,
+        compositor=base.compositor,
+        image_name=base.image_name,
+        attributes=base.attributes,
+        store_projection=base.store_projection,
+        proof_id=base.proof_id,
+        proven=base.proven,
+        diagnostics=(*base.diagnostics, "placement_stack:" + "a" * 16),
+    )
+    second = make_candidate(
+        source=base.source,
+        compositor=base.compositor,
+        image_name=base.image_name,
+        attributes=base.attributes,
+        store_projection=base.store_projection,
+        proof_id=base.proof_id,
+        proven=base.proven,
+        diagnostics=(*base.diagnostics, "placement_stack:" + "b" * 16),
+    )
+
+    assert len(dedupe_candidates((first, second))) == 2
+
+
+def test_condition_switch_resolution_still_requires_a_pixel_proof(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    proof = replace(runtime_manifest.proofs[0], pixel_hash=None)
+    recipe = replace(
+        runtime_manifest.recipes[0],
+        pixel_hash=None,
+        guards={
+            **runtime_manifest.recipes[0].guards,
+            "host_capable": True,
+            "condition_switch_resolved": True,
+            "placement_valid": True,
+        },
+    )
+    manifest = replace(runtime_manifest, proofs=(proof,))
+
+    guards = evaluate_guards(recipe, manifest, "capability", True)
+
+    assert guards["condition_switch_resolved"] is True
+    assert guards["pixel_proven"] is False
+    assert guards["pillow_exact"] is False
+    assert guards["renderer"] == "unresolved"
+    assert any("lacks a decoded pixel proof" in item for item in guards["reasons"])
+
+
 def test_recipe_build_evaluates_guards_once_per_group(
     monkeypatch: pytest.MonkeyPatch,
     runtime_config: GameConfig,
@@ -313,6 +497,30 @@ def test_recipe_build_evaluates_guards_once_per_group(
     )
 
     assert calls == 1
+
+
+def test_recipe_build_links_every_usage_for_one_proof(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    manifest = replace(
+        runtime_manifest,
+        usages=runtime_manifest.usages
+        + (replace(runtime_manifest.usages[0], statement_id="usage-2"),),
+    )
+
+    built = build_recipe_records(
+        manifest,
+        game_root=runtime_config.game_root,
+        output_dir=runtime_config.resolved_paths()["output_dir"],
+    )
+
+    assert built.recipes[0].usage_ids == ("usage-1", "usage-2")
+    assert {rewrite.statement_id for rewrite in built.rewrites} == {
+        "usage-1",
+        "usage-2",
+    }
+    validate_runtime_manifest(built)
 
 
 def test_render_pillow_matches_the_runtime_pixel_proof(
@@ -369,6 +577,7 @@ def test_declaration_names_override_original_image_names() -> None:
     name = declaration_name_for("hero/happy", ("smile",), "a" * 64)
 
     assert name == "hero happy smile"
+    assert declaration_name_for("you", ("ye9_3",), "a" * 64) == "you ye9_3"
     assert "composite_id" not in name
     with pytest.raises(ResolutionError, match="composite_id"):
         declaration_name_for("hero", ("composite-id",), "a" * 64)
@@ -394,6 +603,34 @@ def test_generated_image_relative_groups_by_source_folder(tmp_path: Path) -> Non
         ["chars/hazel/corrupt/armL1.png", "chars/hazel/corrupt/body.png"]
     ) == "chars/hazel/corrupt"
     assert relative == f"composites/recipes/chars/hazel/corrupt/{recipe_id}.webp"
+
+
+def test_generated_image_relative_groups_by_unique_character(tmp_path: Path) -> None:
+    recipe_id = "c" * 64
+    game_root = tmp_path / "game"
+    slugs = {"hero": "hero", "shadow": "hidden-identity"}
+
+    unique = generated_image_relative(
+        recipe_id,
+        game_root / "composites",
+        game_root,
+        suffix=".webp",
+        source_paths=["chars/hazel/body.png"],
+        character_ids=("hero",),
+        character_slugs=slugs,
+    )
+    ambiguous = generated_image_relative(
+        recipe_id,
+        game_root / "composites",
+        game_root,
+        suffix=".webp",
+        source_paths=["chars/hazel/body.png"],
+        character_ids=("hero", "shadow"),
+        character_slugs=slugs,
+    )
+
+    assert unique == f"composites/recipes/characters/hero/{recipe_id}.webp"
+    assert ambiguous == f"composites/recipes/chars/hazel/{recipe_id}.webp"
 
 
 def test_generated_image_relative_falls_back_for_mixed_sources(
@@ -436,18 +673,185 @@ def test_recipe_build_produces_original_name_declarations(
     assert built.recipes[0].declaration_name == "hero smile"
     assert built.rewrites[0].declaration_name == "hero smile"
     assert built.recipes[0].guards["output_image"] == (
-        f"composites/recipes/chars/{built.recipes[0].recipe_id}.webp"
+        f"composites/recipes/characters/hero/{built.recipes[0].recipe_id}.webp"
     )
     assert all("composite_id" not in rewrite.attributes for rewrite in built.rewrites)
     text = generated_declaration_text(built)
     # Attribute-aware proxies preserve the original name instead of replacing
     # it with a flat Image declaration, and fall back when attributes differ.
     assert "_compose_adoption_provider" in text
-    assert "image hero = DynamicDisplayable(" in text
-    assert "image hero smile = DynamicDisplayable(" in text
+    assert "init 500 python:" in text
+    assert "renpy.get_registered_image(key)" in text
+    assert "renpy.get_attributes(tag, None, ())" in text
+    assert "renpy.image((\"hero\",), DynamicDisplayable(" in text
+    assert "renpy.image((\"hero\", \"smile\"), DynamicDisplayable(" in text
+    assert "_compose_capture_original((\"hero\", \"smile\"))" in text
     assert "composites/recipes/" in text
-    assert text.endswith(".webp\"))\n")
+    assert "({}, \"composites/recipes/" in text
+    assert "return Image(path), None" in text
+    assert "return fallback, None" in text
+    assert "renpy.display.image.images" not in text
+    assert "entry.attributes" not in text
+    assert "layer.inserts" not in text
     assert "= Image(" not in text
+
+
+def test_generated_proxy_snapshots_originals_and_uses_runtime_apis(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    built = build_recipe_records(
+        runtime_manifest,
+        game_root=runtime_config.game_root,
+        output_dir=runtime_config.resolved_paths()["output_dir"],
+    )
+    text = generated_declaration_text(built)
+    expected_path = str(built.recipes[0].guards["output_image"]).replace("\\", "/")
+
+    class SceneListEntry:
+        __slots__ = (
+            "animation_time",
+            "displayable",
+            "name",
+            "show_time",
+            "tag",
+            "zorder",
+        )
+
+        def __init__(self, name: tuple[str, ...]) -> None:
+            self.tag = name[0]
+            self.zorder = 0
+            self.show_time = 0.0
+            self.animation_time = 0.0
+            self.displayable: object | None = None
+            self.name = name
+
+    entry = SceneListEntry(("hero", "smile"))
+
+    class FakeImages:
+        def get_attributes(
+            self,
+            layer: str | None,
+            tag: str,
+            if_hidden: object,
+        ) -> tuple[str, ...]:
+            assert layer in (None, "master")
+            if tag == entry.tag:
+                return entry.name[1:]
+            return tuple(if_hidden) if isinstance(if_hidden, tuple) else ()
+
+    context = SimpleNamespace(
+        scene_lists=SimpleNamespace(layers={"master": [entry]}),
+        images=FakeImages(),
+    )
+
+    class FakeRenpy:
+        def __init__(self, images: dict[tuple[str, ...], object]) -> None:
+            self.store = SimpleNamespace()
+            self.images = images
+
+        def context(self) -> SimpleNamespace:
+            return context
+
+        def get_registered_image(self, name: tuple[str, ...]) -> object | None:
+            return self.images.get(tuple(name))
+
+        def get_attributes(
+            self,
+            tag: str,
+            layer: str | None = None,
+            if_hidden: object = (),
+        ) -> tuple[str, ...]:
+            return context.images.get_attributes(layer, tag, if_hidden)
+
+        def image(self, name: tuple[str, ...], displayable: object) -> None:
+            self.images[tuple(name)] = displayable
+
+    class Image:
+        def __init__(self, path: str) -> None:
+            self.path = path
+
+    class Null:
+        pass
+
+    class DynamicDisplayable:
+        def __init__(self, provider: Callable[[float, object | None], tuple[object, object | None]]) -> None:
+            self.provider = provider
+
+    bare_original = object()
+    smile_original = object()
+    renpy = FakeRenpy(
+        {
+            ("hero",): bare_original,
+            ("hero", "smile"): smile_original,
+        }
+    )
+    namespace: dict[str, Any] = {
+        "renpy": renpy,
+        "Image": Image,
+        "Null": Null,
+        "DynamicDisplayable": DynamicDisplayable,
+    }
+
+    _execute_init_blocks(text, namespace, 0)
+    assert isinstance(namespace["_compose_original_images"], dict)
+    _execute_init_blocks(text, namespace, 500)
+
+    originals = namespace["_compose_original_images"]
+    assert isinstance(originals, dict)
+    assert originals[("hero",)] is bare_original
+    assert originals[("hero", "smile")] is smile_original
+    assert renpy.images[("hero",)] is not bare_original
+    assert renpy.images[("hero", "smile")] is not smile_original
+
+    bare_proxy = renpy.images[("hero",)]
+    smile_proxy = renpy.images[("hero", "smile")]
+    assert isinstance(bare_proxy, DynamicDisplayable)
+    assert isinstance(smile_proxy, DynamicDisplayable)
+
+    adopted, redraw = smile_proxy.provider(0.0, None)
+    assert isinstance(adopted, Image)
+    assert adopted.path == expected_path
+    assert redraw is None
+
+    originals[("hero", "calm", "smile")] = smile_original
+    provider = namespace["_compose_adoption_provider"](
+        ("hero", "calm", "smile"),
+        (({}, "calm-smile.webp"),),
+    )
+    for name in (("hero", "calm", "smile"), ("hero", "smile", "calm")):
+        entry.name = name
+        displayable, redraw = provider(0.0, None)
+        assert isinstance(displayable, Image)
+        assert displayable.path == "calm-smile.webp"
+        assert redraw is None
+
+    entry.name = ("hero", "angry")
+    fallback, redraw = smile_proxy.provider(0.0, None)
+    assert fallback is bare_original
+    assert redraw is None
+
+
+def test_ambiguous_character_keeps_the_source_folder_layout(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    hero = replace(
+        runtime_manifest.characters[0],
+        status="ambiguous",
+        diagnostics=("ambiguous_alias:hero",),
+    )
+    ambiguous = replace(runtime_manifest, characters=(hero,))
+
+    built = build_recipe_records(
+        ambiguous,
+        game_root=runtime_config.game_root,
+        output_dir=runtime_config.resolved_paths()["output_dir"],
+    )
+
+    assert built.recipes[0].guards["output_image"] == (
+        f"composites/recipes/chars/{built.recipes[0].recipe_id}.webp"
+    )
 
 
 def test_conflicting_override_names_fail_closed(
@@ -522,6 +926,171 @@ def test_conflicting_override_names_fail_closed(
     assert any("ambiguous" in item for item in built.diagnostics)
 
 
+def test_projection_disambiguated_override_names_share_one_proxy(
+    runtime_config: GameConfig,
+    runtime_manifest_factory: ManifestFactory,
+) -> None:
+    script_hash = _sha((runtime_config.game_root / "script.rpy").read_bytes())
+    asset_hash = _sha((runtime_config.game_root / "chars" / "base.png").read_bytes())
+    manifest = runtime_manifest_factory(
+        script_hash=script_hash,
+        asset_hash=asset_hash,
+        game_root=runtime_config.game_root,
+    )
+    second_asset = "chars/other.png"
+    second_proof_image = "runtime-proofs/proof-2.png"
+    second_artifact = runtime_config.game_root / Path(*second_proof_image.split("/"))
+    second_artifact.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGBA", (2, 2), (40, 50, 60, 255)).save(second_artifact)
+    usage = UsageRecord(
+        statement_id="usage-2",
+        script="script.rpy",
+        line=2,
+        kind="show",
+        image_name="hero",
+        attributes=("smile",),
+        compositor="layeredimage",
+        proof_id="proof-2",
+    )
+    candidate = CandidateRecord(
+        candidate_id="candidate-2",
+        source="script.rpy:2",
+        compositor="layeredimage",
+        image_name="hero",
+        attributes=("smile",),
+        proof_id="proof-2",
+        proven=True,
+    )
+    proof = ProofRecord(
+        proof_id="proof-2",
+        candidate_id="candidate-2",
+        compositor="layeredimage",
+        image_name="hero",
+        attributes=("smile",),
+        store_projection={"youArmL": 10, "youBlush": False},
+        selected_layer_ids=("body",),
+        selected_sources=(second_asset,),
+        displayable_identity=_sha(b"displayable-2"),
+        stack_hash=_sha(b"fixture-stack-2"),
+        selection_resolved=True,
+        output_size=(2, 2),
+        pixel_hash=decoded_pixel_hash(Image.open(second_artifact)),
+        proof_image=second_proof_image,
+        resolved_stack={
+            "canvas": [2, 2],
+            "host_capable": True,
+            "layers": [
+                {
+                    "path": second_asset,
+                    "pos": [0.0, 0.0],
+                    "crop": None,
+                    "alpha": 1.0,
+                    "zoom": 1.0,
+                    "matrixcolor": None,
+                    "blend": None,
+                }
+            ],
+        },
+    )
+    manifest = replace(
+        manifest,
+        game=replace(
+            manifest.game,
+            asset_hashes={**manifest.game.asset_hashes, second_asset: asset_hash},
+        ),
+        proofs=(
+            replace(
+                manifest.proofs[0],
+                store_projection={"youArmL": 1, "youBlush": True},
+            ),
+            proof,
+        ),
+        usages=manifest.usages + (usage,),
+        candidates=manifest.candidates + (candidate,),
+    )
+
+    built = build_recipe_records(
+        manifest,
+        game_root=runtime_config.game_root,
+        output_dir=runtime_config.resolved_paths()["output_dir"],
+    )
+
+    assert len(built.recipes) == 2
+    assert {recipe.declaration_name for recipe in built.recipes} == {"hero smile"}
+    assert all(recipe.renderer == "pillow" for recipe in built.recipes)
+    assert all(
+        recipe.guards["declaration_projection_disambiguated"] is True
+        for recipe in built.recipes
+    )
+    # Records are sent to the host render workers through ProcessPoolExecutor.
+    for recipe in built.recipes:
+        pickle.dumps(recipe)
+    text = generated_declaration_text(built)
+    assert text.count('renpy.image(("hero", "smile"), DynamicDisplayable(') == 1
+    assert "{\"youArmL\": 1, \"youBlush\": True}" in text
+    assert "{\"youArmL\": 10, \"youBlush\": False}" in text
+    assert "true" not in text and "false" not in text
+    validate_runtime_manifest(built)
+
+
+def test_recipe_builder_derives_expression_size_from_source_asset(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    candidate = replace(
+        runtime_manifest.candidates[0],
+        candidate_id="candidate-source-size",
+        compositor="expression",
+        image_name="chars/base.png",
+        attributes=(),
+        proof_id="proof-source-size",
+        diagnostics=("ast_harvested",),
+    )
+    proof = replace(
+        runtime_manifest.proofs[0],
+        proof_id="proof-source-size",
+        candidate_id="candidate-source-size",
+        compositor="expression",
+        image_name="chars/base.png",
+        attributes=(),
+        selected_layer_ids=(),
+        selected_sources=("chars/base.png",),
+        layer_sizes={},
+        output_size=None,
+        resolved_stack={"host_capable": True, "canvas": [2, 2]},
+        selection_resolved=False,
+        pixel_hash=None,
+        proof_image=None,
+        proof_sha256=None,
+        diagnostics=(),
+    )
+    usage = replace(runtime_manifest.usages[0], proof_id="proof-source-size")
+    manifest = replace(
+        runtime_manifest,
+        candidates=(candidate,),
+        images=(),
+        proofs=(proof,),
+        usages=(usage,),
+        recipes=(),
+        rewrites=(),
+    )
+
+    built = build_recipe_records(
+        manifest,
+        game_root=runtime_config.game_root,
+        output_dir=runtime_config.resolved_paths()["output_dir"],
+    )
+
+    assert len(built.recipes) == 1
+    assert built.recipes[0].size == (2, 2)
+    assert built.recipes[0].guards["source_size"] is True
+    assert built.recipes[0].guards["pillow_exact"] is True
+    assert any(
+        "output size derived from source asset chars/base.png (2x2)" in item
+        for item in built.diagnostics
+    )
+
+
 def test_recipe_builder_uses_runtime_proof_output_size(
     runtime_config: GameConfig,
     runtime_manifest: RuntimeManifest,
@@ -548,6 +1117,37 @@ def test_recipe_builder_uses_runtime_proof_output_size(
 
     assert len(built.recipes) == 1
     assert built.recipes[0].size == (7, 5)
+
+
+def test_guards_reject_a_layer_larger_than_the_proven_canvas(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    proof = replace(runtime_manifest.proofs[0], layer_sizes={"body": (848, 1200)})
+    layer = replace(runtime_manifest.recipes[0].layers[0], layer_id="body")
+    recipe = replace(
+        runtime_manifest.recipes[0],
+        size=(1920, 1080),
+        layers=(layer,),
+        proof_ids=(proof.proof_id,),
+        guards={
+            **runtime_manifest.recipes[0].guards,
+            "canvas_known": True,
+            "no_animations": True,
+        },
+    )
+    manifest = replace(runtime_manifest, proofs=(proof,), recipes=(recipe,))
+
+    guards = evaluate_guards(recipe, manifest, "capability", True)
+
+    assert guards["pillow_geometry_valid"] is False
+    assert guards["renderer"] == "unresolved"
+
+    fitted = replace(recipe, size=(848, 1200))
+    fitted_manifest = replace(manifest, recipes=(fitted,))
+    fitted_guards = evaluate_guards(fitted, fitted_manifest, "capability", True)
+
+    assert fitted_guards["pillow_geometry_valid"] is True
+    assert fitted_guards["renderer"] == "pillow"
 
 
 def test_recipe_without_runtime_proof_artifact_falls_back_to_pillow(
@@ -687,12 +1287,67 @@ def test_compose_dry_run_reports_plan_progress_without_probing(
     )
 
     assert isinstance(report, DryRunReport)
+    assert "schema" not in report.to_dict()
     assert events == [
         ("clean", 0, 1),
         ("clean", 1, 1),
         ("plan", 0, 1),
         ("plan", 1, 1),
     ]
+
+
+def test_compose_report_is_versionless(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    report = Composer(runtime_config)._build_report(runtime_manifest, {})
+
+    assert "schema" not in report
+    assert report["counts"]["characters"] == 1
+    assert report["validation"]["validation_mode"] == "validate"
+    assert report["condition_switch_validation"]["accepted"] is False
+    assert report["condition_switch_validation"]["mismatches"] == 0
+
+
+def test_compose_report_records_four_way_validation_outcomes(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    outcomes = compose_orchestrate._new_render_outcomes()
+    outcomes.update(
+        {
+            "proof_backed_host_matches": 2,
+            "host_only_renders": 1,
+            "renpy_proof_transcodes": 3,
+            "unresolved": 4,
+            "proof_mismatches": 0,
+            "condition_switch_proof_backed_host_matches": 2,
+            "condition_switch_host_only_renders": 1,
+            "condition_switch_renpy_proof_transcodes": 3,
+            "condition_switch_unresolved": 4,
+            "condition_switch_proof_mismatches": 0,
+            "condition_switch_validated_stacks": ("ab" * 32, "cd" * 32),
+        }
+    )
+
+    report = Composer(runtime_config)._build_report(
+        runtime_manifest, {}, outcomes
+    )
+
+    assert report["validation"]["outcomes"] == {
+        "proof_backed_host_matches": 2,
+        "host_only_renders": 1,
+        "renpy_proof_transcodes": 3,
+        "unresolved": 4,
+        "proof_mismatches": 0,
+    }
+    validation = report["condition_switch_validation"]
+    assert validation["accepted"] is False
+    assert validation["validation_mode"] == "validate"
+    assert validation["probe_inputs_fingerprint"]
+    assert validation["validated_stack_hashes"] == ("ab" * 32, "cd" * 32)
+    assert validation["proof_backed_host_matches"] == 2
+    assert validation["mismatches"] == 0
 
 
 def test_compose_prints_stage_timings_when_output_is_redirected(
@@ -748,7 +1403,9 @@ def test_tier2_cache_hit_accepts_hidden_rgb_changes_from_lossless_webp(
     artifact = runtime_config.game_root / "proof.png"
     artifact.write_bytes(proof_bytes)
     webp_buffer = BytesIO()
-    source.save(webp_buffer, format="WEBP", lossless=True, method=6)
+    source.save(
+        webp_buffer, format="WEBP", lossless=True, method=WEBP_LOSSLESS_METHOD
+    )
 
     recipe = replace(
         runtime_manifest.recipes[0],
@@ -770,6 +1427,17 @@ def test_tier2_cache_hit_accepts_hidden_rgb_changes_from_lossless_webp(
     ) == recipe.pixel_hash
 
 
+def test_runtime_proof_transcode_preserves_pixels_with_fast_webp() -> None:
+    source = Image.new("RGBA", (4, 4), (10, 20, 30, 255))
+    png_buffer = BytesIO()
+    source.save(png_buffer, format="PNG")
+
+    encoded = _encode_runtime_proof(png_buffer.getvalue(), "webp")
+
+    with Image.open(BytesIO(encoded)) as decoded:
+        assert decoded.convert("RGBA").tobytes() == source.tobytes()
+
+
 def test_tier2_cache_hit_rejects_visible_pixel_changes(
     runtime_config: GameConfig,
     runtime_manifest: RuntimeManifest,
@@ -781,7 +1449,9 @@ def test_tier2_cache_hit_rejects_visible_pixel_changes(
     (runtime_config.game_root / "proof.png").write_bytes(proof_bytes)
     altered = Image.new("RGBA", (2, 2), (10, 20, 31, 255))
     webp_buffer = BytesIO()
-    altered.save(webp_buffer, format="WEBP", lossless=True, method=6)
+    altered.save(
+        webp_buffer, format="WEBP", lossless=True, method=WEBP_LOSSLESS_METHOD
+    )
     recipe = replace(
         runtime_manifest.recipes[0],
         renderer="renpy",
@@ -818,6 +1488,7 @@ def test_compose_dry_run_publishes_nothing(
     assert len(result.unrendered_stacks) == 1
     assert not paths["output_dir"].exists()
     assert not paths["manifest_path"].exists()
+    assert not paths["character_manifest_path"].exists()
     assert not paths["report_path"].exists()
     assert not paths["declaration_path"].exists()
     assert script.read_bytes() == original_script
@@ -854,6 +1525,7 @@ def test_compose_probe_lets_runtime_harvest_authoritative_states(
     assert seen[0].candidates == ()
     assert seen[0].harvest_ast_usages is True
     assert seen[0].scope["include_layered"] is True
+    assert set(seen[0].character_map) == {"characters"}
     assert events == [("probe", 25, PROBE_PROGRESS_TOTAL)]
 
 
@@ -869,7 +1541,7 @@ def test_compose_dry_run_tolerates_a_stale_manifest(
     manifest_path = paths["manifest_path"]
     manifest_path.parent.mkdir(parents=True, exist_ok=True)
     manifest_path.write_text(
-        '{"schema": "renpy-compose-runtime-v1"}', encoding="utf-8"
+        '{"obsolete": "manifest"}', encoding="utf-8"
     )
 
     result = Composer(runtime_config).compose(dry_run=True)
@@ -923,6 +1595,7 @@ def test_compose_publishes_rendered_webp_and_manifest(
     # Unique stacks are cached before publication, keyed by the resolved hash.
     assert (paths["cache_dir"] / f"{recipe.stack_hash}.webp").is_file()
     assert paths["manifest_path"].is_file()
+    assert paths["character_manifest_path"].is_file()
     assert paths["report_path"].is_file()
     assert not paths["declaration_path"].exists()
 
@@ -959,6 +1632,46 @@ def test_staging_hardlinks_assets_when_symlinks_are_unavailable(
 
     assert target.read_bytes() == b"asset-bytes"
     assert linked == [(source, target)]
+
+
+def test_verification_rehashes_a_changed_source_after_memoization(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    reset_file_hash_cache()
+    try:
+        assert verify_runtime_manifest(runtime_manifest, runtime_config).ok
+
+        asset = runtime_config.game_root / "chars" / "base.png"
+        asset.write_bytes(b"tampered")
+        result = verify_runtime_manifest(runtime_manifest, runtime_config)
+
+        assert not result.ok
+        assert any(
+            "asset hash mismatch: chars/base.png" in item
+            for item in result.diagnostics
+        )
+    finally:
+        reset_file_hash_cache()
+
+
+def test_verification_rejects_a_validation_mode_mismatch(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    manifest = replace(
+        runtime_manifest,
+        determinism={
+            **runtime_manifest.determinism,
+            "validation_mode": "optimized",
+        },
+    )
+
+    result = verify_runtime_manifest(manifest, runtime_config)
+
+    assert not result.ok
+    assert result.checks["validation_mode"] is False
+    assert any("validation mode does not match" in item for item in result.diagnostics)
 
 
 def test_verification_ignores_unproven_missing_asset_proofs(
@@ -1114,6 +1827,7 @@ def test_unused_missing_assets_are_reported_as_passthroughs(
             "context_id": request.determinism_context,
             "strict_proofs": True,
             "renderer_policy": "capability",
+            "validation_mode": request.validation_mode,
         },
         images=(
             replace(
@@ -1149,6 +1863,7 @@ def test_proven_proof_with_missing_asset_is_dropped(
             "context_id": request.determinism_context,
             "strict_proofs": True,
             "renderer_policy": "capability",
+            "validation_mode": request.validation_mode,
         },
         proofs=(
             replace(
@@ -1169,11 +1884,62 @@ def test_proven_proof_with_missing_asset_is_dropped(
     probe_runner.validate_runtime_manifest(enriched)
 
     review = manifest_review_report(enriched)
+    assert "schema" not in review
     assert review["unresolved_candidates"][0]["candidate_id"] == "candidate-1"
     assert (
         "required_asset_unavailable:chars/missing.png"
         in review["unresolved_candidates"][0]["diagnostics"]
     )
+
+
+def test_probe_request_binds_validation_mode(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    request = ProbeRequest(
+        game_base=runtime_config.runtime_base,
+        game_dir=runtime_config.game_root,
+        active_script_set=("script.rpy",),
+        source_bindings=dict(runtime_manifest.game.script_hashes),
+        validation_mode="optimized",
+    )
+
+    assert request.payload()["validation_mode"] == "optimized"
+
+    mismatched = replace(
+        runtime_manifest,
+        determinism={
+            "context_id": request.determinism_context,
+            "strict_proofs": True,
+            "renderer_policy": "capability",
+            "validation_mode": "validate",
+        },
+        guards={
+            **dict(runtime_manifest.guards),
+            "validation_mode": "validate",
+        },
+    )
+    with pytest.raises(RuntimeProbeError, match="probe determinism context differs"):
+        probe_runner._enrich_manifest(request, mismatched)
+
+    aligned = replace(
+        runtime_manifest,
+        determinism={
+            "context_id": request.determinism_context,
+            "strict_proofs": True,
+            "renderer_policy": "capability",
+            "validation_mode": "optimized",
+        },
+        guards={
+            **dict(runtime_manifest.guards),
+            "validation_mode": "optimized",
+        },
+    )
+
+    enriched = probe_runner._enrich_manifest(request, aligned)
+
+    assert enriched.determinism["validation_mode"] == "optimized"
+    assert enriched.guards["validation_mode"] == "optimized"
 
 
 def test_probe_rejects_runtime_guard_conflicts(
@@ -1195,6 +1961,7 @@ def test_probe_rejects_runtime_guard_conflicts(
             "context_id": request.determinism_context,
             "strict_proofs": True,
             "renderer_policy": "capability",
+            "validation_mode": request.validation_mode,
         },
         guards={"render_mode": "runtime"},
     )
@@ -1203,7 +1970,7 @@ def test_probe_rejects_runtime_guard_conflicts(
         probe_runner._enrich_manifest(request, manifest)
 
 
-def test_probe_rejects_stale_revision(
+def test_probe_rejects_dropped_curated_character(
     runtime_config: GameConfig,
     runtime_manifest: RuntimeManifest,
 ) -> None:
@@ -1211,14 +1978,21 @@ def test_probe_rejects_stale_revision(
         game_base=runtime_config.runtime_base,
         game_dir=runtime_config.game_root,
         active_script_set=("script.rpy",),
-    )
-    manifest = replace(
-        runtime_manifest,
-        runtime=replace(runtime_manifest.runtime, probe_revision="stale"),
+        character_map={
+            "characters": (
+                {
+                    "character_id": "helper",
+                    "slug": "helper",
+                    "display_name": "Helper",
+                    "aliases": ("Hint",),
+                    "provenance": "curated: test",
+                },
+            )
+        },
     )
 
-    with pytest.raises(RuntimeProbeError, match="probe revision mismatch"):
-        probe_runner._enrich_manifest(request, manifest)
+    with pytest.raises(RuntimeProbeError, match="probe dropped curated character: helper"):
+        probe_runner._enrich_manifest(request, runtime_manifest)
 
 
 def test_probe_fails_closed_on_nonzero_runtime_exit(
@@ -1332,3 +2106,212 @@ def test_clean_generated_output_dir_rejects_output_outside_game_root(
         clean_generated_output_dir(game_root, outside)
 
     assert outside.is_dir()
+
+
+def test_clean_generated_output_preserves_render_cache(
+    runtime_config: GameConfig,
+) -> None:
+    paths = runtime_config.resolved_paths()
+    cache_file = paths["cache_dir"] / "stack.webp"
+    raster = paths["output_dir"] / "recipes" / "old.webp"
+    cache_file.parent.mkdir(parents=True)
+    raster.parent.mkdir(parents=True)
+    cache_file.write_bytes(b"cache")
+    raster.write_bytes(b"raster")
+    paths["report_path"].parent.mkdir(parents=True, exist_ok=True)
+    paths["report_path"].write_text("{}", encoding="utf-8")
+
+    clean_generated_output(runtime_config)
+
+    assert cache_file.read_bytes() == b"cache"
+    assert not raster.exists()
+    assert not paths["report_path"].exists()
+
+
+def test_clean_generated_output_can_remove_render_cache(
+    runtime_config: GameConfig,
+) -> None:
+    paths = runtime_config.resolved_paths()
+    cache_file = paths["cache_dir"] / "stack.webp"
+    cache_file.parent.mkdir(parents=True)
+    cache_file.write_bytes(b"cache")
+
+    clean_generated_output(runtime_config, preserve_cache=False)
+
+    assert not cache_file.exists()
+
+
+def test_clean_render_cache_removes_only_cache(
+    runtime_config: GameConfig,
+) -> None:
+    paths = runtime_config.resolved_paths()
+    cache_file = paths["cache_dir"] / "stack.webp"
+    raster = paths["output_dir"] / "old.webp"
+    cache_file.parent.mkdir(parents=True)
+    raster.parent.mkdir(parents=True, exist_ok=True)
+    cache_file.write_bytes(b"cache")
+    raster.write_bytes(b"raster")
+
+    clean_render_cache(runtime_config)
+
+    assert not cache_file.exists()
+    assert raster.read_bytes() == b"raster"
+
+
+def test_recipe_asset_hashes_are_limited_to_recipe_layers(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    recipe = runtime_manifest.recipes[0]
+    game = replace(
+        runtime_manifest.game,
+        asset_hashes={
+            "chars/base.png": "base-hash",
+            "chars/unused.png": "unused-hash",
+        },
+    )
+    manifest = replace(runtime_manifest, game=game)
+
+    assert _recipe_asset_hashes(recipe, manifest.game.asset_hashes) == {
+        "chars/base.png": "base-hash"
+    }
+
+
+def test_render_recipes_passes_only_recipe_hashes_to_host_workers(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[dict[str, str]] = []
+
+    def fake_render_pillow(
+        _recipe: Any,
+        _game_root: Path,
+        _output_dir: Path,
+        asset_hashes: Any,
+        _output_format: str,
+        _blend_policy: str,
+    ) -> tuple[bytes, str]:
+        captured.append(dict(asset_hashes))
+        recipe = runtime_manifest.recipes[0]
+        return b"rendered", recipe.pixel_hash or ""
+
+    monkeypatch.setattr(
+        compose_orchestrate, "_render_pillow_task", fake_render_pillow
+    )
+    game = replace(
+        runtime_manifest.game,
+        asset_hashes={
+            "chars/base.png": "base-hash",
+            "chars/unused.png": "unused-hash",
+        },
+    )
+    manifest = replace(runtime_manifest, game=game)
+
+    rendered, _diagnostics, outcomes = Composer(runtime_config)._render_recipes(
+        manifest
+    )
+
+    assert outcomes["proof_backed_host_matches"] == 1
+    assert captured == [{"chars/base.png": "base-hash"}]
+    assert rendered[0].renderer == "pillow"
+
+
+def test_condition_switch_mismatch_falls_back_to_the_runtime_proof(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recipe = runtime_manifest.recipes[0]
+    expected_hash = recipe.pixel_hash
+    assert expected_hash is not None
+    manifest = replace(
+        runtime_manifest,
+        recipes=(
+            replace(
+                recipe,
+                guards={**recipe.guards, "condition_switch_resolved": True},
+            ),
+        ),
+    )
+
+    def fake_render_pillow(*_args: object, **_kwargs: object) -> tuple[bytes, str]:
+        return b"host-output", "ff" * 32
+
+    def fake_renpy_bytes(
+        _recipe: RecipeRecord, _config: GameConfig
+    ) -> tuple[bytes, str]:
+        return b"runtime-proof-bytes", expected_hash
+
+    monkeypatch.setattr(
+        compose_orchestrate, "_render_pillow_task", fake_render_pillow
+    )
+    monkeypatch.setattr(
+        compose_orchestrate, "_render_renpy_recipe_bytes", fake_renpy_bytes
+    )
+
+    rendered, diagnostics, outcomes = Composer(runtime_config)._render_recipes(
+        manifest
+    )
+
+    assert outcomes["proof_mismatches"] == 1
+    assert outcomes["condition_switch_proof_mismatches"] == 1
+    assert outcomes["renpy_proof_transcodes"] == 1
+    assert outcomes["condition_switch_renpy_proof_transcodes"] == 1
+    assert outcomes["unresolved"] == 0
+    assert any("condition_switch_host_proof_mismatch" in item for item in diagnostics)
+    assert rendered[0].renderer == "renpy"
+    assert rendered[0].pixel_hash == expected_hash
+
+
+def test_renpy_proof_fallback_accepts_host_typed_recipe(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    recipe = runtime_manifest.recipes[0]
+    proof = runtime_manifest.proofs[0]
+    assert proof.proof_image is not None
+    assert proof.proof_sha256 is not None
+    host_typed = replace(
+        recipe,
+        renderer="pillow",
+        guards={
+            **recipe.guards,
+            "proof_artifact": proof.proof_image,
+            "proof_sha256": proof.proof_sha256,
+        },
+    )
+
+    payload, pixel_hash = compose_orchestrate._render_renpy_recipe_bytes(
+        host_typed, runtime_config
+    )
+
+    assert payload
+    assert pixel_hash == recipe.pixel_hash
+
+
+def test_finalize_rendered_declarations_rehashes_renderer_changes(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    recipe = runtime_manifest.recipes[0]
+    proof = runtime_manifest.proofs[0]
+    assert proof.proof_image is not None
+    assert proof.proof_sha256 is not None
+    changed = replace(
+        recipe,
+        renderer="renpy",
+        guards={
+            **recipe.guards,
+            "renderer": "renpy",
+            "proof_artifact": proof.proof_image,
+            "proof_sha256": proof.proof_sha256,
+        },
+    )
+    manifest = replace(runtime_manifest, recipes=(changed,))
+
+    finalized = compose_orchestrate._finalize_rendered_declarations(manifest)
+
+    expected = _sha(
+        rendered_declaration_text(finalized.recipes[0], finalized).encode("utf-8")
+    )
+    assert finalized.recipes[0].guards["declaration_hash"] == expected
+    assert finalized.rewrites[0].declaration_hash == expected
