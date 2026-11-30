@@ -90,6 +90,10 @@ _MAX_USAGES = MAX_USAGES
 _MAX_CANDIDATES = MAX_CANDIDATES
 _SCOPE = {}  # type: dict[str, object]
 _HARVEST_AST_USAGES = True
+_MAX_FUZZ_LITERALS_PER_CONDITION = 8
+_MAX_FUZZ_VALUES_PER_VARIABLE = 4
+_MAX_FUZZ_PROJECTIONS_PER_IMAGE = 8
+_MAX_FUZZ_CONDITIONS_PER_IMAGE = 16
 
 _IMAGES = []  # type: list[dict[str, object]]
 _SCREENS = []  # type: list[dict[str, object]]
@@ -3842,6 +3846,280 @@ def _condition_equalities(condition):
     return result
 
 
+def _threshold_operator(operator):
+    """Map one recognized AST comparison to its Ren'Py operator text."""
+
+    if isinstance(operator, ast.Eq):
+        return "=="
+    if isinstance(operator, ast.NotEq):
+        return "!="
+    if isinstance(operator, ast.Lt):
+        return "<"
+    if isinstance(operator, ast.LtE):
+        return "<="
+    if isinstance(operator, ast.Gt):
+        return ">"
+    if isinstance(operator, ast.GtE):
+        return ">="
+    return None
+
+
+def _threshold_flip(operator):
+    if operator == "==":
+        return "=="
+    if operator == "!=":
+        return "!="
+    if operator == "<":
+        return ">"
+    if operator == ">":
+        return "<"
+    if operator == "<=":
+        return ">="
+    if operator == ">=":
+        return "<="
+    return None
+
+
+def _threshold_scalar(value):
+    """Return a projectable scalar literal, or ``None`` when unsupported."""
+
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float, str)):
+        if isinstance(value, float) and not _isfinite(value):
+            return None
+        return value
+    return None
+
+
+def _threshold_neighbor(value, direction):
+    """Return one typed boundary neighbor of a comparison literal."""
+
+    if isinstance(value, bool):
+        return not value
+    if isinstance(value, float):
+        return value + float(direction)
+    if isinstance(value, int):
+        return value + direction
+    if isinstance(value, str):
+        if direction > 0:
+            return value + "0"
+        if not value:
+            return None
+        return value[:-1]
+    return None
+
+
+def _threshold_satisfying(operator, value):
+    if operator == "==":
+        return value
+    if operator == "!=":
+        return _threshold_neighbor(value, 1)
+    if operator == ">":
+        return _threshold_neighbor(value, 1)
+    if operator == ">=":
+        return value
+    if operator == "<":
+        return _threshold_neighbor(value, -1)
+    if operator == "<=":
+        return value
+    return None
+
+
+def _threshold_failing(operator, value):
+    if operator == "==":
+        return None
+    if operator == "!=":
+        return value
+    if operator == ">":
+        return value
+    if operator == ">=":
+        return _threshold_neighbor(value, -1)
+    if operator == "<":
+        return value
+    if operator == "<=":
+        return _threshold_neighbor(value, 1)
+    return None
+
+
+def _condition_requirements(source):
+    """Parse one condition into strict ``(name, operator, literal)`` facts.
+
+    Only literal comparisons joined by ``and`` are recognized.  Calls,
+    attribute access, arithmetic, membership, negation, ``or``, variable-to-
+    variable comparisons, interpolation, and non-scalar literals fail closed:
+    the caller may not invent a store state for that condition.
+    """
+
+    if not isinstance(source, str) or not source.strip():
+        return None
+    text = source.strip()
+    if "[" in text or "]" in text or "{" in text or "}" in text:
+        return None
+    try:
+        tree = ast.parse(text, mode="eval")
+    except (SyntaxError, ValueError, MemoryError, RecursionError):
+        return None
+    result = []
+
+    def collect(node):
+        if isinstance(node, ast.BoolOp):
+            if not isinstance(node.op, ast.And):
+                return False
+            for value in node.values:
+                if not collect(value):
+                    return False
+            return True
+        if isinstance(node, ast.Compare):
+            left = node.left
+            for operator, comparator in zip(node.ops, node.comparators):
+                symbol = _threshold_operator(operator)
+                if symbol is None:
+                    return False
+                if isinstance(left, ast.Name) and isinstance(comparator, ast.Constant):
+                    name = left.id
+                    value = _threshold_scalar(comparator.value)
+                elif isinstance(left, ast.Constant) and isinstance(comparator, ast.Name):
+                    name = comparator.id
+                    value = _threshold_scalar(left.value)
+                    symbol = _threshold_flip(symbol)
+                else:
+                    return False
+                if value is None:
+                    return False
+                if symbol in (">", ">=", "<", "<=") and isinstance(value, bool):
+                    return False
+                result.append((name, symbol, value))
+                left = comparator
+            return True
+        # A bare store name is an exact boolean gate.
+        if isinstance(node, ast.Name):
+            result.append((node.id, "==", True))
+            return True
+        return False
+
+    if not collect(tree.body) or not result:
+        return None
+    return tuple(result[:_MAX_FUZZ_LITERALS_PER_CONDITION])
+
+
+def _image_condition_texts(image_name):
+    """Return the distinct layer condition sources of one image."""
+
+    if not image_name:
+        return ()
+    for image in _IMAGES:
+        if image.get("name") != image_name:
+            continue
+        result = []
+        seen = set()
+        for layer in image.get("layers", ()):
+            for condition in layer.get("conditions", ()):
+                source = condition.get("condition")
+                if not isinstance(source, str) or not source.strip():
+                    continue
+                text = source.strip()
+                if text in seen:
+                    continue
+                seen.add(text)
+                result.append(text)
+                if len(result) >= _MAX_FUZZ_CONDITIONS_PER_IMAGE:
+                    return tuple(result)
+        return tuple(result)
+    return ()
+
+
+def _threshold_add_value(values, seen, value):
+    if value is None:
+        return
+    if isinstance(value, float) and not _isfinite(value):
+        return
+    key = (type(value).__name__, repr(value))
+    if key in seen:
+        return
+    seen.add(key)
+    values.append(value)
+
+
+def _threshold_domains(conditions, variables):
+    """Return bounded, type-consistent values around each comparison."""
+
+    wanted = set(variables)
+    domains = {}
+    seen = {}
+    for condition in conditions:
+        for name, operator, value in condition:
+            if name not in wanted:
+                continue
+            values = domains.setdefault(name, [])
+            keys = seen.setdefault(name, set())
+            if len(values) >= _MAX_FUZZ_VALUES_PER_VARIABLE:
+                continue
+            _threshold_add_value(values, keys, value)
+            _threshold_add_value(values, keys, _threshold_satisfying(operator, value))
+            _threshold_add_value(values, keys, _threshold_failing(operator, value))
+    return {name: tuple(values) for name, values in domains.items()}
+
+
+def _threshold_arm_projection(requirements, variables):
+    """Return one typed projection that reaches a parsed condition arm."""
+
+    wanted = set(variables)
+    result = {}
+    for name, operator, value in requirements:
+        if name not in wanted:
+            continue
+        satisfying = _threshold_satisfying(operator, value)
+        if satisfying is None:
+            continue
+        if name not in result or operator == "==":
+            result[name] = satisfying
+    return result or None
+
+
+def _threshold_fuzz_variants(image_name, condition_names):
+    """Return bounded threshold deltas for one image and unsupported count."""
+
+    conditions = []
+    unsupported = []
+    for source in _image_condition_texts(image_name):
+        requirements = _condition_requirements(source)
+        if requirements is None:
+            unsupported.append(source)
+            continue
+        conditions.append(requirements)
+    if unsupported:
+        _diagnose(
+            "unsupported_threshold_condition:"
+            + image_name
+            + ":"
+            + _canonical_hash(sorted(unsupported))[:16]
+        )
+    domains = _threshold_domains(conditions, condition_names)
+    variants = []
+    seen = set()
+
+    def add(delta, kind):
+        if not delta:
+            return
+        key = _canonical_hash(delta)
+        if key in seen:
+            return
+        seen.add(key)
+        variants.append((kind, delta))
+
+    for requirements in conditions:
+        add(_threshold_arm_projection(requirements, condition_names), "arm")
+    for name in sorted(domains):
+        for value in domains[name]:
+            add({name: value}, "boundary")
+    if len(variants) > _MAX_FUZZ_PROJECTIONS_PER_IMAGE:
+        _diagnose("threshold_fuzz_budget_exceeded:" + image_name)
+    return tuple(variants[:_MAX_FUZZ_PROJECTIONS_PER_IMAGE]), len(unsupported)
+
+
 def _ast_if_entries(node):
     entries = getattr(node, "entries", None)
     if not isinstance(entries, (list, tuple)):
@@ -4136,16 +4414,82 @@ def _ast_show_specs():
     return specs, statement_states, statement_branches
 
 
+def _ast_candidate_record(
+    image_name,
+    attributes,
+    script_name,
+    line,
+    projection,
+    diagnostics,
+):
+    digest = _canonical_hash(
+        {
+            "compositor": "layeredimage",
+            "image_name": image_name,
+            "attributes": list(attributes),
+            "store_projection": projection,
+        }
+    )
+    return {
+        "candidate_id": digest,
+        "source": "{0}:{1}".format(script_name or "runtime-ast", line),
+        "compositor": (
+            "layeredimage" if image_name in _LAYERED_IMAGE_NAMES else "expression"
+        ),
+        "image_name": image_name,
+        "attributes": list(attributes),
+        "store_projection": projection,
+        "proof_id": None,
+        "proven": False,
+        "diagnostics": tuple(diagnostics),
+    }
+
+
+def _threshold_candidate_record(
+    image_name,
+    attributes,
+    script_name,
+    line,
+    base_state,
+    delta,
+    kind,
+    unsupported,
+):
+    """Build one fuzz proposal; the runtime still decides what it displays."""
+
+    projection = dict(base_state)
+    for name, value in delta.items():
+        if not isinstance(name, str) or not _IDENTIFIER.match(name):
+            continue
+        if value is None or not isinstance(value, (bool, int, float, str)):
+            continue
+        if isinstance(value, float) and not _isfinite(value):
+            continue
+        projection[name] = value
+    diagnostics = ["ast_harvested", "threshold_fuzz"]
+    diagnostics.append(
+        "threshold_fuzz_arm" if kind == "arm" else "threshold_fuzz_boundary"
+    )
+    if unsupported:
+        diagnostics.append("threshold_fuzz_unsupported")
+    return _ast_candidate_record(
+        image_name, attributes, script_name, line, projection, diagnostics
+    )
+
+
 def _ast_candidate_proposals():
     """Build runtime-validated candidates from concrete script states."""
 
-    if not _HARVEST_AST_USAGES:
+    if not _HARVEST_AST_USAGES or _MAX_CANDIDATES <= 0:
         return []
     _write_progress(18, detail="ast:candidates:enter")
     specs, statement_states, statement_branches = _ast_show_specs()
     _write_progress(20, detail="ast:candidates:harvested")
     seen = set()
     proposals = []
+    fuzz_by_image = {}
+    fuzz_seen = {}
+    variant_cache = {}
     for (
         (image_name, attributes, script_name, line, is_scene),
         statement_state,
@@ -4162,7 +4506,7 @@ def _ast_candidate_proposals():
                     + str(line)
                 )
             continue
-        condition_names = frozenset(_image_condition_names(image_name)[:16])
+        condition_names = tuple(_image_condition_names(image_name)[:16])
         # Assignment hints stay limited to variables the image itself reads.
         # Branch equalities are exact for this statement even when the variable
         # lives only in the enclosing script condition, so they are always part
@@ -4173,38 +4517,67 @@ def _ast_candidate_proposals():
             for name, value in statement_state.items()
             if name in condition_names or name in branch_state
         }
-        digest = _canonical_hash(
-            {
-                "compositor": "layeredimage",
-                "image_name": image_name,
-                "attributes": list(attributes),
-                "store_projection": projection,
-            }
-        )
-        if digest in seen:
-            continue
-        seen.add(digest)
-        source = "{0}:{1}".format(script_name or "runtime-ast", line)
         diagnostics = ["ast_harvested"]
         if branch_state:
             diagnostics.append("branch_projection:" + _canonical_hash(branch_state)[:16])
-        candidate = {
-            "candidate_id": digest,
-            "source": source,
-            "compositor": (
-                "layeredimage" if image_name in _LAYERED_IMAGE_NAMES else "expression"
-            ),
-            "image_name": image_name,
-            "attributes": list(attributes),
-            "store_projection": projection,
-            "proof_id": None,
-            "proven": False,
-            "diagnostics": tuple(diagnostics),
-        }
-        proposals.append(candidate)
-        if len(proposals) >= _MAX_CANDIDATES:
-            _write_progress(20, detail="ast:candidates:limit")
-            return proposals
+        candidate = _ast_candidate_record(
+            image_name, attributes, script_name, line, projection, diagnostics
+        )
+        digest = candidate["candidate_id"]
+        if digest not in seen:
+            seen.add(digest)
+            proposals.append(candidate)
+            if len(proposals) >= _MAX_CANDIDATES:
+                _write_progress(20, detail="ast:candidates:limit")
+                return proposals
+        if not condition_names:
+            continue
+        cache_key = (image_name, condition_names)
+        if cache_key not in variant_cache:
+            variant_cache[cache_key] = _threshold_fuzz_variants(
+                image_name, condition_names
+            )
+        variants, unsupported = variant_cache[cache_key]
+        image_fuzz = fuzz_by_image.setdefault(image_name, [])
+        image_digests = fuzz_seen.setdefault(image_name, set())
+        for kind, delta in variants:
+            if len(image_fuzz) >= _MAX_FUZZ_PROJECTIONS_PER_IMAGE:
+                break
+            fuzz = _threshold_candidate_record(
+                image_name,
+                attributes,
+                script_name,
+                line,
+                projection,
+                delta,
+                kind,
+                unsupported,
+            )
+            fuzz_digest = fuzz["candidate_id"]
+            if fuzz_digest in image_digests:
+                continue
+            image_digests.add(fuzz_digest)
+            image_fuzz.append(fuzz)
+    _write_progress(20, detail="ast:candidates:fuzz")
+    fuzz_images = sorted(
+        image_name for image_name, items in fuzz_by_image.items() if items
+    )
+    for index in range(
+        max((len(fuzz_by_image[name]) for name in fuzz_images), default=0)
+    ):
+        for image_name in fuzz_images:
+            items = fuzz_by_image[image_name]
+            if index >= len(items):
+                continue
+            candidate = items[index]
+            digest = candidate["candidate_id"]
+            if digest in seen:
+                continue
+            seen.add(digest)
+            proposals.append(candidate)
+            if len(proposals) >= _MAX_CANDIDATES:
+                _write_progress(20, detail="ast:candidates:limit")
+                return proposals
     _write_progress(20, detail="ast:candidates:complete")
     return proposals
 

@@ -124,6 +124,12 @@ workspaces. Inside the runtime:
   `PyCode.source` and forwarded as a store projection hint for variables the
   image's conditions read (runtime defaults and the real displayable resolution
   remain authoritative);
+- threshold conditions are parsed with a strict AST subset before proposing
+  store values: only literal comparisons joined by `and` produce typed domains
+  and adjacent boundary values, bounded by per-image and per-variable budgets;
+  unsupported expressions emit `unsupported_threshold_condition` and contribute
+  no guessed state, while the runtime still decides which layers actually
+  display;
 - usage replay resolves each candidate tag with
   `renpy.exports.default_layer(None, tag)` and shows it on that explicit layer,
   so custom-layer games bind to the layer Ren'Py would use while default games

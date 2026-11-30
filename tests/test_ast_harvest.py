@@ -77,6 +77,17 @@ def _if_node(entries: Sequence[tuple[str, Sequence[Any]]], *, line: int) -> Any:
     return node
 
 
+def _layered_image(name: str, *conditions: str) -> dict[str, Any]:
+    return {
+        "name": name,
+        "kind": "layeredimage",
+        "asset_paths": (),
+        "layers": [
+            {"conditions": [{"condition": item} for item in conditions]}
+        ],
+    }
+
+
 def load_probe(
     monkeypatch: pytest.MonkeyPatch,
     statements: Sequence[Any],
@@ -434,10 +445,12 @@ def test_candidate_projection_uses_only_preceding_relevant_assignments(
     probe["_LAYERED_IMAGE_NAMES"] = {"am"}
 
     candidates = probe["_ast_candidate_proposals"]()
+    projections = [dict(item["store_projection"]) for item in candidates]
 
-    assert len(candidates) == 1
     assert candidates[0]["source"] == "script.rpy:11"
     assert candidates[0]["store_projection"] == {"amberOutfit": 4.1}
+    assert {"amberOutfit": 4.1, "amberHair": 1} in projections
+    assert any("threshold_fuzz" in item["diagnostics"] for item in candidates)
 
 
 def test_false_literal_assignment_is_kept_as_a_projection_value(
@@ -459,9 +472,10 @@ def test_false_literal_assignment_is_kept_as_a_projection_value(
     probe["_LAYERED_IMAGE_NAMES"] = {"pe"}
 
     candidates = probe["_ast_candidate_proposals"]()
+    projections = [dict(item["store_projection"]) for item in candidates]
 
-    assert len(candidates) == 1
     assert candidates[0]["store_projection"] == {"penelopeTiara": False}
+    assert {"penelopeTiara": True} in projections
 
 
 def test_branch_equality_is_projected_even_for_an_unrelated_image_variable(
@@ -558,9 +572,141 @@ def test_branch_condition_uses_only_exact_equality(
     probe["_LAYERED_IMAGE_NAMES"] = {"tile1"}
 
     candidates = probe["_ast_candidate_proposals"]()
+    projections = [dict(item["store_projection"]) for item in candidates]
 
-    assert len(candidates) == 1
     assert candidates[0]["store_projection"] == {"randomPuzzle": 1}
+    assert {"randomPuzzle": 1, "tile1Status": 1} in projections
+    assert any(
+        item.startswith("branch_projection:") for item in candidates[0]["diagnostics"]
+    )
+
+
+def test_threshold_condition_proposes_boundary_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    show = _node(Show, line=4, imspec=(("room",), [], None))
+    probe = load_probe(monkeypatch, [show])
+    probe["_IMAGES"] = [_layered_image("room", "stage >= 23")]
+    probe["_LAYERED_IMAGE_NAMES"] = {"room"}
+
+    candidates = probe["_ast_candidate_proposals"]()
+    projections = [dict(item["store_projection"]) for item in candidates]
+
+    assert {"stage": 23} in projections
+    assert {"stage": 22} in projections
+    assert any(
+        "threshold_fuzz_arm" in item["diagnostics"] for item in candidates
+    )
+    assert any(
+        "threshold_fuzz_boundary" in item["diagnostics"] for item in candidates
+    )
+
+
+def test_chained_threshold_condition_proposes_both_bounds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    show = _node(Show, line=6, imspec=(("room",), [], None))
+    probe = load_probe(monkeypatch, [show])
+    probe["_IMAGES"] = [_layered_image("room", "17 <= stage <= 22")]
+    probe["_LAYERED_IMAGE_NAMES"] = {"room"}
+
+    projections = [
+        dict(item["store_projection"])
+        for item in probe["_ast_candidate_proposals"]()
+    ]
+
+    assert {"stage": 17} in projections
+    assert {"stage": 22} in projections
+
+
+def test_threshold_domains_are_typed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    requirements = probe["_condition_requirements"](
+        "mode <= 'night' and ready != True and stage <= 5"
+    )
+
+    assert requirements == (
+        ("mode", "<=", "night"),
+        ("ready", "!=", True),
+        ("stage", "<=", 5),
+    )
+    domains = probe["_threshold_domains"](
+        (requirements,), ("mode", "ready", "stage")
+    )
+
+    assert domains == {
+        "mode": ("night", "night0"),
+        "ready": (True, False),
+        "stage": (5, 6),
+    }
+
+
+def test_threshold_parser_rejects_unsupported_operators(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    expressions = (
+        "stage % 2 == 1",
+        "not stage",
+        "stage in (1, 2)",
+        "stage == other",
+        "stage >= 3 or ready",
+        "stage >= 3 + 1",
+        "stage >= '{mode}'",
+        "stage >= 'prefix[0]'",
+    )
+
+    for expression in expressions:
+        assert probe["_condition_requirements"](expression) is None
+
+
+def test_unsupported_threshold_expression_fails_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    show = _node(Show, line=9, imspec=(("room",), [], None))
+    probe = load_probe(monkeypatch, [show])
+    probe["_IMAGES"] = [
+        _layered_image("room", "stage_is_late(stage) or stage >= 3")
+    ]
+    probe["_LAYERED_IMAGE_NAMES"] = {"room"}
+
+    candidates = probe["_ast_candidate_proposals"]()
+
+    assert [dict(item["store_projection"]) for item in candidates] == [{}]
+    assert any(
+        item.startswith("unsupported_threshold_condition:room:")
+        for item in probe["_DIAGNOSTICS"]
+    )
+
+
+def test_threshold_fuzz_budgets_are_bounded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    show = _node(Show, line=12, imspec=(("room",), [], None))
+    probe = load_probe(monkeypatch, [show])
+    conditions = tuple(
+        f"stage{index} >= {index}" for index in range(12)
+    )
+    probe["_IMAGES"] = [_layered_image("room", *conditions)]
+    probe["_LAYERED_IMAGE_NAMES"] = {"room"}
+
+    candidates = probe["_ast_candidate_proposals"]()
+    fuzz = [
+        item for item in candidates if "threshold_fuzz" in item["diagnostics"]
+    ]
+
+    assert len(fuzz) <= probe["_MAX_FUZZ_PROJECTIONS_PER_IMAGE"]
+    assert any(
+        item == "threshold_fuzz_budget_exceeded:room"
+        for item in probe["_DIAGNOSTICS"]
+    )
+    requirements = probe["_condition_requirements"](
+        "stage >= 1 and stage <= 9 and stage != 4 and stage == 7"
+    )
+    domains = probe["_threshold_domains"]((requirements,), ("stage",))
+    assert len(domains["stage"]) <= probe["_MAX_FUZZ_VALUES_PER_VARIABLE"]
 
 
 def test_expression_displayable_unwraps_a_quoted_literal(
