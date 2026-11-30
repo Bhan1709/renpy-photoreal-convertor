@@ -888,6 +888,12 @@ class Composer:
                 "proof_mismatches",
             )
         }
+        raw_advisories = verification.get("advisories", ())
+        advisories = (
+            tuple(str(item) for item in raw_advisories)
+            if isinstance(raw_advisories, (list, tuple))
+            else ()
+        )
         return {
             "runtime": {
                 "version": manifest.runtime.version,
@@ -927,6 +933,7 @@ class Composer:
                 ))
             ),
             "diagnostics": tuple(manifest.diagnostics),
+            "advisories": advisories,
             "verification": dict(verification),
             "declaration_path": str(self.config.resolved_paths()["declaration_path"]),
             "declaration_sha256": _sha256_text(declaration),

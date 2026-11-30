@@ -271,6 +271,13 @@ def verify_game(config: GameConfig) -> VerificationResult:
         )
         for diagnostic in result.diagnostics:
             console.print(f"  - {diagnostic}")
+    if result.advisories:
+        warning(
+            f"Runtime manifest verification reported "
+            f"{counted(len(result.advisories), 'advisory')}."
+        )
+        for advisory in result.advisories:
+            console.print(f"  - {advisory}")
     return result
 
 
