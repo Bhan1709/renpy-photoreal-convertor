@@ -18,7 +18,7 @@ from PIL import Image
 
 from ..errors import RenderError
 from ..runtime_manifest.schema import RecipeLayer
-from .pygame_blend import composite_pygame
+from .pygame_blend import composite_pygame_at
 
 PREMULTIPLIED_TIER_VERSION = 3
 
@@ -120,14 +120,15 @@ def composite_host(
             )
 
     if proof_exact:
-        canvas = Image.new("RGBA", (width, height), (0, 0, 0, 0))
-        for layer, source in prepared:
-            x = _integer(layer.layer.pos[0], "recipe layer x")
-            y = _integer(layer.layer.pos[1], "recipe layer y")
-            region = canvas.crop((x, y, x + source.width, y + source.height))
-            merged = composite_pygame([source], size=region.size)
-            canvas.paste(merged, (x, y))
-        return canvas
+        sources = [source for _, source in prepared]
+        offsets = [
+            (
+                _integer(layer.layer.pos[0], "recipe layer x"),
+                _integer(layer.layer.pos[1], "recipe layer y"),
+            )
+            for layer, _ in prepared
+        ]
+        return composite_pygame_at(sources, offsets, size=(width, height))
 
     canvas_array = np.zeros((height, width, 4), dtype=np.float32)
     for layer, source in prepared:

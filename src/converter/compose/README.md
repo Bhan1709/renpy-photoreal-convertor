@@ -137,10 +137,18 @@ change which candidates are proven. Redirected logs still print the
 The router consumes only unique stacks and applies one deterministic policy,
 `capability`:
 
-- **Tier 1 (host):** NumPy/Pillow composites premultiplied/uint blending,
-  integer offsets, crop, alpha, and zoom into WebP. Work is distributed with
-  `ProcessPoolExecutor` using the configured worker count, and results are
-  cached by stack hash so repeated stacks are never rendered twice.
+- **Tier 1 (host):** NumPy/Pillow composites into WebP with integer offsets,
+  crop, alpha, and zoom. Stacks with no runtime proof use the configured
+  premultiplied blend policy; stacks bound to a proof use the bit-exact pygame
+  blit path so overlapping layers reproduce the runtime image. Work is
+  distributed with `ProcessPoolExecutor` using the configured worker count, and
+  results are cached by stack hash plus the host blend contract version so
+  repeated stacks are never rendered twice without reusing stale pixels.
+  Host-vs-proof comparison uses the canonical decoded form, which ignores RGB
+  hidden under fully transparent alpha; visible pixels and alpha must still
+  match exactly. The proof's pixel hash remains the authoritative binding.
+  Repeated source occurrences are preserved in the resolved stack because the
+  runtime accumulates alpha for every draw.
 - **Tier 2 (Ren'Py):** a targeted proof renderer handles only the capabilities
   the host compositor cannot faithfully reproduce: transforms/ATL, matrixcolor,
   movie, text, and Live2D. These jobs use the same worker pool and are cached by
@@ -213,8 +221,9 @@ flat outputs are not migrated in place; use the clean-only menu option or
 `compose --clean` before the next compose to regenerate the new layout.
 
 Failures and unsupported capabilities remain reported diagnostics. Tier 1
-output and cache entries are keyed by the normalized stack hash from phase 1;
-Tier 2 cache entries are keyed by the byte hash of the runtime proof. After a
+output and cache entries are keyed by the normalized stack hash from phase 1
+plus the host blend contract version; Tier 2 cache entries are keyed by the byte
+hash of the runtime proof. After a
 successful run, compose prunes proof files that the newly published manifest no
 longer references; referenced proofs and live scripts are never removed.
 

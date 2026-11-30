@@ -60,7 +60,9 @@ _CONTRACT_FILES = (
     "render/encoding.py",
     "render/guards.py",
     "render/hashes.py",
+    "render/host_compose.py",
     "render/pillow.py",
+    "render/pygame_blend.py",
     "render/renpy_renderer.py",
     "runtime_manifest/validate.py",
 )

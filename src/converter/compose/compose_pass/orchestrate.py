@@ -42,6 +42,7 @@ from ..render.encoding import WEBP_LOSSLESS_METHOD
 from ..render.guards import normalize_source_path
 from ..render.hashes import decoded_alpha_canonical_hash, decoded_pixel_hash
 from ..render.pillow import render_pillow
+from ..render.pygame_blend import BLEND_PIPELINE_VERSION
 from ..render.renpy_renderer import render_renpy, validate_runtime_proof
 from ..runtime_manifest.schema import CandidateRecord, RecipeRecord, RuntimeManifest
 from ..runtime_probe import PROBE_PROGRESS_TOTAL, ProbeRequest, run_probe
@@ -364,10 +365,12 @@ class Composer:
                 if isinstance(raw_output, str)
                 else None
             )
-            cache_file = paths["cache_dir"] / f"{recipe.stack_hash}{suffix}"
+            cache_file = _recipe_cache_path(recipe, paths["cache_dir"], suffix)
             output_exists = output is not None and output.is_file()
             cache_exists = (
-                self.config.render_cache_enabled and cache_file.is_file()
+                self.config.render_cache_enabled
+                and cache_file is not None
+                and cache_file.is_file()
             )
             if output_exists or cache_exists:
                 cached.append(recipe.stack_hash)
@@ -598,6 +601,37 @@ class Composer:
                         f"render_cache_write_failed:{cache_path.name}"
                     )
 
+        proof_pixel_hashes: dict[Path, str] = {}
+
+        def proof_pixels_match(
+            recipe: RecipeRecord, rendered_bytes: bytes, rendered_hash: str | None
+        ) -> bool:
+            """Compare visible pixels against the retained runtime proof.
+
+            An exact raw hash is already authoritative.  Otherwise, RGB under
+            fully transparent alpha is not visible and lossless WebP is free
+            to change it, so the canonical decoded form is the correct
+            comparison for a host composite against a runtime PNG proof.
+            """
+
+            if rendered_hash == recipe.pixel_hash:
+                return True
+            artifact = _renpy_proof_artifact(recipe, self.config)
+            if artifact is None:
+                return False
+            canonical = proof_pixel_hashes.get(artifact)
+            if canonical is None:
+                try:
+                    canonical = _alpha_canonical_hash_bytes(artifact.read_bytes())
+                except (OSError, ValueError, RenderError):
+                    return False
+                proof_pixel_hashes[artifact] = canonical
+            try:
+                rendered_canonical = _alpha_canonical_hash_bytes(rendered_bytes)
+            except (OSError, ValueError):
+                return False
+            return rendered_canonical == canonical
+
         for index, recipe in enumerate(manifest.recipes, start=1):
             out_bytes, out_hash, out_error = outcomes[index]
             is_condition_switch = (
@@ -613,14 +647,17 @@ class Composer:
                 if is_condition_switch:
                     bump("condition_switch_unresolved")
                 rendered.append(recipe)
-            elif recipe.pixel_hash is not None and out_hash != recipe.pixel_hash:
+            elif (
+                recipe.pixel_hash is not None
+                and not proof_pixels_match(recipe, out_bytes, out_hash)
+            ):
                 bump("proof_mismatches")
                 if not is_condition_switch:
                     bump("unresolved")
                     fail(
                         recipe,
-                        f"rendered pixel proof {out_hash} != manifest proof "
-                        f"{recipe.pixel_hash}",
+                        "rendered visible pixels do not match the retained "
+                        f"runtime proof {recipe.pixel_hash}",
                     )
                 else:
                     # Validation evidence: the host composite disagreed with
@@ -709,7 +746,14 @@ class Composer:
                         bump("condition_switch_unresolved")
                     fail(recipe, str(exc))
                 else:
-                    rendered.append(replace(recipe, pixel_hash=out_hash))
+                    # Keep the runtime proof as the authoritative pixel binding.
+                    # A proof-backed host raster can differ from it only in RGB
+                    # hidden under alpha 0, which is intentionally not compared.
+                    rendered.append(
+                        recipe
+                        if recipe.pixel_hash is not None
+                        else replace(recipe, pixel_hash=out_hash)
+                    )
             advance(index)
 
         render_outcomes["condition_switch_validated_stacks"] = tuple(
@@ -1041,9 +1085,11 @@ def _recipe_cache_path(
 ) -> Path | None:
     """Return the content-addressed cache path for one rendered recipe.
 
-    Tier 1 keys on the resolved stack hash; Tier 2 keys on the byte hash of
-    the runtime proof.  Keeping the namespaces separate prevents a Pascal
-    stack hash from colliding with a Tier 2 proof hash.
+    Tier 1 keys on the resolved stack hash plus the host blend contract
+    version; Tier 2 keys on the byte hash of the runtime proof.  A compositor
+    change must not reuse pixels rendered by the previous arithmetic, even
+    when the resolved stack hash is unchanged.  Keeping the namespaces
+    separate prevents a stack hash from colliding with a Tier 2 proof hash.
     """
 
     if recipe.renderer == "renpy":
@@ -1052,7 +1098,10 @@ def _recipe_cache_path(
             return cache_dir / "renpy" / f"{digest}{suffix}"
         return None
     if _is_digest(recipe.stack_hash):
-        return cache_dir / f"{recipe.stack_hash}{suffix}"
+        return (
+            cache_dir
+            / f"{recipe.stack_hash}-blend{BLEND_PIPELINE_VERSION}{suffix}"
+        )
     return None
 
 
