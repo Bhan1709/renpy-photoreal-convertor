@@ -4231,6 +4231,15 @@ def _candidate_source_location(source):
     return script, line
 
 
+def _candidate_layer(name):
+    """Return the layer Ren'Py assigns to a candidate's image tag."""
+
+    tag = _safe_text(name[0]) if name else ""
+    if not tag:
+        return "master"
+    return _safe_text(renpy.exports.default_layer(None, tag)) or "master"
+
+
 def _simulate_usages():
     targets = _PROOF_CANDIDATES[:_MAX_USAGES]
     total_targets = max(1, len(targets))
@@ -4267,12 +4276,13 @@ def _simulate_usages():
                 if displayable is None:
                     _diagnose("usage_image_unavailable")
                     continue
-                renpy.exports.scene("master")
                 name = _name_tuple(resolved_name)
+                layer = _candidate_layer(name)
                 attributes = tuple(
                     str(item) for item in _to_list(candidate.get("attributes", ()))
                 )
-                renpy.config.show(name=name + attributes, layer=None)
+                renpy.exports.scene(layer)
+                renpy.config.show(name=name + attributes, layer=layer)
                 # A game may wrap ``renpy.exports.hide`` and expect the
                 # string form of the name, so the name is handed over the
                 # way the runtime's own statement hands it over.

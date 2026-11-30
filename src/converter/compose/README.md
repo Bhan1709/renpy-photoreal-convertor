@@ -112,6 +112,10 @@ privileges do not copy the whole game. Inside the runtime:
   `PyCode.source` and forwarded as a store projection hint for variables the
   image's conditions read (runtime defaults and the real displayable resolution
   remain authoritative);
+- usage replay resolves each candidate tag with
+  `renpy.exports.default_layer(None, tag)` and shows it on that explicit layer,
+  so custom-layer games bind to the layer Ren'Py would use while default games
+  stay on `master`;
 - stacks are keyed by the hash of `(canvas_size, normalized layer stack)`
   before any renderer is invoked.
 
