@@ -39,6 +39,8 @@ DEFAULT_PROBE: Mapping[str, object] = MappingProxyType(
         "max_usages": 20000,
         "max_candidates": 512,
         "max_output_bytes": 64 * 1024 * 1024,
+        "script_play_audit": False,
+        "script_play_audit_max_statements": 64,
         "workspace_root": None,
     }
 )

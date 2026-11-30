@@ -206,6 +206,8 @@ class GameConfig:
     probe_max_usages: int = 20000
     probe_max_candidates: int = 512
     probe_max_output_bytes: int = 64 * 1024 * 1024
+    probe_script_play_audit: bool = False
+    probe_script_play_audit_max_statements: int = 64
     probe_workspace_root: Path | None = None
     determinism_profiles: Mapping[str, Mapping[str, JsonValue]] = field(
         default_factory=dict
@@ -269,6 +271,10 @@ class GameConfig:
             raise ConfigError("'probe_max_candidates' cannot be negative")
         if self.probe_max_output_bytes < 0:
             raise ConfigError("'probe_max_output_bytes' cannot be negative")
+        if self.probe_script_play_audit_max_statements < 0:
+            raise ConfigError(
+                "'probe_script_play_audit_max_statements' cannot be negative"
+            )
         if self.render_workers < 1:
             raise ConfigError("'render_workers' must be at least 1")
 
@@ -327,6 +333,10 @@ class GameConfig:
                 "max_usages": self.probe_max_usages,
                 "max_candidates": self.probe_max_candidates,
                 "max_output_bytes": self.probe_max_output_bytes,
+                "script_play_audit": self.probe_script_play_audit,
+                "script_play_audit_max_statements": (
+                    self.probe_script_play_audit_max_statements
+                ),
                 "workspace_root": (
                     None
                     if self.probe_workspace_root is None
@@ -422,6 +432,16 @@ def load_config(config_path: str | Path) -> GameConfig:
     workspace = _optional_path(probe, "workspace_root")
     if workspace is not None:
         workspace.mkdir(parents=True, exist_ok=True)
+    script_play_audit = (
+        _bool(probe, "script_play_audit")
+        if "script_play_audit" in probe
+        else False
+    )
+    script_play_audit_max_statements = (
+        _int(probe, "script_play_audit_max_statements")
+        if "script_play_audit_max_statements" in probe
+        else 64
+    )
 
     return GameConfig(
         name=_required_str(data, "source_game"),
@@ -440,6 +460,8 @@ def load_config(config_path: str | Path) -> GameConfig:
         probe_max_usages=_int(probe, "max_usages"),
         probe_max_candidates=_int(probe, "max_candidates"),
         probe_max_output_bytes=_int(probe, "max_output_bytes"),
+        probe_script_play_audit=script_play_audit,
+        probe_script_play_audit_max_statements=script_play_audit_max_statements,
         probe_workspace_root=workspace,
         determinism_profiles=determinism_profiles,
         active_determinism_profile=_required_str(
