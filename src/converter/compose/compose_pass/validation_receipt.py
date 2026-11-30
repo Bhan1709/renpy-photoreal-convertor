@@ -148,10 +148,11 @@ def _asset_hashes(config: GameConfig) -> dict[str, str]:
                 relative = path.relative_to(game_root).as_posix()
             except ValueError:
                 continue
-            resolved = _resolve_asset(game_root, relative)
-            result[relative] = (
-                memoized_sha256_file(resolved) if resolved is not None else "missing"
-            )
+            relative = relative.removeprefix("archive/")
+            preferred = _resolve_asset(game_root, relative)
+            if preferred is None or path != preferred:
+                continue
+            result[relative] = memoized_sha256_file(preferred)
     return result
 
 
@@ -190,40 +191,79 @@ def _digest(payload: Mapping[str, JsonValue]) -> str:
     )
 
 
-def probe_inputs_fingerprint(config: GameConfig) -> str:
-    """Return the canonical validation-receipt fingerprint for this game.
-
-    The value binds all probe-validity inputs from the compose plan and the
-    current asset bytes.  It is intentionally independent of validation mode
-    so an accepted ``validate`` receipt can be consumed by ``optimized`` mode.
-    """
+def _probe_validity_payload(config: GameConfig) -> dict[str, JsonValue]:
+    """Return every probe-validity input except mutable asset bytes."""
 
     determinism = thaw_json(dict(config.determinism))
     determinism_digest = json_payload_digest(
         cast(dict[str, Any], determinism)
     )
-    return _digest(
-        {
-            "active_script_set": tuple(config.active_script_set),
-            "script_hashes": _script_hashes(config),
-            "runtime_hashes": _runtime_hashes(config),
-            "asset_hashes": _asset_hashes(config),
-            "determinism_profile": config.active_determinism_profile,
-            "determinism": determinism_digest,
-            "renderer_policy": config.renderer_policy,
-            "strict_proofs": config.strict_proofs,
-            "output_format": config.output_format,
-            "blend_policy": config.blend_policy,
-            "scope": _scope_payload(config),
-            "character_map": character_map_payload(),
-            "budgets": _budget_payload(config),
-            "store_defaults": collect_store_defaults(
-                config.active_script_set, config.game_root
-            ),
-            "harvest_ast_usages": True,
-            "contract_code": _contract_hashes(),
-        }
-    )
+    return {
+        "active_script_set": tuple(config.active_script_set),
+        "script_hashes": _script_hashes(config),
+        "runtime_hashes": _runtime_hashes(config),
+        "determinism_profile": config.active_determinism_profile,
+        "determinism": determinism_digest,
+        "renderer_policy": config.renderer_policy,
+        "strict_proofs": config.strict_proofs,
+        "output_format": config.output_format,
+        "blend_policy": config.blend_policy,
+        "scope": _scope_payload(config),
+        "character_map": character_map_payload(),
+        "budgets": _budget_payload(config),
+        "store_defaults": collect_store_defaults(
+            config.active_script_set, config.game_root
+        ),
+        "harvest_ast_usages": True,
+        "contract_code": _contract_hashes(),
+    }
+
+
+def _asset_inputs_payload(config: GameConfig) -> dict[str, JsonValue]:
+    """Return the mutable asset inputs separately from probe validity."""
+
+    return {"asset_hashes": _asset_hashes(config)}
+
+
+def probe_validity_fingerprint(config: GameConfig) -> str:
+    """Return the fingerprint of inputs that make a probe result reusable."""
+
+    return _digest(_probe_validity_payload(config))
+
+
+def asset_inputs_fingerprint(config: GameConfig) -> str:
+    """Return the fingerprint of the current mutable source assets."""
+
+    return _digest(_asset_inputs_payload(config))
+
+
+def manifest_probe_inputs(config: GameConfig) -> dict[str, JsonValue]:
+    """Return the additive manifest contract that drives incremental reuse."""
+
+    return {
+        "fingerprint": probe_validity_fingerprint(config),
+        "assets_fingerprint": asset_inputs_fingerprint(config),
+    }
+
+
+def probe_inputs_fingerprint_from_contract(
+    probe_inputs: Mapping[str, JsonValue],
+) -> str:
+    """Return the receipt fingerprint for an already computed contract."""
+
+    return _digest(dict(probe_inputs))
+
+
+def probe_inputs_fingerprint(config: GameConfig) -> str:
+    """Return the canonical validation-receipt fingerprint for this game.
+
+    The receipt binds both probe validity and current asset bytes, so a changed
+    source asset invalidates evidence.  It is intentionally independent of
+    validation mode so an accepted ``validate`` receipt can be consumed by
+    ``optimized`` mode.
+    """
+
+    return probe_inputs_fingerprint_from_contract(manifest_probe_inputs(config))
 
 
 def _count(value: object) -> int:
@@ -362,8 +402,12 @@ def previous_validation_receipt(
 
 __all__ = [
     "VALIDATION_RECEIPT_KEYS",
+    "asset_inputs_fingerprint",
     "build_validation_receipt",
+    "manifest_probe_inputs",
     "previous_validation_receipt",
     "probe_inputs_fingerprint",
+    "probe_inputs_fingerprint_from_contract",
+    "probe_validity_fingerprint",
     "receipt_is_current",
 ]

@@ -494,6 +494,19 @@ def _enrich_manifest(
     if _thawed_mapping(manifest.determinism, "probe determinism") != expected_determinism:
         raise RuntimeProbeError("probe determinism context differs from the request")
 
+    if request.probe_inputs:
+        expected_probe_inputs = _thawed_mapping(
+            request.probe_inputs, "request probe inputs"
+        )
+        if (
+            _thawed_mapping(manifest.probe_inputs, "probe inputs")
+            != expected_probe_inputs
+        ):
+            raise RuntimeProbeError("probe inputs differ from the request")
+        probe_inputs = expected_probe_inputs
+    else:
+        probe_inputs = _thawed_mapping(manifest.probe_inputs, "probe inputs")
+
     runtime_guards = _thawed_mapping(manifest.guards, "probe guards")
     request_guards = _thawed_mapping(request.guards, "request guards")
     conflicts = sorted(set(runtime_guards) & set(request_guards))
@@ -516,6 +529,7 @@ def _enrich_manifest(
 
     return replace(
         manifest,
+        probe_inputs=probe_inputs,
         runtime=replace(
             manifest.runtime,
             executable=str(request.python_executable or manifest.runtime.executable),

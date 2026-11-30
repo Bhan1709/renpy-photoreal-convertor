@@ -1299,6 +1299,7 @@ class SpeakerObservationRecord:
 class RuntimeManifest:
     runtime: RuntimeInfo
     game: GameInfo
+    probe_inputs: Mapping[str, JsonValue]
     determinism: Mapping[str, JsonValue]
     guards: Mapping[str, JsonValue]
     images: tuple[ImageDefinition, ...]
@@ -1320,6 +1321,9 @@ class RuntimeManifest:
         return cls(
             runtime=RuntimeInfo.from_dict(raw.get("runtime")),
             game=GameInfo.from_dict(raw.get("game")),
+            probe_inputs=_freeze_json_mapping(
+                raw.get("probe_inputs", {}), "manifest probe inputs"
+            ),
             determinism=_freeze_json_mapping(
                 raw.get("determinism"), "manifest determinism"
             ),
@@ -1372,6 +1376,7 @@ class RuntimeManifest:
         return {
             "runtime": self.runtime.to_dict(),
             "game": self.game.to_dict(),
+            "probe_inputs": dict(self.probe_inputs),
             "determinism": dict(self.determinism),
             "guards": dict(self.guards),
             "images": tuple(image.to_dict() for image in self.images),

@@ -903,6 +903,27 @@ def test_current_receipt_is_preserved_in_the_probe_manifest(
     assert receipt["validated_stack_hashes"] == [stack_hash]
 
 
+def test_probe_inputs_are_echoed_into_the_probe_manifest(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    renpy = probe["renpy"]
+    renpy.version = "8.3"
+    renpy.display = types.SimpleNamespace(
+        draw=types.SimpleNamespace(info={"renderer": "sw"})
+    )
+    renpy.store = types.SimpleNamespace()
+    contract = {
+        "fingerprint": "ab" * 32,
+        "assets_fingerprint": "cd" * 32,
+    }
+    probe["_PROBE_INPUTS"] = dict(contract)
+
+    payload = probe["_build_manifest"]()
+
+    assert payload["probe_inputs"] == contract
+
+
 def test_validation_mode_is_bound_into_the_probe_manifest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

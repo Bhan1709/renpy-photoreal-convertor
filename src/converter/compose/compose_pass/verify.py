@@ -15,7 +15,11 @@ from ..render.guards import normalize_source_path
 from ..render.hashes import memoized_sha256_file, sha256_bytes
 from ..runtime_manifest.schema import RecipeRecord, RuntimeManifest, canonical_hash
 from ..runtime_manifest.validate import validate_runtime_manifest
-from .validation_receipt import probe_inputs_fingerprint, receipt_is_current
+from .validation_receipt import (
+    manifest_probe_inputs,
+    probe_inputs_fingerprint_from_contract,
+    receipt_is_current,
+)
 
 
 def _resolve_asset(root: Path, relative: str) -> Path | None:
@@ -55,6 +59,7 @@ def verify_runtime_manifest(
     manifest: RuntimeManifest,
     config: GameConfig,
     *,
+    expected_probe_inputs: Mapping[str, JsonValue] | None = None,
     raise_on_error: bool = False,
 ) -> VerificationResult:
     """Verify source bindings, proofs, hashes, and declaration constraints."""
@@ -80,6 +85,22 @@ def verify_runtime_manifest(
             f"extra={sorted(manifest_scripts - active)!r}"
         )
     checks["active_script_set"] = active == manifest_scripts
+
+    contract = (
+        manifest_probe_inputs(config)
+        if expected_probe_inputs is None
+        else dict(expected_probe_inputs)
+    )
+    actual_probe_inputs = dict(manifest.probe_inputs)
+    checks["probe_inputs"] = actual_probe_inputs == contract
+    if not checks["probe_inputs"]:
+        diagnostics.append(
+            "manifest probe inputs are stale: "
+            f"fingerprint={actual_probe_inputs.get('fingerprint')!r} "
+            f"expected={contract['fingerprint']!r} "
+            f"assets_fingerprint={actual_probe_inputs.get('assets_fingerprint')!r} "
+            f"expected={contract['assets_fingerprint']!r}"
+        )
 
     script_mismatches: list[str] = []
     for relative in sorted(active):
@@ -273,7 +294,9 @@ def verify_runtime_manifest(
     receipt = manifest.guards.get("condition_switch_validation")
     if isinstance(receipt, Mapping):
         accepted = receipt.get("accepted") is True
-        current = receipt_is_current(receipt, probe_inputs_fingerprint(config))
+        current = receipt_is_current(
+            receipt, probe_inputs_fingerprint_from_contract(contract)
+        )
         checks["validation_receipt"] = not accepted or current
         if accepted and not current:
             diagnostics.append(
