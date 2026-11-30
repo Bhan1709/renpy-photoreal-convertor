@@ -51,7 +51,7 @@ from converter.compose.errors import (
     ResolutionError,
     RuntimeProbeError,
 )
-from converter.compose.reachability import generate_candidates
+from converter.compose.reachability import generate_candidates, layer_reuse_report
 from converter.compose.recipes import (
     build_recipe_records,
     declaration_name_for,
@@ -1484,6 +1484,91 @@ def test_compose_report_is_versionless(
     assert report["validation"]["validation_mode"] == "validate"
     assert report["condition_switch_validation"]["accepted"] is False
     assert report["condition_switch_validation"]["mismatches"] == 0
+
+
+def test_compose_report_records_manifest_derived_restyle_ratio(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    report = Composer(runtime_config)._build_report(runtime_manifest, {})
+
+    assert report["restyle"] == {
+        "states": 1,
+        "states_with_sources": 1,
+        "unique_layer_sources": 1,
+        "multiplier": 1.0,
+        "advisories": (),
+    }
+
+
+def test_restyle_report_normalizes_sources_and_includes_unproven_states(
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    candidate = runtime_manifest.candidates[0]
+    proof = runtime_manifest.proofs[0]
+    unproven = replace(
+        candidate,
+        candidate_id="candidate-2",
+        proof_id="proof-2",
+        proven=False,
+    )
+    uncovered = replace(candidate, candidate_id="candidate-3")
+    manifest = replace(
+        runtime_manifest,
+        candidates=(candidate, unproven, uncovered),
+        proofs=(
+            replace(
+                proof,
+                selected_sources=(
+                    "chars/base.png",
+                    "chars//body.png",
+                    "game/chars/base.png",
+                    "",
+                    "../outside.png",
+                ),
+            ),
+            replace(
+                proof,
+                proof_id="proof-2",
+                candidate_id="candidate-2",
+                selected_sources=("chars\\body.png",),
+            ),
+            replace(
+                proof,
+                proof_id="orphan",
+                candidate_id="missing",
+                selected_sources=("chars/orphan.png",),
+            ),
+        ),
+    )
+
+    assert layer_reuse_report(manifest) == {
+        "states": 3,
+        "states_with_sources": 2,
+        "unique_layer_sources": 2,
+        "multiplier": 1.5,
+        "advisories": ("restyle_multiplier_partial:2/3",),
+    }
+
+
+def test_compose_report_handles_unavailable_restyle_ratio(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    manifest = replace(runtime_manifest, proofs=())
+    verification = {"advisories": ("verification only",)}
+
+    report = Composer(runtime_config)._build_report(manifest, verification)
+
+    assert report["restyle"] == {
+        "states": 1,
+        "states_with_sources": 0,
+        "unique_layer_sources": 0,
+        "multiplier": None,
+        "advisories": ("restyle_multiplier_unavailable:no_layer_sources",),
+    }
+    assert report["advisories"] == ("verification only",)
+    assert report["verification"]["advisories"] == ("verification only",)
 
 
 def test_compose_report_records_verification_advisories(
