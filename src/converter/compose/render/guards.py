@@ -44,13 +44,17 @@ def evaluate_guards(
     hash_keys: AbstractSet[str] | None = None,
     proof_pixel_ids: AbstractSet[str] | None = None,
     proofs_by_id: Mapping[str, ProofRecord] | None = None,
+    validated_stacks: AbstractSet[str] | None = None,
 ) -> Mapping[str, JsonValue]:
     """Evaluate all renderer gates for one recipe against the manifest.
 
     ``hash_keys``, ``proof_pixel_ids``, and ``proofs_by_id`` are optional
     precomputed projections of the manifest.  Recipe building has thousands of
     stack groups, so it normalizes those projections once and passes them to
-    every guard call.
+    every guard call.  ``validated_stacks`` contains stack hashes covered by a
+    current accepted validation receipt; optimized runs use it as proof that a
+    resolved ``ConditionSwitch`` stack was host-verified in an earlier validate
+    run.
     """
 
     reasons = list(recipe.diagnostics)
@@ -167,10 +171,24 @@ def evaluate_guards(
     else:
         has_proof_pixels = bool(proof_ids & proof_pixel_ids)
     pixel_proven = recipe.pixel_hash is not None or has_proof_pixels
+    receipt_validated = (
+        validated_stacks is not None
+        and condition_switch_resolved
+        and bool(recipe.stack_hash)
+        and recipe.stack_hash in validated_stacks
+        and recipe.pixel_hash is None
+    )
+    if receipt_validated:
+        reasons.append(
+            f"recipe {recipe.recipe_id} is covered by an accepted validation receipt"
+        )
     # Under the capability policy a host-composable stack is proven by the
     # runtime-resolved stack plus validated source hashes; the host renders
     # its own pixels, so the probe skips the expensive runtime pixel proof.
-    host_pixel_proven = pixel_proven or (
+    # A resolved ConditionSwitch has no standalone host-capable shortcut, so
+    # its skipped proof is trusted only when the receipt covers this exact
+    # content hash.
+    host_pixel_proven = pixel_proven or receipt_validated or (
         policy == "capability"
         and host_capable
         and not condition_switch_resolved
@@ -276,6 +294,7 @@ def evaluate_guards(
         "host_capable": host_capable,
         "placement_valid": placement_valid,
         "condition_switch_resolved": condition_switch_resolved,
+        "condition_switch_receipt_validated": receipt_validated,
         "reasons": tuple(reasons),
         "renderer": renderer,
         "source_hashes_valid": source_hashes_valid,

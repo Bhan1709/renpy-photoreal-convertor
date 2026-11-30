@@ -53,9 +53,9 @@
   "active_determinism_profile": "default",
   "render": {
     "policy": "capability",
-    "validation_mode": "validate",
+    "validation_mode": "optimized",
     "cache_enabled": true,
-    "workers": 4,
+    "workers": 8,
     "output_format": "webp",
     "blend_policy": "premultiplied",
     "strict_proofs": true,
