@@ -49,7 +49,9 @@ sizes, `Show`/`Scene` usage combinations, sliced condition dependencies, stack
 hashes, routing decisions, diagnostics, and stats. Verification recomputes both
 probe-input fingerprints when called independently; a compose run computes them
 once at run start and threads that contract through probe, receipt, and
-verification. Drift fails closed. Tier 2 proofs also carry
+verification. Drift fails closed; active script set drift itself is reported as
+an advisory in verification and the compose report, while script byte drift and
+stale probe contracts remain fatal diagnostics. Tier 2 proofs also carry
 `proof_sha256`, the byte hash of the runtime PNG, so recipe construction and
 caching do not have to read the artifact again. `stats.timings_ms` carries both
 host and in-runtime stage laps for staging, Ren'Py boot, graph extraction,

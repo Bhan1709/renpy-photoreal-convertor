@@ -45,6 +45,7 @@ class VerificationResult:
     ok: bool
     diagnostics: tuple[str, ...]
     checks: Mapping[str, JsonValue]
+    advisories: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, JsonValue]:
         """Return a report-friendly representation."""
@@ -52,6 +53,7 @@ class VerificationResult:
             "ok": self.ok,
             "diagnostics": tuple(self.diagnostics),
             "checks": dict(self.checks),
+            "advisories": tuple(self.advisories),
         }
 
 
@@ -62,8 +64,12 @@ def verify_runtime_manifest(
     expected_probe_inputs: Mapping[str, JsonValue] | None = None,
     raise_on_error: bool = False,
 ) -> VerificationResult:
-    """Verify source bindings, proofs, hashes, and declaration constraints."""
+    """Verify source bindings, proofs, hashes, and declaration constraints.
+
+    Non-fatal drift is reported in ``advisories`` and does not affect ``ok``.
+    """
     diagnostics: list[str] = []
+    advisories: list[str] = []
     checks: dict[str, JsonValue] = {}
     recipes_by_id: dict[str, RecipeRecord] = {}
     for recipe in manifest.recipes:
@@ -79,7 +85,7 @@ def verify_runtime_manifest(
     active = set(config.active_script_set)
     manifest_scripts = set(manifest.game.active_script_set)
     if active != manifest_scripts:
-        diagnostics.append(
+        advisories.append(
             "active script set differs from configuration: "
             f"missing={sorted(active - manifest_scripts)!r} "
             f"extra={sorted(manifest_scripts - active)!r}"
@@ -366,6 +372,7 @@ def verify_runtime_manifest(
         ok=ok,
         diagnostics=tuple(diagnostics),
         checks=cast(dict[str, JsonValue], checks),
+        advisories=tuple(advisories),
     )
     if raise_on_error and not ok:
         raise VerificationError(

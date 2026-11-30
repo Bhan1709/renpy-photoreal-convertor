@@ -1372,6 +1372,24 @@ def test_compose_report_is_versionless(
     assert report["condition_switch_validation"]["mismatches"] == 0
 
 
+def test_compose_report_records_verification_advisories(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    advisories = ("active script set differs from configuration: extra=[]",)
+    verification = {
+        "ok": True,
+        "diagnostics": (),
+        "checks": {"active_script_set": False},
+        "advisories": advisories,
+    }
+
+    report = Composer(runtime_config)._build_report(runtime_manifest, verification)
+
+    assert report["advisories"] == advisories
+    assert report["verification"]["advisories"] == advisories
+
+
 def test_compose_report_records_four_way_validation_outcomes(
     runtime_config: GameConfig,
     runtime_manifest: RuntimeManifest,
@@ -1894,6 +1912,30 @@ def test_verification_rehashes_a_changed_source_after_memoization(
         )
     finally:
         reset_file_hash_cache()
+
+
+def test_verification_reports_active_script_set_drift_as_advisory(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    manifest = replace(
+        runtime_manifest,
+        game=replace(runtime_manifest.game, active_script_set=("game/script.rpy",)),
+    )
+
+    result = verify_runtime_manifest(manifest, runtime_config)
+
+    assert result.ok
+    assert result.diagnostics == ()
+    assert result.checks["active_script_set"] is False
+    assert any(
+        "active script set differs from configuration" in item
+        for item in result.advisories
+    )
+    assert "advisories" in result.to_dict()
+    assert verify_runtime_manifest(
+        manifest, runtime_config, raise_on_error=True
+    ).ok
 
 
 def test_verification_rejects_a_validation_mode_mismatch(
