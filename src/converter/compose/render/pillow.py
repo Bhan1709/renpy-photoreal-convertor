@@ -154,8 +154,15 @@ def render_pillow(
             ) from exc
         host_layers.append(HostLayer(image=decoded, layer=layer))
 
+    # A recipe bound to a runtime proof must reproduce that proof's pygame
+    # blit arithmetic.  The float premultiplied path is only for stacks that
+    # have no proof to match; using it for a proven stack changes visible
+    # pixels where layers overlap and forces a needless Tier 2 fallback.
+    effective_policy = (
+        "proof_exact" if recipe.pixel_hash is not None else blend_policy
+    )
     composed = composite_host(
-        host_layers, recipe.size, blend_policy=blend_policy
+        host_layers, recipe.size, blend_policy=effective_policy
     )
     buffer = BytesIO()
     if fmt == "webp":

@@ -21,7 +21,11 @@ from .premultiplied import (
     from_premultiplied,
     to_premultiplied,
 )
-from .pygame_blend import BLEND_PIPELINE_VERSION, composite_pygame
+from .pygame_blend import (
+    BLEND_PIPELINE_VERSION,
+    composite_pygame,
+    composite_pygame_at,
+)
 from .renpy_renderer import render_renpy, validate_runtime_proof
 
 
@@ -47,6 +51,7 @@ __all__ = [
     "PREMULTIPLIED_PIPELINE_VERSION",
     "composite_premultiplied",
     "composite_pygame",
+    "composite_pygame_at",
     "decoded_alpha_canonical_hash",
     "decoded_pixel_hash",
     "evaluate_guards",

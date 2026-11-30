@@ -640,6 +640,38 @@ def test_only_condition_switch_shaped_wrappers_are_resolved(
     assert unresolved_stack["condition_switch_resolved"] == 0
 
 
+def test_resolved_stack_retains_repeated_source_layers(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+
+    class Image:
+        def __init__(self, path: str) -> None:
+            self.filename = path
+
+        def get_placement(self) -> tuple[object, ...]:
+            return (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False)
+
+    class Stack:
+        def __init__(self, children: Sequence[object]) -> None:
+            self.children = children
+
+    stack, supported = probe["_resolved_layer_stack"](
+        Stack(
+            (
+                Image("chars/eileen/happy.png"),
+                Image("chars/eileen/happy.png"),
+            )
+        )
+    )
+
+    assert supported is True
+    assert [layer["path"] for layer in stack["layers"]] == [
+        "chars/eileen/happy.png",
+        "chars/eileen/happy.png",
+    ]
+
+
 def test_condition_switch_is_transparent_inside_a_static_ancestor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

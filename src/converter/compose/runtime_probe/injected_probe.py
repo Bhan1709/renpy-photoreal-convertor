@@ -1223,6 +1223,8 @@ def _resolved_layer_stack(displayable, canvas=None):
     their geometry, placement, and blend flags are recorded.  A
     ``ConditionSwitch``-shaped wrapper is resolved through the runtime under
     the active store projection; other dynamic displayables stay unsupported.
+    Every occurrence of a source is retained, because Ren'Py draws repeated
+    layers repeatedly and their alpha accumulates on the proof surface.
     """
 
     stack = {
@@ -1236,75 +1238,82 @@ def _resolved_layer_stack(displayable, canvas=None):
     }
     supported = True
     placement_valid = True
-    seen = set()
-    seen_sources = set()
+    active = set()
 
     def walk(node, props, depth):
         nonlocal placement_valid
         nonlocal_supported = True
         if depth > MAX_DEPTH or node is None:
             return True
-        if node is None or isinstance(node, (bool, int, float, bytes)):
+        if isinstance(node, (bool, int, float, bytes)):
             return True
         marker = id(node)
-        if marker in seen:
+        if marker in active:
             return True
-        seen.add(marker)
-        current = _stack_properties(node, props)
-        placement = _placement_values(node, current)
-        current["placement"] = _safe(placement)
-        if not _placement_is_host_exact(placement):
-            placement_valid = False
-            nonlocal_supported = False
-            if len(stack["placement_invalid"]) < 8:
-                stack["placement_invalid"].append(
+        active.add(marker)
+        try:
+            current = _stack_properties(node, props)
+            placement = _placement_values(node, current)
+            current["placement"] = _safe(placement)
+            if not _placement_is_host_exact(placement):
+                placement_valid = False
+                nonlocal_supported = False
+                if len(stack["placement_invalid"]) < 8:
+                    stack["placement_invalid"].append(
+                        {
+                            "class": _class_name(node),
+                            "placement": _safe(placement),
+                            "source": _own_source(node),
+                        }
+                    )
+
+            if _condition_switch_arms(node) is not None:
+                selected, resolved = _resolve_condition_switch(node)
+                if not resolved:
+                    stack["condition_switch_unresolved"] += 1
+                    return False
+                stack["condition_switch_resolved"] += 1
+                if (
+                    selected is not None
+                    and not _is_null_displayable(selected)
+                    and not walk(selected, current, depth + 1)
+                ):
+                    nonlocal_supported = False
+                return nonlocal_supported
+
+            if not _stack_is_host_composable(node, current):
+                nonlocal_supported = False
+            source = _own_source(node)
+            if source is not None:
+                stack["layers"].append(
                     {
-                        "class": _class_name(node),
-                        "placement": _safe(placement),
-                        "source": _own_source(node),
+                        "path": source,
+                        "pos": [
+                            _safe_number(current.get("xoffset", 0.0)),
+                            _safe_number(current.get("yoffset", 0.0)),
+                        ],
+                        "crop": list(current["crop"])
+                        if current.get("crop")
+                        else None,
+                        "alpha": max(
+                            0.0,
+                            min(
+                                1.0,
+                                _safe_number(current.get("alpha", 1.0), 1.0),
+                            ),
+                        ),
+                        "zoom": _safe_number(current.get("zoom", 1.0), 1.0),
+                        "matrixcolor": current.get("matrixcolor"),
+                        "blend": current.get("blend"),
+                        "placement": current.get("placement"),
                     }
                 )
-
-        if _condition_switch_arms(node) is not None:
-            selected, resolved = _resolve_condition_switch(node)
-            if not resolved:
-                stack["condition_switch_unresolved"] += 1
-                return False
-            stack["condition_switch_resolved"] += 1
-            if (
-                selected is not None
-                and not _is_null_displayable(selected)
-                and not walk(selected, current, depth + 1)
-            ):
-                nonlocal_supported = False
+            for child in _child_displayables(node):
+                if not walk(child, current, depth + 1):
+                    nonlocal_supported = False
             return nonlocal_supported
-
-        if not _stack_is_host_composable(node, current):
-            nonlocal_supported = False
-        source = _own_source(node)
-        if source is not None and source not in seen_sources:
-            seen_sources.add(source)
-            stack["layers"].append(
-                {
-                    "path": source,
-                    "pos": [
-                        _safe_number(current.get("xoffset", 0.0)),
-                        _safe_number(current.get("yoffset", 0.0)),
-                    ],
-                    "crop": list(current["crop"]) if current.get("crop") else None,
-                    "alpha": max(
-                        0.0, min(1.0, _safe_number(current.get("alpha", 1.0), 1.0))
-                    ),
-                    "zoom": _safe_number(current.get("zoom", 1.0), 1.0),
-                    "matrixcolor": current.get("matrixcolor"),
-                    "blend": current.get("blend"),
-                    "placement": current.get("placement"),
-                }
-            )
-        for child in _child_displayables(node):
-            if not walk(child, current, depth + 1):
-                nonlocal_supported = False
-        return nonlocal_supported
+        finally:
+            active.discard(marker)
 
     supported = walk(displayable, {}, 0)
     stack["placement_valid"] = bool(placement_valid)

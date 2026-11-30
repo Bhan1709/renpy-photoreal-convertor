@@ -42,7 +42,7 @@ from PIL import Image
 
 from ..errors import RenderError
 
-BLEND_PIPELINE_VERSION = 2
+BLEND_PIPELINE_VERSION = 3
 """Version of the host blend contract recorded in recipe guards."""
 
 
@@ -77,11 +77,48 @@ def _blend(source: np.ndarray, destination: np.ndarray) -> np.ndarray:
     return np.clip(result, 0, 255)
 
 
+def composite_pygame_at(
+    layers: Sequence[Image.Image],
+    offsets: Sequence[tuple[int, int]],
+    size: tuple[int, int] | None = None,
+) -> Image.Image:
+    """Blit every layer onto one canvas at its resolved integer offset.
+
+    All layers must be blended onto the same destination surface.  Blending
+    each layer onto a fresh canvas and pasting it back would make overlapping
+    layers overwrite one another instead of accumulating alpha, which does not
+    reproduce the runtime's image of a multi-layer stack.
+    """
+
+    ordered = tuple(layers)
+    placed = tuple((int(offset[0]), int(offset[1])) for offset in offsets)
+    if not ordered:
+        raise RenderError("pygame composite requires at least one layer")
+    if len(placed) != len(ordered):
+        raise RenderError("pygame composite requires one offset per layer")
+    if size is None:
+        canvas_size = (ordered[0].width, ordered[0].height)
+    else:
+        canvas_size = (int(size[0]), int(size[1]))
+    if canvas_size[0] <= 0 or canvas_size[1] <= 0:
+        raise RenderError("pygame composite has an invalid canvas size")
+    canvas = np.zeros((canvas_size[1], canvas_size[0], 4), dtype=np.int32)
+    for layer, (x, y) in zip(ordered, placed):
+        if x < 0 or y < 0:
+            raise RenderError("pygame composite layer has a negative offset")
+        if x + layer.width > canvas_size[0] or y + layer.height > canvas_size[1]:
+            raise RenderError("pygame composite layer exceeds the canvas")
+        source = np.asarray(layer.convert("RGBA"), dtype=np.int32)
+        region = canvas[y : y + layer.height, x : x + layer.width]
+        canvas[y : y + layer.height, x : x + layer.width] = _blend(source, region)
+    return Image.fromarray(canvas.astype(np.uint8), "RGBA")
+
+
 def composite_pygame(
     layers: Sequence[Image.Image],
     size: tuple[int, int] | None = None,
 ) -> Image.Image:
-    """Composite layers bottom-to-top with pygame's alpha blit semantics.
+    """Composite layers bottom-to-top at the origin with pygame blit semantics.
 
     ``size`` is the canvas size.  A layered image is composited by Ren'Py on
     a canvas that is the largest selected layer, with every layer drawn at the
@@ -90,25 +127,11 @@ def composite_pygame(
     """
 
     ordered = tuple(layers)
-    if not ordered:
-        raise RenderError("pygame composite requires at least one layer")
-    if size is None:
-        canvas_size = (ordered[0].width, ordered[0].height)
-    else:
-        canvas_size = (int(size[0]), int(size[1]))
-    if canvas_size[0] <= 0 or canvas_size[1] <= 0:
-        raise RenderError("pygame composite has an invalid canvas size")
-    canvas = np.zeros((canvas_size[1], canvas_size[0], 4), dtype=np.int32)
-    for layer in ordered:
-        if layer.width > canvas_size[0] or layer.height > canvas_size[1]:
-            raise RenderError("pygame composite layer exceeds the canvas")
-        source = np.asarray(layer.convert("RGBA"), dtype=np.int32)
-        region = canvas[: layer.height, : layer.width]
-        canvas[: layer.height, : layer.width] = _blend(source, region)
-    return Image.fromarray(canvas.astype(np.uint8), "RGBA")
+    return composite_pygame_at(ordered, [(0, 0)] * len(ordered), size=size)
 
 
 __all__ = [
     "BLEND_PIPELINE_VERSION",
     "composite_pygame",
+    "composite_pygame_at",
 ]

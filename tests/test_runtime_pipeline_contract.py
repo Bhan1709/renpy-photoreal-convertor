@@ -57,12 +57,14 @@ from converter.compose.recipes import (
 )
 from converter.compose.render import (
     composite_premultiplied,
+    composite_pygame_at,
     decoded_pixel_hash,
     evaluate_guards,
     from_premultiplied,
     render_pillow,
     to_premultiplied,
 )
+from converter.compose.render import pillow as pillow_render
 from converter.compose.render.encoding import WEBP_LOSSLESS_METHOD
 from converter.compose.render.hashes import (
     configure_file_hash_cache,
@@ -70,6 +72,7 @@ from converter.compose.render.hashes import (
     memoized_sha256_file,
     reset_file_hash_cache,
 )
+from converter.compose.render.pygame_blend import BLEND_PIPELINE_VERSION
 from converter.compose.resolution import compute_banned, inject_defaults
 from converter.compose.review.report import manifest_review_report
 from converter.compose.runtime_manifest import write_runtime_manifest
@@ -392,6 +395,20 @@ def test_premultiplied_rounding_matches_the_runtime_contract() -> None:
     assert from_premultiplied(premultiplied).getpixel((0, 0)) == (2, 2, 2, 96)
 
 
+def test_pygame_composite_accumulates_overlapping_layers() -> None:
+    red = Image.new("RGBA", (1, 1), (200, 0, 0, 128))
+    blue = Image.new("RGBA", (1, 1), (0, 0, 200, 128))
+
+    composed = composite_pygame_at(
+        (red, blue, blue), ((0, 0), (0, 0), (1, 0)), size=(2, 1)
+    )
+
+    # The first pixel blends the blue layer over the red one on the same
+    # canvas instead of overwriting it; the offset layer occupies the second.
+    assert composed.getpixel((0, 0)) == (100, 0, 100, 192)
+    assert composed.getpixel((1, 0)) == (0, 0, 200, 128)
+
+
 def test_guarded_renderer_rejects_timing_uncertainty(
     runtime_manifest: RuntimeManifest,
 ) -> None:
@@ -550,6 +567,40 @@ def test_render_pillow_matches_the_runtime_pixel_proof(
 
     assert png_bytes.startswith(b"\x89PNG")
     assert produced_hash == pixel_hash
+
+
+def test_render_pillow_uses_proof_exact_blending_only_for_proven_stacks(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    policies: list[str] = []
+
+    def fake_composite_host(
+        _layers: object, size: tuple[int, int], *, blend_policy: str
+    ) -> Image.Image:
+        policies.append(blend_policy)
+        return Image.new("RGBA", size, (1, 2, 3, 255))
+
+    monkeypatch.setattr(pillow_render, "composite_host", fake_composite_host)
+    config = runtime_config.resolved_paths()["output_dir"]
+
+    render_pillow(
+        runtime_manifest.recipes[0],
+        runtime_config.game_root,
+        config,
+        runtime_manifest.game.asset_hashes,
+        blend_policy="premultiplied",
+    )
+    render_pillow(
+        replace(runtime_manifest.recipes[0], pixel_hash=None),
+        runtime_config.game_root,
+        config,
+        runtime_manifest.game.asset_hashes,
+        blend_policy="premultiplied",
+    )
+
+    assert policies == ["proof_exact", "premultiplied"]
 
 
 def test_render_pillow_resolves_extracted_archive_assets(
@@ -1394,6 +1445,31 @@ def test_tier_two_render_cache_keys_on_the_runtime_proof_bytes(
     assert path == Path("cache") / "renpy" / f"{byte_hash}.webp"
 
 
+def test_tier_one_render_cache_includes_blend_contract_version(
+    runtime_manifest: RuntimeManifest,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stack_hash = "ab" * 32
+    recipe = replace(
+        runtime_manifest.recipes[0],
+        renderer="pillow",
+        stack_hash=stack_hash,
+    )
+
+    path = _recipe_cache_path(recipe, Path("cache"), ".webp")
+
+    assert path == (
+        Path("cache") / f"{stack_hash}-blend{BLEND_PIPELINE_VERSION}.webp"
+    )
+
+    monkeypatch.setattr(
+        compose_orchestrate,
+        "BLEND_PIPELINE_VERSION",
+        BLEND_PIPELINE_VERSION + 1,
+    )
+    assert _recipe_cache_path(recipe, Path("cache"), ".webp") != path
+
+
 def test_tier2_cache_hit_accepts_hidden_rgb_changes_from_lossless_webp(
     runtime_config: GameConfig,
     runtime_manifest: RuntimeManifest,
@@ -1602,8 +1678,11 @@ def test_compose_publishes_rendered_webp_and_manifest(
         Image.open(runtime_config.game_root / "chars" / "base.png") as source,
     ):
         assert decoded_pixel_hash(rendered) == decoded_pixel_hash(source)
-    # Unique stacks are cached before publication, keyed by the resolved hash.
-    assert (paths["cache_dir"] / f"{recipe.stack_hash}.webp").is_file()
+    # Unique stacks are cached before publication under the resolved hash and
+    # the active host blend contract version.
+    cache_path = _recipe_cache_path(recipe, paths["cache_dir"], ".webp")
+    assert cache_path is not None
+    assert cache_path.is_file()
     assert paths["manifest_path"].is_file()
     assert paths["character_manifest_path"].is_file()
     assert paths["report_path"].is_file()
@@ -2373,6 +2452,71 @@ def test_render_recipes_passes_only_recipe_hashes_to_host_workers(
     assert outcomes["proof_backed_host_matches"] == 1
     assert captured == [{"chars/base.png": "base-hash"}]
     assert rendered[0].renderer == "pillow"
+
+
+def test_proof_comparison_ignores_rgb_hidden_by_alpha(
+    runtime_config: GameConfig,
+    runtime_manifest_factory: ManifestFactory,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    proof_path = runtime_config.game_root / "runtime-proofs" / "hidden.png"
+    proof_path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGBA", (2, 2), (255, 0, 0, 0)).save(proof_path)
+
+    script_hash = _sha((runtime_config.game_root / "script.rpy").read_bytes())
+    asset_hash = _sha((runtime_config.game_root / "chars" / "base.png").read_bytes())
+    manifest = runtime_manifest_factory(
+        script_hash=script_hash,
+        asset_hash=asset_hash,
+        game_root=runtime_config.game_root,
+        proof_image="runtime-proofs/hidden.png",
+    )
+    proof = manifest.proofs[0]
+    recipe = manifest.recipes[0]
+    assert proof.proof_image is not None
+    assert recipe.pixel_hash is not None
+    manifest = replace(
+        manifest,
+        recipes=(
+            replace(
+                recipe,
+                guards={
+                    **recipe.guards,
+                    "proof_artifact": proof.proof_image,
+                    "proof_sha256": proof.proof_sha256,
+                },
+            ),
+        ),
+    )
+
+    with Image.open(proof_path) as opened:
+        variant = opened.convert("RGBA")
+    variant.putpixel((0, 0), (0, 255, 255, 0))
+    buffer = BytesIO()
+    variant.save(buffer, format="PNG")
+    host_bytes = buffer.getvalue()
+    host_hash = decoded_pixel_hash(Image.open(BytesIO(host_bytes)))
+    assert host_hash != recipe.pixel_hash
+    assert _alpha_canonical_hash_bytes(host_bytes) == _alpha_canonical_hash_bytes(
+        proof_path.read_bytes()
+    )
+
+    def fake_render_pillow(*_args: object, **_kwargs: object) -> tuple[bytes, str]:
+        return host_bytes, host_hash
+
+    monkeypatch.setattr(
+        compose_orchestrate, "_render_pillow_task", fake_render_pillow
+    )
+
+    rendered, diagnostics, outcomes = Composer(runtime_config)._render_recipes(
+        manifest
+    )
+
+    assert diagnostics == ()
+    assert outcomes["proof_backed_host_matches"] == 1
+    assert outcomes["proof_mismatches"] == 0
+    assert rendered[0].renderer == "pillow"
+    assert rendered[0].pixel_hash == recipe.pixel_hash
 
 
 def test_condition_switch_mismatch_falls_back_to_the_runtime_proof(
