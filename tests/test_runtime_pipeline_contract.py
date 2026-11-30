@@ -71,6 +71,7 @@ from converter.compose.render import (
 from converter.compose.render import pillow as pillow_render
 from converter.compose.render.encoding import WEBP_LOSSLESS_METHOD
 from converter.compose.render.hashes import (
+    clear_file_hash_cache,
     configure_file_hash_cache,
     file_hash_cache_stats,
     memoized_sha256_file,
@@ -2326,6 +2327,38 @@ def test_unused_missing_assets_are_reported_as_passthroughs(
     )
 
 
+def test_probe_runner_memoizes_repeated_source_hashes(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    request = ProbeRequest(
+        game_base=runtime_config.runtime_base,
+        game_dir=runtime_config.game_root,
+        python_executable=runtime_config.runtime_executable,
+        active_script_set=("script.rpy",),
+        source_bindings=dict(runtime_manifest.game.script_hashes),
+    )
+    manifest = replace(
+        runtime_manifest,
+        determinism={
+            "context_id": request.determinism_context,
+            "strict_proofs": True,
+            "renderer_policy": "capability",
+            "validation_mode": request.validation_mode,
+        },
+    )
+    clear_file_hash_cache()
+
+    first = probe_runner._enrich_manifest(request, manifest)
+    first_stats = file_hash_cache_stats()
+    assert first_stats.misses > 0
+
+    second = probe_runner._enrich_manifest(request, manifest)
+
+    assert second.game.asset_hashes == first.game.asset_hashes
+    assert file_hash_cache_stats().hits > first_stats.hits
+
+
 def test_proven_proof_with_missing_asset_is_dropped(
     runtime_config: GameConfig,
     runtime_manifest: RuntimeManifest,
@@ -2530,6 +2563,44 @@ def test_probe_rejects_dropped_curated_character(
 
     with pytest.raises(RuntimeProbeError, match="probe dropped curated character: helper"):
         probe_runner._enrich_manifest(request, runtime_manifest)
+
+
+def test_probe_clears_file_hash_cache_before_binding(
+    runtime_config: GameConfig,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    events: list[str] = []
+    monkeypatch.setattr(
+        probe_runner, "clear_file_hash_cache", lambda: events.append("clear")
+    )
+    real_bindings = probe_runner._source_bindings
+
+    def spy_bindings(request: ProbeRequest) -> dict[str, str]:
+        events.append("bindings")
+        return real_bindings(request)
+
+    monkeypatch.setattr(probe_runner, "_source_bindings", spy_bindings)
+    launcher = runtime_config.runtime_base / "launcher.py"
+    launcher.write_text("# launcher\n", encoding="utf-8")
+    monkeypatch.setattr(
+        probe_runner.subprocess,
+        "run",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            returncode=9, stdout="out", stderr="runtime failed"
+        ),
+    )
+    request = ProbeRequest(
+        game_base=runtime_config.runtime_base,
+        game_dir=runtime_config.game_root,
+        launcher_name=launcher.name,
+        python_executable=runtime_config.runtime_executable,
+        active_script_set=("script.rpy",),
+    )
+
+    with pytest.raises(RuntimeProbeError, match="exited with status 9"):
+        probe_runner.run_probe(request)
+
+    assert events == ["clear", "bindings"]
 
 
 def test_probe_fails_closed_on_nonzero_runtime_exit(

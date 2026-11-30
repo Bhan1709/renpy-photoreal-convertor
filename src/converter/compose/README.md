@@ -169,9 +169,11 @@ the resolved path, the file's stat signature, and the hash kind, and are retaine
 only when a second stat check confirms the file did not change while it was
 hashed.
 Verification still checks every binding, so memoization changes only repeated
-reads, never coverage. The render pool is already parallel; these serial hot
-paths are now cheap enough that further worker fan-out would add complexity
-without a meaningful gain.
+reads, never coverage. The runtime probe uses the same memoized hasher for its
+source and workspace bindings, but clears the cache at `run_probe()` start so no
+entry from an earlier stage can satisfy a probe binding. The render pool is
+already parallel; these serial hot paths are now cheap enough that further
+worker fan-out would add complexity without a meaningful gain.
 
 The resolved stack now carries each node's runtime placement tuple in its
 content hash. Candidates with different placements cannot be deduplicated, and
