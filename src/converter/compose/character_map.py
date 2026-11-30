@@ -152,10 +152,12 @@ def load_character_map(
 
 def character_map_payload(
     characters: Sequence[CuratedCharacter] | None = None,
+    *,
+    path: str | Path | None = None,
 ) -> dict[str, JsonValue]:
     """Return the immutable probe payload for the curated character map."""
 
-    entries = load_character_map() if characters is None else characters
+    entries = load_character_map(path) if characters is None else characters
     return {
         "characters": tuple(
             {

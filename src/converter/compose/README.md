@@ -70,8 +70,11 @@ come from `renpy.python.store_dicts`, speaker tokens are resolved through
 `renpy.ast.eval_who` and `Say.who`/attributes, image tags are confirmed through
 Ren'Py's image-tag APIs, and every record carries provenance. Ambiguous aliases
 are marked, not auto-mapped. Identities with no runtime object are supplied by
-the editable `character_map.json` beside this README and are always emitted with
-`curated:` provenance; the host verifies that the probe preserved them.
+an editable character map: the bundled `character_map.json` beside this README
+by default, or the strict map named by the optional top-level
+`character_map_path` config key. Entries are always emitted with `curated:`
+provenance, their content is bound into the probe validity fingerprint, and the
+host verifies that the probe preserved them.
 
 A separate, strictly validated character manifest is published at the configured
 `character_manifest_path` (default `composites/reports/character_manifest.json`).

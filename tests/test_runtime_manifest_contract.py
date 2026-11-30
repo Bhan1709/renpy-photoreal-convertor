@@ -275,6 +275,56 @@ def test_config_factory_uses_expected_game_config(runtime_config: GameConfig) ->
     assert runtime_config.validation_mode == "validate"
 
 
+def test_config_loads_the_configured_character_map(
+    runtime_config: GameConfig,
+    tmp_path: Path,
+) -> None:
+    map_path = tmp_path / "configured_map.json"
+    map_path.write_text(
+        _json(
+            {
+                "characters": [
+                    {
+                        "character_id": "helper",
+                        "slug": "helper",
+                        "display_name": "Configured Helper",
+                        "aliases": ["Guide"],
+                        "provenance": "curated: configured",
+                    }
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    payload = cast(dict[str, Any], runtime_config.to_dict())
+    payload["character_map_path"] = str(map_path)
+    config_path = tmp_path / "config.json"
+    config_path.write_text(_json(payload), encoding="utf-8")
+
+    config = load_config(config_path)
+
+    assert config.character_map_path == map_path
+    assert [entry.display_name for entry in config.curated_characters()] == [
+        "Configured Helper"
+    ]
+    characters = cast(tuple[dict[str, Any], ...], config.character_map_payload()["characters"])
+    assert characters[0]["display_name"] == "Configured Helper"
+    assert cast(dict[str, Any], config.to_dict())["character_map_path"] == str(map_path)
+
+
+def test_config_rejects_a_missing_character_map(
+    runtime_config: GameConfig,
+    tmp_path: Path,
+) -> None:
+    payload = cast(dict[str, Any], runtime_config.to_dict())
+    payload["character_map_path"] = str(tmp_path / "missing.json")
+    config_path = tmp_path / "config.json"
+    config_path.write_text(_json(payload), encoding="utf-8")
+
+    with pytest.raises(ConfigError, match="character map does not exist"):
+        load_config(config_path)
+
+
 def test_config_accepts_only_known_validation_modes(
     runtime_config: GameConfig,
     tmp_path: Path,

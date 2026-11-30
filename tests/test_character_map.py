@@ -53,6 +53,36 @@ def test_character_map_payload_matches_loaded_entries() -> None:
     )
 
 
+def test_character_map_payload_loads_an_explicit_path(tmp_path: Path) -> None:
+    path = tmp_path / "configured_map.json"
+    _write_map(
+        path,
+        {
+            "characters": [
+                {
+                    "character_id": "helper",
+                    "slug": "helper",
+                    "display_name": "Configured Helper",
+                    "aliases": ["Guide"],
+                    "provenance": "curated: configured",
+                }
+            ]
+        },
+    )
+
+    payload = character_map_payload(path=path)
+
+    assert payload["characters"] == (
+        {
+            "character_id": "helper",
+            "slug": "helper",
+            "display_name": "Configured Helper",
+            "aliases": ("Guide",),
+            "provenance": "curated: configured",
+        },
+    )
+
+
 def test_character_map_rejects_unknown_fields(tmp_path: Path) -> None:
     path = tmp_path / "character_map.json"
     _write_map(
