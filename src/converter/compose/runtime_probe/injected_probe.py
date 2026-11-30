@@ -62,6 +62,9 @@ _SOURCE_BINDINGS = {}  # type: dict[str, str]
 _DETERMINISM_CONTEXT = ""
 _STRICT_PROOFS = True
 _RENDERER_POLICY = "capability"
+_RENDERER_PREPARED = False
+_RENDERER_STARTED = False
+_RENDERER_MODE = "resolution_only"
 _VALIDATION_MODE = "validate"
 _VALIDATION_RECEIPT = {}  # type: dict[str, object]
 _VALIDATION_FINGERPRINT = ""
@@ -109,7 +112,6 @@ _LAYERED_IMAGE_NAMES = set()  # type: set[str]
 _SCREEN_NAMES = set()  # type: set[str]
 
 _HOOKS_INSTALLED = False
-_RENDERER_STARTED = False
 _PYGAME = None
 _FAST_RGBA_STATE = "unverified"
 _PROOF_PNG_DIR = ""
@@ -2921,7 +2923,11 @@ def _render_pixel_hash(displayable, target_size=None, proof_id=None):
     the proof keeps the source resolution of the layers.
     """
 
-    if not _RENDERER_STARTED or displayable is None:
+    if displayable is None:
+        return None, "renderer_unavailable", None, "", ""
+    if not _RENDERER_STARTED:
+        _start_renderer()
+    if not _RENDERER_STARTED:
         return None, "renderer_unavailable", None, "", ""
     try:
         draw = renpy.display.draw
@@ -4302,8 +4308,17 @@ def _simulate_usages():
         _write_progress(90, detail="usages:complete")
 
 
-def _start_renderer():
-    global _RENDERER_STARTED
+def _construct_interface():
+    """Construct the interface the runtime needs to resolve displayables.
+
+    ``Interface()`` construction is cheap and leaves ``renpy.display.draw``
+    available for size and stack resolution.  ``interface.start()`` is the
+    expensive part and is deferred until a real proof render needs it.
+    """
+
+    global _RENDERER_PREPARED
+    if _RENDERER_PREPARED:
+        return
     try:
         _write_progress(18, detail="renderer:enter")
         if renpy.game.interface is None:
@@ -4312,9 +4327,26 @@ def _start_renderer():
             _write_progress(18, detail="renderer:interface_constructed")
         else:
             _write_progress(18, detail="renderer:interface_reused")
+        _RENDERER_PREPARED = True
+    except Exception as exc:
+        _failure("renderer_unavailable", exc)
+
+
+def _start_renderer():
+    """Start the renderer on demand, just before the first real render."""
+
+    global _RENDERER_STARTED
+    global _RENDERER_MODE
+    if _RENDERER_STARTED:
+        return
+    _construct_interface()
+    if renpy.game.interface is None:
+        return
+    try:
         _write_progress(19, detail="renderer:starting")
         renpy.game.interface.start()
         _RENDERER_STARTED = True
+        _RENDERER_MODE = "proof"
         _write_progress(19, detail="renderer:started")
     except Exception as exc:
         _failure("renderer_unavailable", exc)
@@ -4493,6 +4525,9 @@ def _capabilities():
     condition_group = getattr(namespace, "ConditionGroup", None)
     return {
         "python_version": "%d.%d" % (sys.version_info[0], sys.version_info[1]),
+        "renderer_prepared": _RENDERER_PREPARED,
+        "renderer_started": _RENDERER_STARTED,
+        "renderer_mode": _RENDERER_MODE,
         "adjust_attributes": hasattr(config, "adjust_attributes"),
         "default_attribute_callbacks": hasattr(config, "default_attribute_callbacks"),
         "layeredimage_offer_screen": hasattr(config, "layeredimage_offer_screen"),
@@ -4522,6 +4557,7 @@ def _build_manifest():
     determinism["validation_mode"] = _VALIDATION_MODE
     guards = _guard_summary()
     guards["validation_mode"] = _VALIDATION_MODE
+    guards["renderer_mode"] = _RENDERER_MODE
     current_stacks = sorted(
         set(
             str(proof.get("stack_hash", ""))
@@ -4629,9 +4665,9 @@ def _finish():
             _write_progress(18, detail="graph_extraction:complete")
         except Exception as exc:
             _failure("graph_extraction_failed", exc)
-        _start_renderer()
-        _TIMER.lap("renderer_start")
-        _write_progress(20, detail="renderer:complete")
+        _construct_interface()
+        _TIMER.lap("renderer_prepared")
+        _write_progress(19, detail="renderer:prepared")
         _generate_all_proofs()
         _TIMER.lap("generate_proofs")
         _simulate_usages()

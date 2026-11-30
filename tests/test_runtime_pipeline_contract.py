@@ -1893,6 +1893,66 @@ def test_verification_rejects_a_validation_mode_mismatch(
     assert any("validation mode does not match" in item for item in result.diagnostics)
 
 
+def test_verification_rejects_an_inconsistent_renderer_mode(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    manifest = replace(
+        runtime_manifest,
+        guards={
+            **runtime_manifest.guards,
+            "renderer_mode": "resolution_only",
+            "renderer_started": True,
+        },
+        runtime=replace(
+            runtime_manifest.runtime,
+            capabilities={
+                "renderer_mode": "resolution_only",
+                "renderer_prepared": True,
+                "renderer_started": True,
+            },
+        ),
+    )
+
+    result = verify_runtime_manifest(manifest, runtime_config)
+
+    assert result.checks["renderer_mode"] is False
+    assert any("renderer mode and capabilities disagree" in item for item in result.diagnostics)
+
+
+def test_verification_accepts_a_consistent_resolution_only_manifest(
+    runtime_config: GameConfig,
+    runtime_manifest: RuntimeManifest,
+) -> None:
+    proof = replace(
+        runtime_manifest.proofs[0],
+        pixel_hash=None,
+        proof_image=None,
+        proof_sha256=None,
+    )
+    manifest = replace(
+        runtime_manifest,
+        proofs=(proof,),
+        guards={
+            **runtime_manifest.guards,
+            "renderer_mode": "resolution_only",
+            "renderer_started": False,
+        },
+        runtime=replace(
+            runtime_manifest.runtime,
+            capabilities={
+                "renderer_mode": "resolution_only",
+                "renderer_prepared": True,
+                "renderer_started": False,
+            },
+        ),
+    )
+
+    result = verify_runtime_manifest(manifest, runtime_config)
+
+    assert result.checks["renderer_mode"] is True
+
+
 def test_validation_fingerprint_tracks_assets_but_not_validation_mode(
     runtime_config: GameConfig,
 ) -> None:
