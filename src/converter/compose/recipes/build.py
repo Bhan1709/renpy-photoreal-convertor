@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import cast
@@ -10,10 +11,6 @@ from typing import cast
 from PIL import Image
 
 from ...utility.immutability import JsonValue, freeze_mapping, thaw_json
-from ..compose_pass.validation_receipt import (
-    probe_inputs_fingerprint_from_contract,
-    receipt_is_current,
-)
 from ..declaration_projection import bindings_are_mutually_exclusive, common_projection
 from ..errors import ResolutionError
 from ..render.guards import evaluate_guards, normalize_source_path
@@ -493,8 +490,15 @@ def build_recipe_records(
     output_dir: str | Path,
     strict_proofs: bool = True,
     output_format: str = "webp",
+    validated_stacks: AbstractSet[str] | None = None,
 ) -> RuntimeManifest:
-    """Return a copy of *manifest* with proven recipes and rewrites populated."""
+    """Return a copy of *manifest* with proven recipes and rewrites populated.
+
+    ``validated_stacks`` carries the stack hashes covered by a current accepted
+    validation receipt.  The compose pass resolves that receipt and passes the
+    hashes in, so recipe building never has to depend on the compose pass
+    package that imports it.
+    """
 
     diagnostics = list(manifest.diagnostics)
     proofs = {proof.proof_id: proof for proof in manifest.proofs}
@@ -516,17 +520,6 @@ def build_recipe_records(
         for proof in manifest.proofs
         if proof.proof_id and proof.pixel_hash is not None
     )
-    receipt = manifest.guards.get("condition_switch_validation")
-    validated_stacks: frozenset[str] = frozenset()
-    if receipt_is_current(
-        receipt, probe_inputs_fingerprint_from_contract(manifest.probe_inputs)
-    ):
-        receipt_mapping = cast(Mapping[str, object], receipt)
-        validated_stacks = frozenset(
-            item
-            for item in cast(Sequence[object], receipt_mapping["validated_stack_hashes"])
-            if isinstance(item, str)
-        )
     active_scripts: dict[str, str] = {}
     for script in manifest.game.active_script_set:
         try:

@@ -13,7 +13,7 @@ import os
 import re
 import shutil
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass, replace
 from io import BytesIO
@@ -60,6 +60,7 @@ from .validation_receipt import (
     manifest_probe_inputs,
     previous_validation_receipt,
     probe_inputs_fingerprint_from_contract,
+    receipt_is_current,
 )
 from .verify import verify_runtime_manifest
 
@@ -283,6 +284,7 @@ class Composer:
             output_dir=self.config.resolved_paths()["output_dir"],
             strict_proofs=self.config.strict_proofs,
             output_format=self.config.output_format,
+            validated_stacks=_receipt_validated_stacks(manifest),
         )
         _print_elapsed("recipes", recipes_started)
         report("recipes", 1, 1)
@@ -1301,6 +1303,28 @@ def _load_previous_manifest(path: Path) -> RuntimeManifest | None:
         return load_runtime_manifest(path)
     except (OSError, ValueError, TypeError, ComposeError):
         return None
+
+
+def _receipt_validated_stacks(manifest: RuntimeManifest) -> frozenset[str]:
+    """Return the stack hashes covered by a current accepted receipt.
+
+    The receipt is evidence, not permission: it is only usable while its
+    fingerprint still matches the manifest's probe inputs.  Recipe building
+    receives these hashes from here so that it never has to depend on the
+    compose pass package that imports it.
+    """
+
+    receipt = manifest.guards.get("condition_switch_validation")
+    if not receipt_is_current(
+        receipt, probe_inputs_fingerprint_from_contract(manifest.probe_inputs)
+    ):
+        return frozenset()
+    payload = cast(Mapping[str, object], receipt)
+    return frozenset(
+        item
+        for item in cast(Sequence[object], payload["validated_stack_hashes"])
+        if isinstance(item, str)
+    )
 
 
 def _proof_directory(config: GameConfig) -> Path:

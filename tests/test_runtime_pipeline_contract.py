@@ -7,6 +7,8 @@ import json
 import os
 import pickle
 import shutil
+import subprocess
+import sys
 import textwrap
 from collections.abc import Callable
 from dataclasses import replace
@@ -617,6 +619,19 @@ def test_condition_switch_resolution_still_requires_a_pixel_proof(
     assert guards["pillow_exact"] is False
     assert guards["renderer"] == "unresolved"
     assert any("lacks a decoded pixel proof" in item for item in guards["reasons"])
+
+
+def test_recipe_package_imports_without_the_compose_pass() -> None:
+    """The recipe package must import first without a circular import."""
+
+    completed = subprocess.run(
+        [sys.executable, "-c", "import converter.compose.recipes"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_condition_switch_receipt_restores_the_host_path(
