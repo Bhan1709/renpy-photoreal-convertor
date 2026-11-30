@@ -1372,3 +1372,66 @@ def test_ambiguous_image_tag_is_not_auto_associated(
 
     assert usage["image_name"] == "sc/happy"
     assert usage["character_ids"] == []
+
+
+def test_candidate_layer_queries_the_runtime_default_for_the_image_tag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    queries: list[tuple[Any, Any]] = []
+
+    def fake_default_layer(layer: Any, tag: Any) -> str:
+        queries.append((layer, tag))
+        return "custom"
+
+    probe["renpy"].exports = types.SimpleNamespace(default_layer=fake_default_layer)
+
+    assert probe["_candidate_layer"](("hero", "smile")) == "custom"
+    assert queries == [(None, "hero")]
+
+    assert probe["_candidate_layer"](()) == "master"
+    assert queries == [(None, "hero")]
+
+
+def test_simulate_usages_uses_the_explicit_candidate_layer(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    probe = load_probe(monkeypatch, [])
+    calls: list[tuple[Any, ...]] = []
+    probe["_MAX_USAGES"] = 1
+    probe["_PROOF_CANDIDATES"] = [
+        {
+            "candidate_id": "candidate-1",
+            "compositor": "layeredimage",
+            "image_name": "hero/happy",
+            "attributes": ["smile"],
+            "source": "script.rpy:7",
+            "store_projection": {},
+        }
+    ]
+    probe["_write_progress"] = lambda *_args, **_kwargs: None
+    probe["_set_store_projection"] = lambda *_args: {}
+    probe["_restore_store"] = lambda *_args: None
+    probe["_find_registered_image"] = lambda _name: ("hero/happy", object())
+    probe["_candidate_layer"] = lambda _name: "custom"
+    probe["_front_loaded_progress"] = lambda base, _span, _index, _total: base
+    probe["_diagnose"] = lambda *_args: None
+    probe["_failure"] = lambda code, exc: pytest.fail(f"{code}: {exc}")
+
+    renpy = probe["renpy"]
+    renpy.game.context = lambda: types.SimpleNamespace(init_phase=True)
+    renpy.exports = types.SimpleNamespace(
+        scene=lambda layer: calls.append(("scene", layer)),
+        hide=lambda name: calls.append(("hide", name)),
+    )
+    renpy.config.show = lambda **kwargs: calls.append(
+        ("show", kwargs["layer"], kwargs["name"])
+    )
+
+    probe["_simulate_usages"]()
+
+    assert calls == [
+        ("scene", "custom"),
+        ("show", "custom", ("hero", "happy", "smile")),
+        ("hide", "hero happy"),
+    ]
