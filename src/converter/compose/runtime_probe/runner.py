@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import shutil
@@ -23,6 +22,7 @@ from ...utility.safe_paths import (
 )
 from ..character_manifest import build_character_manifest, write_character_manifest
 from ..errors import ManifestError, RuntimeProbeError
+from ..render.hashes import clear_file_hash_cache, memoized_sha256_file
 from ..runtime_manifest import RuntimeManifest, write_runtime_manifest
 from ..runtime_manifest.validate import (
     validate_runtime_manifest,
@@ -40,15 +40,6 @@ PROBE_PROGRESS_TOTAL = 100
 
 ProbeProgress = Callable[[str, int, int], None]
 """Callback receiving ``(stage, completed, total)`` during one probe run."""
-
-
-def _hash_file(path: Path) -> str:
-    """Return the SHA-256 of one file without loading it into memory."""
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _thawed_mapping(value: object, label: str) -> dict[str, JsonValue]:
@@ -101,7 +92,7 @@ def _source_bindings(request: ProbeRequest) -> dict[str, str]:
     bindings: dict[str, str] = {}
     for relative in request.active_script_set:
         script = _script_path(request, relative)
-        bindings[relative] = _hash_file(script)
+        bindings[relative] = memoized_sha256_file(script)
     return bindings
 
 
@@ -313,7 +304,7 @@ def _verify_workspace_bindings(
         if normalized is None:
             raise RuntimeProbeError(f"unsafe active script path: {relative!r}")
         copied = target_game / Path(*Path(normalized).parts)
-        if not copied.is_file() or _hash_file(copied) != expected:
+        if not copied.is_file() or memoized_sha256_file(copied) != expected:
             raise RuntimeProbeError(
                 f"workspace script binding changed during probe: {relative}"
             )
@@ -329,7 +320,7 @@ def _verify_workspace_bindings(
             # candidates; it is not a workspace binding failure.
             unavailable.append(f"asset_unavailable:{asset_relative}")
             continue
-        if copied_asset is None or _hash_file(copied_asset) != _hash_file(source_asset):
+        if copied_asset is None or memoized_sha256_file(copied_asset) != memoized_sha256_file(source_asset):
             raise RuntimeProbeError(
                 f"workspace asset binding changed during probe: {asset_relative}"
             )
@@ -398,11 +389,11 @@ def _enrich_manifest(
 
     runtime_hashes = dict(manifest.runtime.runtime_hashes)
     if request.python_executable is not None and request.python_executable.is_file():
-        runtime_hashes["executable"] = _hash_file(request.python_executable)
+        runtime_hashes["executable"] = memoized_sha256_file(request.python_executable)
     if request.launcher_name:
         launcher = request.game_base / request.launcher_name
         if launcher.is_file():
-            runtime_hashes["launcher"] = _hash_file(launcher)
+            runtime_hashes["launcher"] = memoized_sha256_file(launcher)
 
     normalized_active: list[str] = []
     for raw_script in request.active_script_set:
@@ -421,7 +412,7 @@ def _enrich_manifest(
     script_hashes = dict(request.source_bindings)
     for relative, expected in script_hashes.items():
         script = _script_path(request, relative)
-        if not script.is_file() or _hash_file(script) != expected:
+        if not script.is_file() or memoized_sha256_file(script) != expected:
             raise RuntimeProbeError(
                 f"source script hash changed during probe: {relative}"
             )
@@ -442,7 +433,7 @@ def _enrich_manifest(
             if diagnostic not in diagnostics:
                 diagnostics.append(diagnostic)
             continue
-        asset_hashes[asset_relative] = _hash_file(asset)
+        asset_hashes[asset_relative] = memoized_sha256_file(asset)
 
     # A proof can be runtime-valid yet depend on an asset the shipped game
     # never contained.  Keep the graph and the proof for diagnosis, but drop
@@ -619,6 +610,10 @@ def run_probe(
     the enriched validated manifest is written, atomically.  ``progress``
     receives ``("probe", completed, total)`` checkpoints while renpy runs.
     """
+    # A previous stage in the same process may have hashed assets before the
+    # workspace was prepared.  Dropping those entries makes every binding hash
+    # in this probe authoritative for the files as they exist now.
+    clear_file_hash_cache()
     request = replace(request, source_bindings=_source_bindings(request))
     timings_ms: dict[str, float] = {}
     mark = time.monotonic()
