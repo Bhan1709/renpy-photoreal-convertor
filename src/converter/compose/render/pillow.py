@@ -161,8 +161,15 @@ def render_pillow(
     # blit arithmetic.  The float premultiplied path is only for stacks that
     # have no proof to match; using it for a proven stack changes visible
     # pixels where layers overlap and forces a needless Tier 2 fallback.
+    # A recipe may also pin the arithmetic itself: a merged overlay stack has
+    # no runtime proof, but the runtime drew its members as separate sprites
+    # with the pygame blit, so the merged raster has to use the same one.
+    requested = recipe.guards.get("blend_policy")
+    pinned = requested if requested in ("premultiplied", "proof_exact") else None
     effective_policy = (
-        "proof_exact" if recipe.pixel_hash is not None else blend_policy
+        "proof_exact"
+        if recipe.pixel_hash is not None
+        else (pinned or blend_policy)
     )
     composed = composite_host(
         host_layers, recipe.size, blend_policy=effective_policy

@@ -301,6 +301,11 @@ def apply_game(config: GameConfig) -> int:
             "Patched statements",
             counted(len(result.patched_statements), "expression operand"),
         )
+    if result.merged_statements:
+        kv(
+            "Merged statements",
+            counted(len(result.merged_statements), "merged overlay statement"),
+        )
     return 0
 
 

@@ -14,12 +14,13 @@ matches.  Every other state falls back to the snapshotted original displayable.
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Mapping, Sequence
 from typing import cast
 
 from ..declaration_projection import common_projection, is_valid_projection
+from ..render.guards import normalize_source_path
 from ..runtime_manifest.schema import RecipeRecord, RuntimeManifest
+from .adoption import image_name_tokens, registry_key_for
 
 _RENDERED_RENDERERS = frozenset({"pillow", "renpy"})
 
@@ -50,7 +51,36 @@ def image_key(name: str) -> tuple[str, ...]:
     Ren'Py's image registry.
     """
 
-    return tuple(token for token in re.split(r"[/\s]+", name.replace("\\", "/")) if token)
+    return image_name_tokens(name)
+
+
+def registry_key(
+    recipe: RecipeRecord,
+    manifest: RuntimeManifest | None,
+) -> tuple[str, ...]:
+    """Return the image-registry key under which one recipe is published.
+
+    The key is what a live ``show`` statement has to name for the generated
+    proxy to intercept it.  A composite of a registered image keeps the
+    declaration name the recipe builder derived from that image; a composite of
+    an asset file publishes under its synthetic adoption key, because the
+    original ``show expression "path"`` statement loaded that file directly
+    and never consulted the registry.
+    """
+
+    if not recipe.declaration_name:
+        return ()
+    if recipe.guards.get("merged_stack") is True:
+        # A merged overlay composite publishes under its own registry key; the
+        # key is a single identifier, so the merged sprite keeps the tag of
+        # the first overlay it replaces.
+        return image_key(recipe.declaration_name)
+    if manifest is None:
+        # Without the manifest there is no way to tell a registered image from
+        # an asset file, so the declaration name is the only evidence.
+        return image_key(recipe.declaration_name)
+    registered = frozenset(image.name for image in manifest.images)
+    return registry_key_for(recipe.declaration_name, recipe.image_name, registered)
 
 
 def _key_literal(key: tuple[str, ...]) -> str:
@@ -93,7 +123,7 @@ def proxy_prelude() -> str:
                 return False
         return True
 
-    def _compose_adoption_provider(key, candidates):
+    def _compose_adoption_provider(key, candidates, fallback_path=None):
         key = tuple(key)
         tag = key[0] if key else ""
         wanted = tuple(sorted(key[1:]))
@@ -105,14 +135,18 @@ def proxy_prelude() -> str:
         def provider(st, at):
             original = _compose_original_images.get(key)
             attributes = tuple(sorted(_compose_scene_attributes(tag)))
-            if original is not None and attributes == wanted:
+            # A file-path composite has no registered original, so the file
+            # fallback is what proves that this key is allowed to replace it.
+            if (original is not None or fallback_path is not None) and attributes == wanted:
                 for projection, path in candidates:
                     if _compose_projection_matches(projection):
                         return Image(path), None
             fallback = _compose_original_images.get((tag,))
-            if fallback is None:
-                return Null(), None
-            return fallback, None
+            if fallback is not None:
+                return fallback, None
+            if fallback_path is not None:
+                return renpy.easy.displayable(fallback_path), None
+            return Null(), None
 
         return provider
 """
@@ -141,20 +175,25 @@ def _group_recipes(
     recipe: RecipeRecord,
     manifest: RuntimeManifest | None,
 ) -> Sequence[RecipeRecord]:
-    """Return every rendered recipe that shares one declaration name."""
+    """Return every rendered recipe that shares one registry key."""
 
     if manifest is None or not recipe.declaration_name:
         return (recipe,)
+    key = registry_key(recipe, manifest)
     group = [
         item
         for item in manifest.recipes
-        if item.declaration_name == recipe.declaration_name
+        if registry_key(item, manifest) == key
         and item.renderer in _RENDERED_RENDERERS
     ]
     return tuple(sorted(group, key=lambda item: item.recipe_id))
 
 
-def _capture_block(key: tuple[str, ...], candidates: str) -> str:
+def _capture_block(
+    key: tuple[str, ...],
+    candidates: str,
+    fallback_path: str | None = None,
+) -> str:
     """Return an init-500 block that snapshots originals before overriding."""
 
     lines = ["init 500 python:"]
@@ -168,17 +207,66 @@ def _capture_block(key: tuple[str, ...], candidates: str) -> str:
         + _key_literal(key)
         + ", "
         + candidates
-        + ")))"
     )
+    if fallback_path is not None:
+        lines[-1] += ", " + _quoted(fallback_path)
+    lines[-1] += ")))"
     return "\n".join(lines) + "\n"
 
 
+def _file_fallback_path(
+    recipes: Sequence[RecipeRecord],
+    manifest: RuntimeManifest | None,
+) -> str | None:
+    """Return the original asset path of a file-loaded composite.
+
+    A composite whose source is an asset file was never a registered Ren'Py
+    image: the original ``show expression "path"`` statement loaded the file
+    directly.  The proxy therefore keeps that file as its fallback so the
+    overlay still renders when the composite is not adopted.
+
+    A merged overlay composite has no single original file, so it falls back
+    to the first overlay of the group.
+    """
+
+    if manifest is None:
+        return None
+    registered = {image.name for image in manifest.images}
+    paths = {
+        recipe.image_name
+        for recipe in recipes
+        if recipe.image_name and recipe.image_name not in registered
+    }
+    merged = [
+        recipe.guards.get("fallback_image")
+        for recipe in recipes
+        if recipe.guards.get("merged_stack") is True
+    ]
+    fallback_path = next(
+        (item for item in merged if isinstance(item, str) and item),
+        None,
+    )
+    if fallback_path is not None:
+        try:
+            normalize_source_path(fallback_path, field_name="expression source")
+        except ValueError:
+            return None
+        return fallback_path
+    if len(paths) != 1:
+        return None
+    path = paths.pop()
+    try:
+        normalize_source_path(path, field_name="expression source")
+    except ValueError:
+        return None
+    return path
+
+
 def _declaration_statement(
-    name: str,
+    key: tuple[str, ...],
     recipes: Sequence[RecipeRecord],
     manifest: RuntimeManifest | None,
 ) -> str:
-    key = image_key(name)
     if not key or not recipes:
         return ""
     candidates: list[str] = []
@@ -193,7 +281,11 @@ def _declaration_statement(
         )
     if not candidates:
         return ""
-    return _capture_block(key, "(" + ", ".join(candidates) + ",)")
+    return _capture_block(
+        key,
+        "(" + ", ".join(candidates) + ",)",
+        _file_fallback_path(recipes, manifest),
+    )
 
 
 def proxy_statement(
@@ -205,7 +297,7 @@ def proxy_statement(
     if not recipe.declaration_name:
         return ""
     return _declaration_statement(
-        recipe.declaration_name,
+        registry_key(recipe, manifest),
         _group_recipes(recipe, manifest),
         manifest,
     )
@@ -239,19 +331,29 @@ def generated_declaration_text(manifest: RuntimeManifest) -> str:
             if recipe.renderer in _RENDERED_RENDERERS
             and recipe.declaration_name
         ),
-        key=lambda item: (item.declaration_name, item.recipe_id),
+        key=lambda item: (registry_key(item, manifest), item.recipe_id),
     )
     if not recipes:
         return ""
-    by_name: dict[str, list[RecipeRecord]] = {}
+    by_key: dict[tuple[str, ...], list[RecipeRecord]] = {}
     for recipe in recipes:
-        by_name.setdefault(recipe.declaration_name, []).append(recipe)
-    tags = sorted({recipe.image_name.split("/")[0] for recipe in recipes})
+        by_key.setdefault(registry_key(recipe, manifest), []).append(recipe)
+    registered = {image.name for image in manifest.images}
+    # Only a registered image needs a tag-level fallback proxy: a file-loaded
+    # composite publishes under its own synthetic key and falls back to the
+    # original asset file instead.
+    tags = sorted(
+        {
+            recipe.image_name
+            for recipe in recipes
+            if recipe.image_name in registered
+        }
+    )
     blocks = [proxy_prelude().rstrip("\n")]
     blocks.extend(base_proxy_statement(tag).rstrip("\n") for tag in tags)
-    for name in sorted(by_name):
+    for key in sorted(by_key):
         blocks.append(
-            _declaration_statement(name, by_name[name], manifest).rstrip("\n")
+            _declaration_statement(key, by_key[key], manifest).rstrip("\n")
         )
     return "\n".join(block for block in blocks if block) + "\n"
 
