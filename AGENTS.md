@@ -10,8 +10,6 @@ Main capabilities:
 - Decompile Ren'Py `.rpyc`/`.rpymc` scripts to readable `.rpy` source
 - Extract `.rpa`/`.rpi` archives into directory structures
 - Cache game folder relative paths for other converter subpackages
-- **Compose** photorealistic composites from game assets and adopt them into live Ren'Py scripts (`src/converter/compose/`)
-- **Restore** modified `.rpy` files from archives (`src/converter/restore/`)
 - Launch OpenCode with bundled model profiles (Ollama or NVIDIA) through `src/agent/`
 
 ## 2. Environment & package management
@@ -54,10 +52,9 @@ Do **not** hardcode Python versions or paths; respect `.python-version` and mise
 ├── src/
 │   ├── agent/             # OpenCode orchestration: cli.py, config.json, config.py, constants.py,
 │   │   │                  # monitor.py, nvidia_proxy.py, Modelfiles/, __main__.py
-│   ├── converter/         # Ren'Py conversion toolkit (pipeline.py, config.json, __init__.py)
+│   ├── converter/         # Ren'Py conversion toolkit (config.json, __init__.py)
 │   │   ├── decompile/     # Ren'Py decompile/extract subpackage (decompile.py, __init__.py)
-│   │   ├── compose/       # Runtime-backed compose/review/apply subpackage (runtime_probe/, runtime_manifest/, resolution/, reachability/, render/, recipes/, records/, apply_pass/, review/)
-│   │   └── restore/       # Transactional .rpy/safe *_ren.py archive/source restoration (restore.py, __init__.py)
+│   │   └── utility/       # Immutable JSON helpers, safe-path rules, tqdm
 │   └── renpy_game/        # User places Ren'Py games here (gitignored except .gitkeep)
 ```
 
@@ -91,7 +88,7 @@ Do **not** hardcode Python versions or paths; respect `.python-version` and mise
 - **Review before merge, even for agent-authored changes.** An agent must not approve or merge its own diffs. Every pull request needs a human approving review before it lands.
 - **Run ruff + mypy before every commit.** `uv run ruff` must pass with zero errors and `uv run mypy src/` with zero issues before any commit is created.
 - **One logical change per commit.** Keep each commit to a single, logically grouped change. Do not bundle unrelated fixes into one commit.
-- **Verify on a copy before apply/restore.** The compose/apply pass rewrites live `.rpy` scripts. Run with `--dry-run` first, or test on a copy, before applying or restoring to the live game folder.
+- **Verify on a copy before decompiling.** The decompile flow writes generated `.rpy` files and extracts archives into the staged game folder. Test on a copy first, and use `restore_decompile` to undo a run before touching the live game folder.
 - **Context backups.** `ConversationMonitor` saves Markdown backups under `logs/conversations/` when the context threshold is approached. Do not delete these backups during an active session.
 - Match `PARAMETER num_ctx` in Ollama Modelfiles to the `context_limit` in the corresponding `config.json` profile entry.
 - Existing tooling caches: `.ruff_cache`, `.mypy_cache` — `ruff` and `mypy` are used where configured; run via `uv run ruff` / `uv run mypy` if available.
@@ -105,7 +102,6 @@ Do **not** hardcode Python versions or paths; respect `.python-version` and mise
 
 - Check `src/agent/README.md` for the full agent CLI / profile / proxy documentation.
 - Check `src/converter/decompile/README.md` for decompile/extract documentation.
-- Check `src/converter/compose/README.md` for compose/apply/restore documentation.
 - Use the skills in `.agents/skills/` when applicable (e.g. `git-commit` for commits, `context-map` before large changes).
 - If you need to change package metadata, edit `pyproject.toml` and regenerate `uv.lock` with `uv lock`.
 

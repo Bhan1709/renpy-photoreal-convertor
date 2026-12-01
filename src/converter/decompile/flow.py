@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import subprocess
-import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -14,16 +12,13 @@ from rich.text import Text
 
 from cli import (
     MAUVE,
-    Choice,
     console,
     counted,
     error,
     info,
-    is_interactive,
     kv,
     print_panel,
     rule,
-    select,
     success,
 )
 from converter.utility.immutability import freeze_mapping, thaw_json
@@ -200,10 +195,7 @@ def prepare_game(
     try:
         config_out = write_config(
             dest,
-            source_game=source_game_dir.name,
             source_path=source_game_dir,
-            extracted_archives=extracted,
-            image_categories=image_categories,
             config_path=config_path,
         )
     except Exception as exc:  # noqa: BLE001
@@ -246,8 +238,7 @@ def process_game(
     r"""Run the full generalized decompile flow for one game.
 
     The core work is delegated to :func:`prepare_game`.  This compatibility
-    wrapper keeps the interactive follow-up prompt and the historical
-    dictionary summary API.
+    wrapper keeps the historical dictionary summary API.
     """
     result = prepare_game(
         renpy_games=renpy_games,
@@ -260,60 +251,19 @@ def process_game(
     if not result.success:
         return summary
 
-    note = Text.from_markup(
-        "[dim]Compose scans every script in the game folder; remove unwanted "
-        "scripts there before composing.[/dim]"
-    )
-
     console.print()
     print_panel(
         Group(
-            Text("Next step: compose photoreal composites", style="bold blue"),
-            Text.from_markup("  [cyan]mise run compose[/cyan]"),
+            Text("Decompile flow complete", style="bold blue"),
             Text.from_markup(
-                "[dim]Offers compose, clean+compose, review, verify, apply, "
-                "and restore.[/dim]"
+                "[dim]The readable scripts and the game configuration are in "
+                "place.[/dim]"
             ),
-            Text(""),
-            note,
         ),
         title="Decompile flow complete",
         style=MAUVE,
     )
     console.print()
-
-    if dry_run or not is_interactive():
-        if not is_interactive():
-            info("No interactive terminal detected. Run 'mise run compose' when ready.")
-        return summary
-
-    choice = select(
-        "Continue to the compose menu?",
-        choices=[
-            Choice(
-                title="Yes, open the compose menu",
-                value="compose",
-                shortcut_key="y",
-            ),
-            Choice(
-                title="Exit (run 'mise run compose' later)",
-                value="quit",
-                shortcut_key="x",
-            ),
-        ],
-        default="compose",
-        use_shortcuts=True,
-    )
-
-    if choice is None:
-        info("Cancelled. The compose step was not started.")
-        return summary
-
-    if choice == "compose":
-        cmd = [sys.executable, "-m", "converter.compose"]
-        info(f"Running: {' '.join(cmd)}")
-        summary["compose_exit_code"] = subprocess.run(cmd, check=False).returncode
-        return summary
 
     return summary
 

@@ -339,15 +339,8 @@ def test_owned_modules_do_not_define_mutable_module_state() -> None:
     module_roots = tuple(source_root / name for name in ("agent", "cli", "converter"))
     violations: list[str] = []
 
-    # injected_probe.py is not a host module: it is source text copied into a
-    # disposable Ren'Py runtime, where per-probe globals are the intended state.
-    injected_probe = (
-        source_root / "converter" / "compose" / "runtime_probe" / "injected_probe.py"
-    )
     for module_root in module_roots:
         for path in sorted(module_root.rglob("*.py")):
-            if path == injected_probe:
-                continue
             tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
             for violation in _scan_mutable_bindings(tree):
                 violations.append(

@@ -16,8 +16,7 @@ folder. The generalized flow:
 4. **Decompile** every `.rpyc` into a sibling `.rpy`.
 5. **Detect image categories** (`bg`, `gui`, `char`, `scene`) by folder name or
    Pillow color mode, and store the naming map in `src/converter/config.json`.
-6. **Write config.json** with the discovered scripts, extracted archives, and
-   image categories.
+6. **Write config.json** with the discovered scripts and runtime paths.
 
 It can be used both as a CLI tool and as importable Python functions.
 
@@ -86,16 +85,7 @@ python src\converter\decompile\decompile.py
 mise run decompile
 ```
 
-When decompile finishes it points you at the next step:
-
-```bash
-mise run compose
-```
-
-Compose is the single entry point for the photoreal pass: it offers clean,
-compose, clean+compose, review, and apply. It scans the scripts actually
-present in the game folder; no exclusion-pattern prompt or sync step exists.
-To drop a script from the pass, delete it from the game folder.
+When decompile finishes it prints a short summary of what was staged.
 
 ### Via Python Import
 
@@ -105,7 +95,7 @@ from converter.decompile import prepare_game, process_game
 # Process the first game found under src/renpy_game without prompting
 prepare_game()
 
-# Run the same core flow with the optional interactive compose follow-up
+# Run the same core flow and print the summary panel
 process_game()
 ```
 
@@ -113,7 +103,6 @@ process_game()
 
 ```bash
 mise run decompile                    # Full generalized flow
-mise run compose                      # Next step: compose menu
 ```
 
 ---
@@ -188,10 +177,10 @@ known Ren'Py folder names. Falls back to Pillow color mode (`RGBA → char`,
 
 ### Config
 
-#### `write_config(game_folder, source_game, source_path, extracted_archives=None, image_categories=None, config_path=...)`
-Writes `src/converter/config.json` with the discovered scripts, extracted
-archives, and image categories. Existing user-controlled compose settings are
-preserved, and the file is replaced atomically.
+#### `write_config(game_folder, source_path, config_path=...)`
+Writes `src/converter/config.json` with the staged game folder, source and
+runtime paths, the active root script set, and the output/report directories.
+The file is replaced atomically.
 
 #### `load_config(config_path=...)`
 Loads `config.json`; returns `{}` if missing or invalid.
@@ -207,7 +196,7 @@ overlap the source game's folder.
 **Returns:** typed `DecompileRun` result.
 
 #### `process_game(renpy_games=..., dest=..., config_path=..., *, dry_run=False)`
-Runs `prepare_game()` and then offers the interactive compose follow-up.
+Runs `prepare_game()` and then prints the completion panel.
 
 **Returns:** summary dict.
 
@@ -278,25 +267,9 @@ needed.
 **Mode-based fallback**: when no category folders exist, each image is
 classified by its Pillow color mode (lazy header read, no pixel decode):
 `RGBA → char`, `RGB → scene`. Stored with
-`classification_method: "mode_based"`. This diagnostic classification does not
-define folder names, so compose requires a manual folder-based mapping before
-it can use that config.
+`classification_method: "mode_based"`.
 
 Image extensions handled: `.png`, `.webp`, `.avif`, `.jpeg`, `.jpg`.
-
-Example config output:
-
-```json
-"image_categories": {
-  "classification_method": "folder_based",
-  "image_categories": {
-    "bg": "archive/bgs",
-    "char": "archive/chars",
-    "gui": "archive/gui",
-    "scene": "archive/xxx"
-  }
-}
-```
 
 ---
 
@@ -312,10 +285,6 @@ run = "uv run pytest"
 [tasks.decompile]
 description = "Decompile a Ren'Py game (interactive: clean, decompile, clean+decompile, or quit)"
 run = "python -m converter.decompile"
-
-[tasks.compose]
-description = "Compose a Ren'Py game (interactive: clean, compose, clean+compose, review, apply)"
-run = "python -m converter.compose"
 ```
 
 ### `pyproject.toml` (dependencies)

@@ -1,6 +1,6 @@
 """Converter subpackage: shared utilities for Ren'Py game conversion.
 
-Subpackages (decompile, compose, …) can reuse tqdm-based progress reporting
+Subpackages (decompile, …) can reuse tqdm-based progress reporting
 defined here.
 
 This module also provides the ``renpy-photoreal-vn-converter`` console script
@@ -29,16 +29,8 @@ def _main() -> None:
         "Decompile scripts and extract game archives.",
     )
     command(
-        "mise run compose",
-        "Create, review, and apply photoreal composites.",
-    )
-    command(
         "python -m agent",
         "Launch OpenCode with an Ollama or NVIDIA model profile.",
-    )
-    command(
-        "python -m converter.pipeline",
-        "Run decompile and compose in one workflow.",
     )
     console.print()
     info("Add --help to any command to see its options.")

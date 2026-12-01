@@ -1,36 +1,13 @@
-"""Shared utility modules for the converter subpackages.
+"""Shared utility modules for the converter subpackage.
 
-Provides tqdm-based progress reporting reused across subpackages
-(decompile, compose, …), atomic publication helpers, manifest-bundle
-locking/recovery, and shared live-path containment validation.
+Provides tqdm-based progress reporting reused across the subpackage and
+shared live-path containment validation.
 """
 
 from __future__ import annotations
 
 from tqdm.rich import tqdm  # type: ignore[import-untyped]
 
-from .atomic import (
-    AtomicWriteError,
-    atomic_copy_file,
-    atomic_replace_directory,
-    atomic_write_bytes,
-    atomic_write_bytes_files,
-    atomic_write_json,
-    atomic_write_json_files,
-    atomic_write_text,
-    directory_transaction_journal_path,
-    fsync_parent,
-    json_payload_digest,
-    recover_directory_transaction_journal,
-    recover_orphan_directory_transaction_stages,
-    recover_transaction_journal,
-)
-from .game_scripts import (
-    GAME_SCRIPT_FILE_SUFFIXES,
-    GAME_SCRIPT_JOURNAL_NAME,
-    game_script_journal_path,
-    game_script_transaction_paths,
-)
 from .immutability import (
     JsonScalar,
     JsonValue,
@@ -38,106 +15,20 @@ from .immutability import (
     freeze_mapping,
     thaw_json,
 )
-from .manifest_bundle import (
-    BUNDLE_JOURNAL_NAME,
-    BUNDLE_OWNER_REGISTRY_NAME,
-    LockRegistry,
-    ManifestBundlePathError,
-    bundle_journal_metadata,
-    bundle_journal_path,
-    bundle_lock_path,
-    bundle_owner_registry_path,
-    bundle_paths,
-    bundle_support_paths,
-    category_digest_map,
-    game_script_lock,
-    game_script_lock_path,
-    manifest_bundle_lock,
-    recover_manifest_bundle,
-    register_bundle_owner,
-    validate_manifest_index_path,
-)
-from .manifest_paths import (
-    MANIFEST_BUNDLE_VERSION,
-    MANIFEST_CATEGORIES,
-    ManifestIntegrityError,
-    ManifestPathError,
-    VerifiedCategoryManifest,
-    load_verified_category_manifests,
-    read_verified_category_manifests,
-    resolve_category_manifest_paths,
-    resolve_category_reference,
-    verify_category_manifest_digests,
-)
 from .safe_paths import (
     UnsafePathError,
-    game_script_relative_path,
-    resolve_absolute_under_root,
-    resolve_game_output_path,
-    resolve_game_script_path,
     resolve_under_root,
     safe_relative_path,
-    validate_generated_image_relative,
 )
 
 __all__ = [
-    "BUNDLE_JOURNAL_NAME",
-    "BUNDLE_OWNER_REGISTRY_NAME",
-    "GAME_SCRIPT_FILE_SUFFIXES",
-    "GAME_SCRIPT_JOURNAL_NAME",
-    "MANIFEST_BUNDLE_VERSION",
-    "MANIFEST_CATEGORIES",
-    "AtomicWriteError",
     "JsonScalar",
     "JsonValue",
-    "LockRegistry",
-    "ManifestBundlePathError",
-    "ManifestIntegrityError",
-    "ManifestPathError",
     "UnsafePathError",
-    "VerifiedCategoryManifest",
-    "atomic_copy_file",
-    "atomic_replace_directory",
-    "atomic_write_bytes",
-    "atomic_write_bytes_files",
-    "atomic_write_json",
-    "atomic_write_json_files",
-    "atomic_write_text",
-    "bundle_journal_metadata",
-    "bundle_journal_path",
-    "bundle_lock_path",
-    "bundle_owner_registry_path",
-    "bundle_paths",
-    "bundle_support_paths",
-    "category_digest_map",
-    "directory_transaction_journal_path",
     "freeze_json",
     "freeze_mapping",
-    "fsync_parent",
-    "game_script_journal_path",
-    "game_script_lock",
-    "game_script_lock_path",
-    "game_script_relative_path",
-    "game_script_transaction_paths",
-    "json_payload_digest",
-    "load_verified_category_manifests",
-    "manifest_bundle_lock",
-    "read_verified_category_manifests",
-    "recover_directory_transaction_journal",
-    "recover_manifest_bundle",
-    "recover_orphan_directory_transaction_stages",
-    "recover_transaction_journal",
-    "register_bundle_owner",
-    "resolve_absolute_under_root",
-    "resolve_category_manifest_paths",
-    "resolve_category_reference",
-    "resolve_game_output_path",
-    "resolve_game_script_path",
     "resolve_under_root",
     "safe_relative_path",
     "thaw_json",
     "tqdm",
-    "validate_generated_image_relative",
-    "validate_manifest_index_path",
-    "verify_category_manifest_digests",
 ]
