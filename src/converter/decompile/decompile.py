@@ -93,8 +93,7 @@ def _run_pipeline(dry_run: bool = False) -> int:
             ("Config written", str(result.get("config"))),
         ],
     )
-    compose_exit_code = result.get("compose_exit_code")
-    return int(compose_exit_code) if isinstance(compose_exit_code, int) else 0
+    return 0
 
 
 def _clean_decompile(dry_run: bool = False) -> int:

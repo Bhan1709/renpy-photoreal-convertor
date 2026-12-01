@@ -15,7 +15,18 @@ from converter.decompile import (
 )
 from converter.decompile import config as config_module
 from converter.decompile.config import load_config, write_config
-from converter.decompile.extract import ArchiveExtraction
+
+EXPECTED_CONFIG_FIELDS = {
+    "game_folder",
+    "source_path",
+    "runtime_base",
+    "runtime_executable",
+    "runtime_version",
+    "launcher_name",
+    "active_script_set",
+    "output_dir",
+    "report_dir",
+}
 
 
 def test_write_config_preserves_only_runtime_fields(
@@ -49,6 +60,8 @@ def test_write_config_preserves_only_runtime_fields(
                 "character_manifest_path": "custom/reports/characters.json",
                 "declaration_path": "game/zz_generated_composites.rpy",
                 "report_path": "custom/reports/report.json",
+                "runtime_version": "8.3.1",
+                "launcher_name": "Example.py",
             }
         ),
         encoding="utf-8",
@@ -56,42 +69,54 @@ def test_write_config_preserves_only_runtime_fields(
 
     written = write_config(
         game_folder,
-        source_game="Example",
         source_path=tmp_path / "runtime",
-        extracted_archives=[
-            ArchiveExtraction(
-                archive=game_folder / "archive.rpa",
-                extracted_folder=game_folder / "archive",
-                files_extracted=1,
-            )
-        ],
-        image_categories={"classification_method": "folder_based"},
         config_path=config_path,
     )
 
     payload = json.loads(written.read_text(encoding="utf-8"))
-    assert "schema" not in payload
+    assert set(payload) == EXPECTED_CONFIG_FIELDS
     assert payload["active_script_set"] == ["script.rpy"]
-    assert payload["probe"]["max_candidates"] == 17
-    assert payload["probe"]["script_play_audit"] is True
-    assert payload["probe"]["script_play_audit_max_statements"] == 9
-    assert "default" in payload["determinism_profiles"]
-    assert payload["determinism_profiles"]["custom"] == {"seed": 9}
-    assert payload["render"]["policy"] == "unresolved-only"
+    assert payload["runtime_version"] == "8.3.1"
+    assert payload["launcher_name"] == "Example.py"
     assert payload["output_dir"] == "custom/composites"
     assert payload["report_dir"] == "custom/reports"
-    assert payload["runtime_manifest_path"] == "custom/reports/manifest.json"
-    assert payload["character_manifest_path"] == "custom/reports/characters.json"
-    assert payload["declaration_path"] == "game/zz_generated_composites.rpy"
-    assert payload["report_path"] == "custom/reports/report.json"
-    for obsolete in ("compose_modes", "path_aliases", "extracted_archives"):
+    for obsolete in (
+        "compose_modes",
+        "path_aliases",
+        "extracted_archives",
+        "source_game",
+        "probe",
+        "determinism_profiles",
+        "active_determinism_profile",
+        "render",
+        "runtime_manifest_path",
+        "character_manifest_path",
+        "declaration_path",
+        "report_path",
+        "image_categories",
+    ):
         assert obsolete not in payload
     assert not list(config_path.parent.glob("*.tmp"))
 
 
-def test_default_probe_keeps_script_play_audit_off() -> None:
-    assert config_module.DEFAULT_PROBE["script_play_audit"] is False
-    assert config_module.DEFAULT_PROBE["script_play_audit_max_statements"] == 64
+def test_write_config_emits_exactly_the_documented_fields(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    monkeypatch.setattr(config_module, "PROJECT_ROOT", tmp_path)
+    game_folder = tmp_path / "game"
+    game_folder.mkdir()
+    (game_folder / "script.rpy").write_text("label start:\n    pass\n", encoding="utf-8")
+
+    config_path = tmp_path / "config.json"
+    written = write_config(
+        game_folder,
+        source_path=tmp_path / "runtime",
+        config_path=config_path,
+    )
+
+    payload = json.loads(written.read_text(encoding="utf-8"))
+    assert set(payload) == EXPECTED_CONFIG_FIELDS
 
 
 def test_load_config_returns_empty_dict_for_non_object_json(tmp_path: Path) -> None:
@@ -119,7 +144,6 @@ def test_write_config_keeps_existing_file_when_serialisation_fails(
     with pytest.raises(TypeError):
         write_config(
             game_folder,
-            source_game="Example",
             source_path=tmp_path / "runtime",
             config_path=config_path,
         )

@@ -1,8 +1,6 @@
 {
-  "source_game": "CampMourningWood-0.25.0.1-pc",
   "game_folder": "src/renpy_game/game",
   "source_path": "src/renpy_game/CampMourningWood-0.25.0.1-pc",
-  "character_map_path": null,
   "runtime_base": "src/renpy_game/CampMourningWood-0.25.0.1-pc",
   "runtime_executable": "src/renpy_game/CampMourningWood-0.25.0.1-pc/lib/py3-windows-x86_64/python.exe",
   "runtime_version": "8.3.2",
@@ -29,48 +27,6 @@
     "work.rpy",
     "xxx.rpy"
   ],
-  "probe": {
-    "timeout_seconds": 14400.0,
-    "max_usages": 40000,
-    "max_candidates": 12000,
-    "max_output_bytes": 536870912,
-    "script_play_audit": false,
-    "script_play_audit_max_statements": 64,
-    "workspace_root": null
-  },
-  "determinism_profiles": {
-    "default": {
-      "seed": 1,
-      "language": "english",
-      "platform": "windows",
-      "variant": null,
-      "input_responses": [],
-      "menu_choices": [],
-      "persistent": {},
-      "label_entries": []
-    }
-  },
-  "active_determinism_profile": "default",
-  "render": {
-    "policy": "capability",
-    "validation_mode": "optimized",
-    "cache_enabled": true,
-    "workers": 8,
-    "output_format": "webp",
-    "blend_policy": "premultiplied",
-    "strict_proofs": true,
-    "cache_dir": "src/renpy_game/game/composites/cache",
-    "scope": {
-      "include_layered": true,
-      "background_prefixes": [
-        "bgs/"
-      ]
-    }
-  },
   "output_dir": "src/renpy_game/game/composites",
-  "report_dir": "src/renpy_game/game/composites/reports",
-  "runtime_manifest_path": "src/renpy_game/game/composites/reports/runtime_manifest.json",
-  "character_manifest_path": "src/renpy_game/game/composites/reports/character_manifest.json",
-  "declaration_path": "src/renpy_game/game/zz_generated_composites.rpy",
-  "report_path": "src/renpy_game/game/composites/reports/compose_report.json"
+  "report_dir": "src/renpy_game/game/composites/reports"
 }
