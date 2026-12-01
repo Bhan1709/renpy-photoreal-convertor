@@ -38,6 +38,13 @@ from ..runtime_manifest.schema import (
     UsageRecord,
     canonical_hash,
 )
+from .adoption import adoption_keys_for
+from .merge import (
+    MergeGroup,
+    analyze_merge_groups,
+    groups_from_manifest,
+    plan_for_group,
+)
 from .normalize import (
     declaration_name_for,
     generated_image_relative,
@@ -253,6 +260,250 @@ def _build_rewrites(
 
 def _number(value: JsonValue, default: float) -> float:
     return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else default
+
+
+def _merge_groups_from_manifest(
+    manifest: RuntimeManifest,
+    published: Mapping[str, RecipeRecord],
+) -> tuple[MergeGroup, ...]:
+    """Return the merge groups recorded in a previous manifest."""
+
+    return groups_from_manifest(manifest, published)
+
+
+def _asset_opacity(game_root: str | Path, path: str) -> str:
+    """Return ``"opaque"``, ``"transparent"``, or ``"unreadable"`` for one asset.
+
+    A merged overlay composite draws its members into one canvas.  When the
+    bottom member is fully opaque, that canvas holds exactly the pixels the
+    runtime drew when it stacked the members as separate sprites.  A
+    transparent bottom member would blend the upper member against the raw
+    bottom member instead of against the background, so such a group is not
+    merged.
+    """
+
+    source = resolve_source(Path(game_root).resolve(), path)
+    if source is None:
+        return "unreadable"
+    try:
+        with Image.open(source) as opened:
+            if opened.mode == "RGB":
+                return "opaque"
+            if opened.mode != "RGBA":
+                return "transparent"
+            alpha = opened.getchannel("A")
+            return "opaque" if alpha.getextrema() == (255, 255) else "transparent"
+    except (OSError, ValueError):
+        return "unreadable"
+
+
+def _merge_usage(group: MergeGroup, image_name: str) -> UsageRecord | None:
+    """Return the synthetic usage that binds one merged group.
+
+    A merged composite has no runtime proof of its own, so it needs a usage
+    to bind its declaration to.  The usage names the first statement of the
+    group: that statement is the one the merged show replaces.
+    """
+
+    for block in group.shows:
+        if not block:
+            continue
+        statement = block[0]
+        return UsageRecord(
+            statement_id=f"merge-{group.group_id}",
+            script=statement.script,
+            line=statement.line,
+            kind="show",
+            image_name=image_name,
+            compositor="expression",
+        )
+    return None
+
+
+def _merged_recipes(
+    recipes: Sequence[RecipeRecord],
+    manifest: RuntimeManifest,
+    *,
+    game_root: str | Path,
+    output_dir: str | Path,
+    suffix: str,
+    character_slugs: Mapping[str, str],
+    asset_hashes: Mapping[str, str],
+    diagnostics: list[str],
+    policy: str,
+    strict_proofs: bool,
+    hash_keys: frozenset[str],
+    proof_pixel_ids: frozenset[str],
+    proofs: Mapping[str, ProofRecord],
+    validated_stacks: frozenset[str],
+) -> tuple[tuple[RecipeRecord, ...], frozenset[str], tuple[UsageRecord, ...]]:
+    """Return one merged composite for every mergeable overlay group.
+
+    A merged composite carries the layers of every member of the group in
+    show order, so the host renders one image where the game used to stack
+    several.  The merged stack has no runtime proof of its own: the host
+    composites the same manifest-proven assets the runtime resolved, so the
+    stack is host-capable by construction.  The guards are evaluated exactly
+    like the guards of an ordinary recipe, so the capability policy decides
+    whether the merged stack may be published at all.
+
+    The second return value holds the recipe IDs of the members.  A member is
+    only ever shown inside its merged group, so its own composite is not
+    rendered any more.  The third return value holds the synthetic usages
+    that bind the merged declarations to their statements.
+    """
+
+    published = {
+        recipe.image_name: recipe
+        for recipe in recipes
+        if recipe.renderer in _RENDERED_RENDERERS and recipe.declaration_name
+    }
+    groups = _merge_groups_from_manifest(manifest, published)
+    if not groups:
+        groups = analyze_merge_groups(
+            manifest.game.active_script_set,
+            game_root,
+            published,
+        )
+    merged: list[RecipeRecord] = []
+    merge_usages: list[UsageRecord] = []
+    suppressed: set[str] = set()
+    for group in groups:
+        members = [published.get(path) for path in group.paths]
+        if any(member is None for member in members):
+            continue
+        member_recipes = [member for member in members if member is not None]
+        opacity = _asset_opacity(game_root, group.paths[0])
+        if opacity != "opaque":
+            reason = (
+                "has no readable bottom overlay"
+                if opacity == "unreadable"
+                else "has a transparent bottom overlay"
+            )
+            diagnostics.append(
+                f"merge group {group.group_id} {reason} and stays unmerged"
+            )
+            continue
+        sizes = {member.size for member in member_recipes}
+        if len(sizes) != 1:
+            diagnostics.append(
+                f"merge group {group.group_id} has members with different canvases"
+            )
+            continue
+        layers = tuple(
+            layer for member in member_recipes for layer in member.layers
+        )
+        if not layers:
+            continue
+        size = member_recipes[0].size
+        usage_id = f"merge-{group.group_id}"
+        image_name = f"composites/merged/{group.group_id}"
+        usage = _merge_usage(group, image_name)
+        if usage is None:
+            diagnostics.append(
+                f"merge group {group.group_id} has no show statement and stays unmerged"
+            )
+            continue
+        try:
+            recipe_id = recipe_id_for(layers, size, "pillow", (), (usage_id,))
+        except ResolutionError as exc:
+            diagnostics.append(f"merge group {group.group_id} has no identity: {exc}")
+            continue
+        source_paths = tuple(layer.path for layer in layers)
+        preliminary = RecipeRecord(
+            recipe_id=recipe_id,
+            renderer="pillow",
+            size=size,
+            layers=layers,
+            compositor="expression",
+            image_name=image_name,
+            declaration_name=group.merged_key,
+            usage_ids=(usage_id,),
+            proof_ids=(),
+            source_hashes=_normalized_source_hashes(asset_hashes, layers),
+            guards={
+                "canvas_known": True,
+                "host_capable": True,
+                "placement_valid": True,
+                "no_animations": True,
+                "interaction_valid": True,
+                "selection_resolved": True,
+                "condition_switch_resolved": False,
+                "output_image": generated_image_relative(
+                    recipe_id,
+                    output_dir,
+                    game_root,
+                    suffix=suffix,
+                    source_paths=source_paths,
+                    image_name="merged",
+                    character_ids=(),
+                    character_slugs=character_slugs,
+                ),
+                "declaration_hash": "",
+                "declaration_projection": {},
+            },
+            stack_hash=canonical_hash(
+                {
+                    "merge": group.group_id,
+                    "layers": [layer.to_dict() for layer in layers],
+                    "size": list(size),
+                }
+            ),
+        )
+        evaluated = evaluate_guards(
+            preliminary,
+            manifest,
+            policy,
+            strict_proofs,
+            hash_keys,
+            proof_pixel_ids,
+            proofs_by_id=proofs,
+            validated_stacks=validated_stacks,
+        )
+        renderer_value = evaluated.get("renderer")
+        if renderer_value != "pillow":
+            diagnostics.append(
+                f"merge group {group.group_id} stays unmerged: the merged stack "
+                "is not host-exact"
+            )
+            diagnostics.extend(_reason_strings(evaluated.get("reasons", ())))
+            continue
+        guards = _mutable_guards(evaluated)
+        # The merge-specific guards describe the group, not the render, so
+        # they are restored after the guard evaluation replaced the mapping.
+        guards.update(
+            {
+                "merged_stack": True,
+                "fallback_image": group.fallback_path,
+                "merge_members": tuple(group.paths),
+                "merge_plan": plan_for_group(group),
+                # The runtime stacked the members as separate sprites, so the
+                # merged raster has to use the same pygame blit arithmetic.
+                "blend_policy": "proof_exact",
+            }
+        )
+        recipe = RecipeRecord(
+            recipe_id=recipe_id,
+            renderer="pillow",
+            size=size,
+            layers=layers,
+            compositor="expression",
+            image_name=image_name,
+            declaration_name=group.merged_key,
+            usage_ids=(usage_id,),
+            proof_ids=(),
+            source_hashes=preliminary.source_hashes,
+            guards=guards,
+            stack_hash=preliminary.stack_hash,
+            character_ids=(),
+            diagnostics=_append_unique(
+                (), _reason_strings(guards.get("reasons", ()))
+            ),
+        )
+        merged.append(recipe)
+        merge_usages.append(usage)
+        suppressed.update(member.recipe_id for member in member_recipes)
+    return tuple(merged), frozenset(suppressed), tuple(merge_usages)
 
 
 def _layers_from_proof(proof: ProofRecord, image_name: str) -> tuple[RecipeLayer, ...]:
@@ -660,7 +911,18 @@ def build_recipe_records(
 
     recipes: list[RecipeRecord] = []
     rewrites: list[RewriteRecord] = []
-    for group in _merge_groups(groups, diagnostics):
+    merged_groups = _merge_groups(groups, diagnostics)
+    # A composite whose source is an asset file was never a registered Ren'Py
+    # image: the original ``show expression "path"`` statement loaded the file
+    # directly.  Such a composite publishes under a synthetic registry key
+    # whose first token is unique per asset, so independent overlays keep
+    # their own sprite tag instead of replacing one another.
+    adoption_keys = adoption_keys_for(
+        group.image_name
+        for group in merged_groups
+        if group.image_name not in images_by_name
+    )
+    for group in merged_groups:
         source_hashes = _normalized_source_hashes(asset_hashes, group.layers)
         source_paths = tuple(layer.path for layer in group.layers)
         preliminary_id = recipe_id_for(
@@ -677,8 +939,12 @@ def build_recipe_records(
             layers=group.layers,
             compositor=group.compositor,
             image_name=group.image_name,
-            declaration_name=declaration_name_for(
-                group.image_name, group.attributes, preliminary_id
+            declaration_name=(
+                adoption_keys[group.image_name]
+                if group.image_name in adoption_keys
+                else declaration_name_for(
+                    group.image_name, group.attributes, preliminary_id
+                )
             ),
             usage_ids=group.usage_ids,
             proof_ids=group.proof_ids,
@@ -754,8 +1020,12 @@ def build_recipe_records(
             evaluated = freeze_mapping(final_guards)
         guards = _mutable_guards(evaluated)
         try:
-            declaration_name = declaration_name_for(
-                group.image_name, group.attributes, recipe_id
+            declaration_name = (
+                adoption_keys[group.image_name]
+                if group.image_name in adoption_keys
+                else declaration_name_for(
+                    group.image_name, group.attributes, recipe_id
+                )
             )
         except ResolutionError as exc:
             diagnostics.append(
@@ -786,6 +1056,41 @@ def build_recipe_records(
         recipes.append(recipe)
 
     recipes = list(_mark_declaration_conflicts(tuple(recipes), diagnostics))
+    merged_recipes, suppressed_members, merge_usages = _merged_recipes(
+        recipes,
+        manifest,
+        game_root=game_root,
+        output_dir=output_dir,
+        suffix=suffix,
+        character_slugs=character_slugs,
+        asset_hashes=asset_hashes,
+        diagnostics=diagnostics,
+        policy=policy,
+        strict_proofs=strict_proofs,
+        hash_keys=hash_keys,
+        proof_pixel_ids=proof_pixel_ids,
+        proofs=proofs,
+        validated_stacks=validated_stacks,
+    )
+    for usage in merge_usages:
+        usages[usage.statement_id] = usage
+    if suppressed_members:
+        # A merged member is only ever shown inside its merged group, so its
+        # own composite is never rendered.
+        recipes = [
+            replace(
+                recipe,
+                renderer="unresolved",
+                diagnostics=_append_unique(
+                    recipe.diagnostics,
+                    ("merged into a merged overlay composite",),
+                ),
+            )
+            if recipe.recipe_id in suppressed_members
+            else recipe
+            for recipe in recipes
+        ]
+    recipes.extend(merged_recipes)
     published = replace(manifest, recipes=tuple(recipes))
     finalized: list[RecipeRecord] = []
     for recipe in recipes:
@@ -805,6 +1110,7 @@ def build_recipe_records(
     return replace(
         manifest,
         recipes=tuple(recipes),
+        usages=tuple(usages.values()),
         rewrites=tuple(rewrites),
         diagnostics=tuple(dict.fromkeys(diagnostics)),
     )

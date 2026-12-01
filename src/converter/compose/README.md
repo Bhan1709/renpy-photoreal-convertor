@@ -319,8 +319,86 @@ Underscores remain part of one image token, so `you ye9_3` is not emitted as
 When one image name resolves to several runtime-proven states, the proxy also
 checks the exact store projection recorded by the probe. Duplicate names are
 published only when every pair has a mutually exclusive projected value;
-otherwise the recipes stay unresolved. Live script lines are not rewritten and
-no `composite_id` attribute is added.
+otherwise the recipes stay unresolved. No `composite_id` attribute is added.
+
+A `show expression "path"` statement never reaches the image registry:
+Ren'Py's `easy.displayable` turns a quoted path that contains a dot straight
+into `renpy.store.Image(path)`, which loads the file and bypasses
+`renpy.store.images`. Apply therefore rewrites the operand of every
+`show expression "path"` and `hide expression "path"` statement whose asset
+has a published composite to the registry key that publishes it:
+
+```renpy
+show expression "xxx/alien/alien3Eye.png"
+hide expression "xxx/alien/alien3Eye.png"
+```
+
+become
+
+```renpy
+show compose_xxx_alien_alien3Eye_png_1a2b3c4d
+hide compose_xxx_alien_alien3Eye_png_1a2b3c4d
+```
+
+The key is a single identifier whose first token is unique per asset, because
+Ren'Py derives a sprite tag from the first token of an image name and keeps
+one sprite per tag: a path-like key such as `xxx alien alien3Eye png` would
+give every `xxx/...` overlay the same tag and the overlays would stop
+stacking. The `hide` form is rewritten with the `show` form so a renamed
+sprite is still removed. Bare expression names and statements whose asset has
+no published composite are left untouched, and the rewrite is idempotent.
+Every rewritten script joins the same compare-and-swap transaction as the
+declaration and the report, so a failed write leaves the game folder
+unchanged. The generated proxy keeps the original asset file as its fallback,
+so an overlay still renders when no composite matches the current scene.
+
+Apply touches only the operand of an expression statement. No other live
+script line is rewritten.
+
+## Merging expression overlays
+
+Two `show expression "path"` overlays that always appear together can be
+rendered as one composite instead of two. Recipe construction finds those
+groups in the live scripts and publishes one merged composite per group; the
+merged image carries the layers of every member in show order, so the host
+renders one image where the game used to stack several. The individual
+composites of the members are not rendered any more.
+
+The analysis is strict, because a merge changes what the game draws:
+
+- a statement with an `at`/`as`/`onlayer`/`zorder`/`behind` clause, an ATL
+  block, or a `with` transition is never merged, because the clause would
+  then apply to the whole merged sprite;
+- the members of a group must always be shown together, in the same order,
+  and always be hidden together: a member that is ever shown on its own keeps
+  its own composite, and a dialogue line between two overlays keeps them
+  apart;
+- every member must have a published composite, and all members must share
+  one canvas size, because the merged canvas has to place every member
+  exactly where the original sprite placed it;
+- the bottom member must be fully opaque: the merged canvas draws the upper
+  member against the bottom member, which only reproduces the runtime's
+  sprite stack when the bottom member hides the background completely.
+
+The merged composite has no runtime proof of its own, because the runtime
+never drew the group as one stack. Its guards are evaluated like the guards
+of every other recipe, so the capability policy decides whether it may be
+published: a policy that disables the host tier leaves the group unmerged.
+The merged raster is rendered with the runtime's own pygame blit arithmetic,
+so it is pixel-identical to the sprite stack it replaces.
+
+Apply rewrites the statements of a merged group: the first show becomes the
+merged show, the other shows of the group become comments, and the same
+happens for the hides. All members share one canvas size, so every member
+sprite occupied the same screen rectangle and the merged sprite occupies that
+rectangle too. The merged composite is published under its own registry key
+and falls back to the first overlay of the group.
+
+The statement plan of every merged group is recorded in the manifest, so a
+later compose run keeps the same merged composite even after the live
+scripts were rewritten. The merged declaration is bound to a synthetic usage
+that names the first statement of the group, because the merged stack has no
+runtime proof of its own.
 
 Restore remains a sibling capability that removes the generated declarations
 and recovers the original game folder from source. It is never run by compose
