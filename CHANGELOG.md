@@ -7,6 +7,8 @@ to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.1.0-decompile] - 2026-11-30
+
 > **Current-state note:** the converter is currently a decompile-stage
 > toolkit. `python -m converter.decompile` (or `mise run decompile`) finds the
 > first `game` folder under `src/renpy_game`, stages the relevant files into
@@ -56,4 +58,7 @@ to [Semantic Versioning](https://semver.org/).
 
 - The photoreal conversion pipeline is not implemented; the project currently stops at the decompile stage.
 - No real Ren'Py game is available in CI; tests use synthetic archives and mocked boundaries, with no end-to-end decompile fixture.
+
+[Unreleased]: https://github.com/Bhan1709/renpy-photoreal-convertor/compare/v0.1.0-decompile...HEAD
+[0.1.0-decompile]: https://github.com/Bhan1709/renpy-photoreal-convertor/releases/tag/v0.1.0-decompile
 
