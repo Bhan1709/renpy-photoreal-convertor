@@ -332,7 +332,7 @@ def _merged_recipes(
     hash_keys: frozenset[str],
     proof_pixel_ids: frozenset[str],
     proofs: Mapping[str, ProofRecord],
-    validated_stacks: frozenset[str],
+    validated_stacks: AbstractSet[str] | None,
 ) -> tuple[tuple[RecipeRecord, ...], frozenset[str], tuple[UsageRecord, ...]]:
     """Return one merged composite for every mergeable overlay group.
 
