@@ -29,6 +29,10 @@ def _main() -> None:
         "Decompile scripts and extract game archives.",
     )
     command(
+        "mise run composite",
+        "Generate composites/sprites and manifests from staged scripts.",
+    )
+    command(
         "python -m agent",
         "Launch OpenCode with an Ollama or NVIDIA model profile.",
     )

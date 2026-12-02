@@ -21,3 +21,7 @@ run = "uv run pytest"
 [tasks.decompile]
 description = "Decompile a Ren'Py game (interactive: clean, decompile, clean and decompile, or exit)"
 run = "python -m converter.decompile"
+
+[tasks.composite]
+description = "Generate composites/sprites and manifests from the staged Ren'Py game"
+run = "python -m converter.composite"
