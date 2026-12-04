@@ -9,6 +9,7 @@ import typer
 from cli import console, error, kv, loading, rule, success, warning
 
 from .generator import CompositeGenerator
+from .gui_filter import GUI_FILTER_MODES
 
 app = typer.Typer(add_completion=False, help="Generate composites/sprites from staged Ren'Py game scripts.")
 
@@ -25,9 +26,11 @@ def main(
         help="Generation mode: static (default), introspect (runtime shard), both (runtime render + manifests).",
     ),
     workers: int = typer.Option(
-        8,
+        16,
         "--workers",
-        help="Render process pool size (per-sprite decode-once, memory compositing).",
+        help="Render process pool size (per-sprite decode-once, memory compositing). "
+        "Benchmarked on the reference machine: 8 workers 131 ms/state, 12 -> 102, "
+        "16 -> 97 (memory-bandwidth capped; 16 is the measured best).",
     ),
     playthrough: bool = typer.Option(
         False,
@@ -55,16 +58,48 @@ def main(
             "unobserved-constructible). Off by default."
         ),
     ),
+    gui_filter: str = typer.Option(
+        "off",
+        "--gui-filter",
+        help=(
+            "GUI/UI filtering mode: off (classify only, default), engine "
+            "(Ren'Py common screens), standard (engine + canonical Ren'Py "
+            "GUI names), assets (standard + GUI-only screens with no story "
+            "actions), all (assets + GUI-only image composites). Filtered "
+            "composites stay in the manifest with status 'filtered'."
+        ),
+    ),
     bench: int = typer.Option(
         0,
         "--bench",
         help="Render only the N heaviest sprites with per-stage timing (measurement harness).",
     ),
+    introspect_timeout: float = typer.Option(
+        1200.0,
+        "--introspect-timeout",
+        help="Subprocess timeout for one introspection run in seconds. Must exceed the "
+        "hook's internal budgets (walk + state resolution + screens), which are derived "
+        "from this value.",
+    ),
+    allow_static_fallback: bool = typer.Option(
+        False,
+        "--allow-static-fallback/--no-allow-static-fallback",
+        help=(
+            "Permit the old static parser pipeline when the runtime worker fails. "
+            "Default off: a runtime failure is loud (exit 1) instead of silently "
+            "producing unfaithful static output."
+        ),
+    ),
 ) -> None:
     try:
+        if gui_filter not in GUI_FILTER_MODES:
+            error("--gui-filter must be one of: " + ", ".join(GUI_FILTER_MODES))
+            raise typer.Exit(code=2)
         gen = CompositeGenerator.from_config(config)
         if mode == "introspect":
-            _run_introspection(gen, enumerate_unobserved=enumerate_unobserved)
+            _run_introspection(
+                gen, enumerate_unobserved=enumerate_unobserved, timeout=introspect_timeout
+            )
             return
         if mode not in ("static", "both"):
             error("--mode must be one of: static, introspect, both")
@@ -74,6 +109,7 @@ def main(
             runtime_probe=runtime_probe,
             output_format=output_format,
             clean=clean,
+            introspect_timeout=introspect_timeout,
             workers=workers,
             playthrough=playthrough,
             max_interactions=max_interactions,
@@ -82,12 +118,12 @@ def main(
             effort=effort,
             enumerate_unobserved=enumerate_unobserved,
             bench=bench,
+            allow_static_fallback=allow_static_fallback,
+            gui_filter=gui_filter,
         )
         if summary.get("engine") == "runtime-bench":
             _print_bench(summary)
             return
-        if summary.get("composites_errored") or summary.get("engine") == "runtime-failed":
-            raise typer.Exit(code=1)
         if summary.get("composites_errored") or summary.get("engine") == "runtime-failed":
             raise typer.Exit(code=1)
     except Exception as exc:
@@ -111,13 +147,21 @@ def _print_bench(summary: dict) -> None:
         )
 
 
-def _run_introspection(gen: CompositeGenerator, *, enumerate_unobserved: bool = False) -> None:
+def _run_introspection(
+    gen: CompositeGenerator,
+    *,
+    enumerate_unobserved: bool = False,
+    timeout: float = 900.0,
+) -> None:
     from .runtime_export import run_introspection
 
     out_dir = gen.config.report_dir / "shards"
     with loading("Running Ren'Py runtime introspection (headless worker)"):
         result = run_introspection(
-            gen.config, out_dir, enumerate_unobserved=enumerate_unobserved
+            gen.config,
+            out_dir,
+            enumerate_unobserved=enumerate_unobserved,
+            timeout=timeout,
         )
     rule("Runtime introspection")
     if not result.ok:

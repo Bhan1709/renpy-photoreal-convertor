@@ -17,11 +17,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .gui_filter import classify_and_filter
 from .models import ComponentRef
 
 RENDERABLE_KINDS = ("file", "image")
@@ -106,6 +108,16 @@ def to_component_ref(comp: dict[str, Any]) -> ComponentRef:
         crop_tuple = tuple(int(v) if v is not None and int(v) >= 0 else 0 for v in crop)  # type: ignore[assignment]
     alpha = comp.get("alpha")
     zoom = comp.get("zoom")
+    zoom_y = comp.get("zoom_y")
+    def _anchor(v: Any) -> float | None:
+        # Preserve int vs float: float = fraction of the child size,
+        # int = absolute pixels (mirrors renpy's position semantics).
+        if isinstance(v, bool) or not isinstance(v, (int, float)):
+            return None
+        return v
+
+    xanchor = _anchor(comp.get("xanchor"))
+    yanchor = _anchor(comp.get("yanchor"))
     return ComponentRef(
         source=str(comp.get("source", "")),
         kind=kind,
@@ -116,20 +128,40 @@ def to_component_ref(comp: dict[str, Any]) -> ComponentRef:
         transform=comp.get("transform"),
         x=int(comp.get("x", 0) or 0),
         y=int(comp.get("y", 0) or 0),
+        xanchor=xanchor,
+        yanchor=yanchor,
         zorder=int(comp.get("zorder", 0) or 0),
         flip_x=bool(comp.get("flip_x")),
         flip_y=bool(comp.get("flip_y")),
         alpha=float(alpha) if alpha is not None else None,
         zoom=float(zoom) if zoom is not None else None,
+        zoom_y=float(zoom_y) if zoom_y is not None else None,
         crop=crop_tuple,
     )
 
 
 def _fingerprint(components: list[ComponentRef]) -> str:
-    """Hash the full ordered stack (user point 4): never just the changed attr."""
+    """Hash the full ordered stack (user point 4): never just the changed attr.
+
+    Every visual input must be present or two states that differ only by a
+    transform (alpha, zoom, anchor) collapse into one and a grounded variant
+    is silently lost."""
     key = tuple(
         sorted(
-            (c.source, c.x, c.y, c.zorder, c.flip_x, c.flip_y, c.alpha, c.zoom, c.crop)
+            (
+                c.source,
+                c.x,
+                c.y,
+                c.zorder,
+                c.flip_x,
+                c.flip_y,
+                c.alpha,
+                c.zoom,
+                c.zoom_y,
+                c.crop,
+                c.xanchor,
+                c.yanchor,
+            )
             for c in components
         )
     )
@@ -157,28 +189,63 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
     if worker_states:
         states: list[RuntimeState] = []
         seen_fp: dict[str, str] = {}
+        # Pixel-identical states dropped here are recorded as aliases so the
+        # dropped attribute set still resolves to the kept file — otherwise a
+        # scripted state would have neither its own output nor a pointer.
+        state_aliases: dict[str, str] = {}
+        # States the pipeline could not resolve without guessing: a dim is
+        # assigned a value the walk cannot compute, so the store default
+        # would be a fabrication. Reported, never rendered.
+        unresolved: list[dict[str, Any]] = []
         used_suffixes: set[str] = set()
         for st in worker_states:
+            if st.get("renderable") is False:
+                # Unresolved: the state is real, but one of its dims is
+                # assigned a value the walk could not compute. Dropped here
+                # and counted — never rendered.
+                unresolved.append(
+                    {
+                        "attrs": st.get("attrs") or [],
+                        "state_tag": st.get("state_tag"),
+                        "assumed_dims": st.get("assumed_dims") or [],
+                    }
+                )
+                continue
             comps = [to_component_ref(c) for c in st.get("components", [])]
             comps = [c for c in comps if c.kind in RENDERABLE_KINDS]
             if not comps:
                 continue
             fp = _fingerprint(comps)
             if fp in seen_fp:
-                # Identical full stack from a different attribute set.
+                # Identical full stack from a different attribute set: alias
+                # it to the kept state instead of dropping it silently.
+                _attrs = st.get("attrs") or []
+                _tag = st.get("state_tag")
+                if _attrs:
+                    _sfx = f"__{'_'.join(_safe(a, 24) for a in _attrs)[:80]}"
+                elif _tag:
+                    _sfx = f"__{_safe(str(_tag), 80)}"
+                else:
+                    _sfx = "__base"
+                state_aliases.setdefault(_sfx, seen_fp[fp])
                 continue
             attrs = st.get("attrs", [])
             state_tag = st.get("state_tag")
-            if attrs:
-                safe = "_".join(_safe(a, 24) for a in attrs)[:80] or "variant"
-                suffix = f"__{safe}"
-            elif state_tag:
-                suffix = f"__{_safe(str(state_tag), 80)}"
-            else:
-                suffix = ""
+            # Name a state by EVERYTHING that distinguishes it: its attribute
+            # set AND the variable combo that produced it. Say-derived states
+            # share one attribute set across many sites while differing in
+            # their overrides; naming by attrs alone made the collision
+            # suffix grow without bound (`__ye10_2_3_4_5_6_7_8_9`).
+            parts = ["_".join(_safe(a, 24) for a in attrs)]
+            if state_tag:
+                parts.append(_safe(str(state_tag), 80))
+            base = "_".join(p for p in parts if p)[:80]
+            suffix = f"__{base}" if base else ""
             n = 2
             while suffix in used_suffixes:
-                suffix = f"{suffix}_{n}"
+                # Bounded: always re-derive from `base`, never re-append to a
+                # growing suffix.
+                suffix = f"__{base}~{n}"
                 n += 1
             used_suffixes.add(suffix)
             seen_fp[fp] = suffix
@@ -194,11 +261,24 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
                 "component_count": len(comps),
             }
             for extra_key in ("symbolic_overrides", "state_tag", "missing_groups",
-                              "missing_always_count"):
+                              "missing_always_count", "produced_by", "grounded_by",
+                              "progress_gated"):
                 if st.get(extra_key):
                     worker_state_meta[extra_key] = st[extra_key]
             states.append(RuntimeState(suffix=suffix, components=comps, state=worker_state_meta))
+        if state_aliases:
+            # Report the aliases through the first kept state's metadata so
+            # the manifest answers "which file does this attribute set map
+            # to?" for a state that was pixel-identical to another.
+            states[0].state["duplicate_state_aliases"] = dict(
+                sorted(state_aliases.items())
+            )
         if states:
+            if unresolved:
+                states[0].state["unresolved_states"] = unresolved
+                # Kept under the old key too: the manifest is a published
+                # artifact and downstream readers may still ask for it.
+                states[0].state["unreachable_states"] = unresolved
             return states
 
     comps = [to_component_ref(c) for c in image_def.get("components", [])]
@@ -281,7 +361,8 @@ def map_usages(
     """Attach every show/scene/hide site to the image(s) it references.
 
     A usage references images by tag (first name token) and, when the usage
-    names a full image name, by exact name too.
+    names a full image name, by exact name too. ``show_screen`` sites attach
+    to their screen composite.
     """
     by_tag: dict[str, list[str]] = defaultdict(list)
     by_name: set[str] = set()
@@ -293,7 +374,7 @@ def map_usages(
     seen: set[tuple[str, str, int]] = set()
     for u in usages:
         stmt = u.get("statement")
-        if stmt not in ("show", "scene", "hide"):
+        if stmt not in ("show", "scene", "hide", "show_screen", "say"):
             continue
         tag = u.get("tag")
         name = u.get("name")
@@ -334,6 +415,104 @@ def character_by_tag(characters: list[dict[str, Any]]) -> dict[str, dict[str, An
         if tag and tag not in out:
             out[tag] = c
     return out
+
+
+def _norm_key(s: Any) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(s).lower())
+
+
+# Asset folders that belong to the player character regardless of the display
+# name ("You" lives under chars/player*, and its sprites are tagged you*).
+_EXTRA_ALIASES = frozenset({"player", "playerfem", "playerghost", "you"})
+
+
+def _character_aliases(characters: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """normalized alias -> character record (display name, name tokens,
+    variable and the player-asset aliases)."""
+    out: dict[str, dict[str, Any]] = {}
+    for c in characters:
+        names: set[str] = set()
+        for k in (c.get("name"), c.get("variable")):
+            if k:
+                names.add(_norm_key(k))
+        for tok in re.split(r"[^A-Za-z0-9]+", str(c.get("name") or "")):
+            if tok:
+                names.add(_norm_key(tok))
+        if _norm_key(c.get("name")) == "you":
+            names |= _EXTRA_ALIASES
+        for n in names:
+            if n and n not in out:
+                out[n] = c
+    return out
+
+
+def resolve_character_owner(
+    tag: str,
+    sources: list[str],
+    characters: list[dict[str, Any]],
+    tags_map: dict[str, dict[str, Any]] | None = None,
+) -> str | None:
+    """Pick the owning character for a composite tag.
+
+    Order (most specific first):
+    1. exact image_tag match (e.g. ``am`` -> Amber)
+    2. asset-folder alias: a path segment naming the character outside the
+       background tree (``chars/amber/...`` or ``xxx/hazel/...``) — this also
+       resolves ambiguous tags (``scXS1Eyes1`` lives under chars/scarlet)
+    3. the tag's leading camel-case token naming the character
+       (``amberIdle1`` -> Amber)
+    4. tag-prefix with an upper/digit boundary (``amB``, ``amDinner``,
+       ``youGhost`` -> Amber / You)
+    """
+    tags_map = tags_map if tags_map is not None else character_by_tag(characters)
+    hit = tags_map.get(tag)
+    if hit is not None:
+        return hit.get("name") or hit.get("variable")
+
+    aliases = _character_aliases(characters)
+
+    # 2. asset-folder alias (backgrounds stay in shared). The winning alias
+    # must own a strict MAJORITY of the components: mixed composites (parts
+    # borrowed from several characters, e.g. the "ma" face composite) stay in
+    # shared instead of being filed under whichever name sorts first.
+    counts: dict[str, int] = {}
+    total = 0
+    for src in sources:
+        parts = str(src).replace("\\", "/").split("/")
+        if not parts or parts[0].lower() == "bgs":
+            continue
+        total += 1
+        seen: set[str] = set()
+        for seg in parts[:-1]:
+            n = _norm_key(seg)
+            if n in aliases and n not in seen:
+                seen.add(n)
+                rec = aliases[n]
+                key = rec.get("name") or rec.get("variable") or ""
+                counts[key] = counts.get(key, 0) + 1
+    if counts:
+        best = max(sorted(counts), key=lambda k: counts[k])
+        if counts[best] * 2 > total:
+            return best
+
+    # 3. leading camel-case token of the tag
+    first = re.split(r"[^A-Za-z0-9]+|(?<=[a-z0-9])(?=[A-Z])", tag)[0]
+    n_first = _norm_key(first)
+    if n_first in aliases:
+        rec = aliases[n_first]
+        return rec.get("name") or rec.get("variable")
+
+    # 4. prefix with an upper/digit boundary (amB -> am)
+    cands = [
+        ct
+        for ct in tags_map
+        if tag.startswith(ct) and len(tag) > len(ct) and (tag[len(ct)].isupper() or tag[len(ct)].isdigit())
+    ]
+    if cands:
+        best = max(sorted(cands), key=len)
+        rec = tags_map[best]
+        return rec.get("name") or rec.get("variable")
+    return None
 
 
 def build_character_records(
@@ -522,14 +701,34 @@ def merge_playthrough_states(
 
 def plan_composites(
     shard: ShardData,
+    gui_filter: str = "off",
 ) -> tuple[list[RuntimeComposite], dict[str, list[dict[str, Any]]]]:
     """Plan renderable composites from the shard and map script usages.
+
+    ``gui_filter`` is the opt-in GUI/UI mode documented in
+    :mod:`converter.composite.gui_filter`.  Classification is always run and
+    recorded under ``metadata["gui"]``; only the chosen mode actually marks
+    a composite non-renderable, and the manifest keeps every state either
+    way (a filtered composite is a *named decision*, not a silent drop).
 
     Returns the composites and, separately, per-tag composite summaries for
     the character manifest.
     """
     usages_by_name = map_usages(shard.image_defs, shard.usages)
     tags = character_by_tag(shard.characters)
+    gui_screen_names = tuple(shard.meta.get("gui_screen_names") or ())
+
+    def _classify(image_def: dict[str, Any], sources: list[str]) -> Any:
+        defined_at = image_def.get("defined_at")
+        return classify_and_filter(
+            name=str(image_def.get("name", "")),
+            kind=str(image_def.get("kind", "displayable")),
+            defined_at=defined_at if isinstance(defined_at, dict) else None,
+            sources=sources,
+            action_classes=image_def.get("action_classes") or (),
+            gui_screen_names=gui_screen_names,
+            mode=gui_filter,
+        )
 
     composites: list[RuntimeComposite] = []
     summaries: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -537,6 +736,12 @@ def plan_composites(
         states = plan_states(image_def)
         if not states:
             # Nothing renderable (e.g. ParameterizedText) — still manifest it.
+            raw_sources = [
+                str(c.get("source"))
+                for c in image_def.get("components") or []
+                if isinstance(c, dict) and c.get("source")
+            ]
+            verdict = _classify(image_def, raw_sources)
             composites.append(
                 RuntimeComposite(
                     name=image_def["name"],
@@ -546,28 +751,60 @@ def plan_composites(
                     states=[],
                     usages=usages_by_name.get(image_def["name"], []),
                     components=image_def.get("components", []),
-                    metadata={"renderable": False},
+                    metadata={
+                        "renderable": False,
+                        "gui": verdict.as_dict(),
+                        **({"gui_filtered": True} if verdict.filtered else {}),
+                    },
                 )
             )
             continue
         tag = image_def.get("tag", "")
         char = tags.get(tag)
+        sources = list(image_def.get("files") or [])
+        for st in image_def.get("states") or []:
+            for c in st.get("components") or []:
+                src = c.get("source")
+                if src:
+                    sources.append(src)
+        if sources:
+            for c in image_def.get("components") or []:
+                src = c.get("source")
+                if src:
+                    sources.append(src)
+        verdict = _classify(image_def, sources)
         rec = RuntimeComposite(
             name=image_def["name"],
             tag=tag,
             kind=image_def.get("kind", "displayable"),
-            character=(char or {}).get("name") or (char or {}).get("variable"),
+            character=resolve_character_owner(tag, sources, shard.characters, tags) or (
+                (char or {}).get("name") or (char or {}).get("variable")
+            ),
             states=states,
             usages=usages_by_name.get(image_def["name"], []),
             components=image_def.get("components", []),
             metadata={
                 "renderable": True,
-                "registry_class": image_def.get("class"),
+                "gui": verdict.as_dict(),
                 "groups": image_def.get("groups", {}),
                 "layer_count": len(image_def.get("layers_meta", [])),
                 "registry_files": image_def.get("files", []),
+                "uses_images": image_def.get("uses_images") or [],
+                "defined_at": image_def.get("defined_at"),
+                "site_kind": image_def.get("site_kind"),
+                # Progress-gated (persistent-click) states dropped because
+                # their path never scene-grounded the variables the script
+                # always initializes — the headless gallery previews.
+                "progress_gated_dropped": int(
+                    image_def.get("progress_gated_dropped", 0) or 0
+                ),
             },
         )
+        if verdict.filtered:
+            # Keep the real states and metadata: the generator writes a
+            # "filtered" record so the manifest explains what was skipped.
+            rec.metadata["renderable"] = False
+            rec.metadata["gui_filtered"] = True
         composites.append(rec)
         summaries[tag].append(
             {
@@ -578,4 +815,24 @@ def plan_composites(
                 "states": len(rec.states),
             }
         )
+
+    # Screen compositions consume their image parts: a part that is never
+    # shown directly (no show/scene usage of its own) belongs to the bigger
+    # screen composite — documented in the manifest with `part_of`, not
+    # rendered as a standalone sprite.
+    part_of: dict[str, list[str]] = defaultdict(list)
+    for rec in composites:
+        if rec.kind == "screen":
+            for nm in rec.metadata.get("uses_images") or []:
+                part_of[nm].append(rec.name)
+    if part_of:
+        for rec in composites:
+            if rec.name in part_of and not _shown_directly(rec.usages):
+                rec.metadata["part_of"] = sorted(set(part_of[rec.name]))
+                rec.metadata["renderable"] = False
     return composites, summaries
+
+
+def _shown_directly(usages: list[dict[str, Any]]) -> bool:
+    """True when any usage actually displays the image (show/scene)."""
+    return any(u.get("statement") in ("show", "scene") for u in usages)

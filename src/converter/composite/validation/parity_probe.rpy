@@ -25,6 +25,15 @@ init 999 python hide:
         pass
 
     _SAMPLE = ["ha", "em", "sa", "am", "pe", "lo", "kat", "ve", "tes", "pa", "la", "ja", "sc", "you"]
+    # Scene composites: layered backgrounds whose layers carry scripted
+    # positions/anchors (the placement fidelity cases). The name matches the
+    # composite's file name so the checker finds the right output.
+    _SCENES = [
+        ("bgLake", "bgLake", {}),
+        ("bgLake__v_defBarrLake_s_Lake_s", "bgLake", {"defBarrLake": "{s}Lake{/s}"}),
+        ("bgHome", "bgHome", {}),
+        ("bgDesk", "bgDesk", {}),
+    ]
     _OUTDIR = "@@OUTDIR@@"
     _probe = {"n": 0}
 
@@ -52,6 +61,34 @@ init 999 python hide:
                     except Exception:
                         import traceback
                         results.append({"tag": tag, "error": traceback.format_exc()[-300:]})
+                for name, tag, overrides in _SCENES:
+                    try:
+                        saved = {}
+                        for k, v in overrides.items():
+                            saved[k] = renpy.store.__dict__.get(k, None)
+                            renpy.store.__dict__[k] = v
+                        try:
+                            renpy.show(tag)
+                            renpy.restart_interaction()
+                            d = sc.get_displayable_by_tag("master", tag)
+                            if d is None:
+                                results.append({"tag": name, "error": "no displayable"})
+                                continue
+                            if d.__class__.__name__ == "ImageReference":
+                                d.find_target()
+                                d = d.target
+                            png = os.path.join(_OUTDIR, name + ".png")
+                            renpy.render_to_file(d, png, resize=True)
+                            results.append({"tag": name, "png": png})
+                        finally:
+                            for k, v in saved.items():
+                                if v is None:
+                                    renpy.store.__dict__.pop(k, None)
+                                else:
+                                    renpy.store.__dict__[k] = v
+                    except Exception:
+                        import traceback
+                        results.append({"tag": name, "error": traceback.format_exc()[-300:]})
                 with open(os.path.join(_OUTDIR, "results.json"), "w", encoding="utf-8") as f:
                     json.dump(results, f, indent=1)
             except Exception:

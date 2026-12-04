@@ -87,7 +87,7 @@ def run_checks(
     alpha gate (< 6, actual: 1.00 everywhere) is the structural signal.
     """
     floor_header = f"interior-floor(Q{quality})"
-    print(f"{'tag':<8} {floor_header:>20} {'interior-parity':>15}  verdict")
+    print(f"{'tag':<30} {floor_header:>20} {'interior-parity':>15}  sizes (engine/composite)")
     passed = failed = 0
     for png in sorted(engine_dir.glob("*.png")):
         tag = png.stem
@@ -95,10 +95,11 @@ def run_checks(
         eng = np.asarray(eng_img, dtype=np.float64)
         mine = next(composites_dir.rglob(f"{tag}.webp"), None)
         if mine is None:
-            print(f"{tag:<8} {'-':>20} {'-':>15}  NO COMPOSITE")
+            print(f"{tag:<30} {'-':>20} {'-':>15}  NO COMPOSITE")
             failed += 1
             continue
-        me = np.asarray(Image.open(mine).convert("RGBA"), dtype=np.float64)
+        my_img = Image.open(mine).convert("RGBA")
+        me = np.asarray(my_img, dtype=np.float64)
         h, w = min(eng.shape[0], me.shape[0]), min(eng.shape[1], me.shape[1])
         e, m = eng[:h, :w], me[:h, :w]
 
@@ -113,8 +114,9 @@ def run_checks(
         passed += ok
         failed += not ok
         print(
-            f"{tag:<8} {floor:20.2f} {parity:15.2f}  alpha_rms={arms:5.2f}  "
-            f"{'PASS' if ok else 'FAIL'}"
+            f"{tag:<30} {floor:20.2f} {parity:15.2f}  "
+            f"{eng_img.width}x{eng_img.height} / {my_img.width}x{my_img.height}  "
+            f"alpha_rms={arms:5.2f}  {'PASS' if ok else 'FAIL'}"
         )
     print(f"\nparity: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

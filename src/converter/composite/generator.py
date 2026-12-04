@@ -11,6 +11,7 @@ Two pipelines:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -18,10 +19,11 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from cli import info, kv, loading, progress_bar, rule, success, warning
+from cli import error, info, kv, loading, progress_bar, rule, success, warning
 
 from . import renderer
 from .config import CompositeConfig, load_composite_config
+from .gui_filter import classify_and_filter
 from .manifest import (
     build_character_manifest,
     build_composite_manifest,
@@ -45,10 +47,7 @@ from .playthrough import (
     run_playthrough,
 )
 from .renderer import (
-    WEBP_EFFORT,
-    WEBP_QUALITY,
     RenderResult,
-    build_file_index,
     render_image_def,
     resolve_component_path,
 )
@@ -59,6 +58,43 @@ from .runtime_probe import probe_runtime
 class CompositeGenerator:
     def __init__(self, config: CompositeConfig):
         self.config = config
+
+    def _build_definition_index(self) -> dict[str, dict[str, Any]]:
+        """Map image name -> {file, line} from the staged .rpy sources.
+
+        Answers "where is this composite DEFINED" (layeredimage/image
+        statements). The runtime ships compiled .rpyc only, so this scans the
+        staged sources (game_folder), skipping extracted-archive dirs.
+        """
+        import re
+
+        game = self.config.game_folder
+        archive_dirs = {p.with_suffix("") for p in game.rglob("*.rpa")}
+        layered_re = re.compile(r"^layeredimage\s+([^:\s]+)\s*:")
+        image_re = re.compile(r"^image\s+([^=:\n]+?)\s*(?:=|:)")
+        screen_re = re.compile(r"^screen\s+([A-Za-z_][A-Za-z0-9_]*)\s*:")
+        index: dict[str, dict[str, Any]] = {}
+        for rpy in sorted(game.rglob("*.rpy")):
+            if any(ad in rpy.parents for ad in archive_dirs):
+                continue
+            try:
+                text = rpy.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for lineno, line in enumerate(text.splitlines(), start=1):
+                stripped = line.strip()
+                m = layered_re.match(stripped) or image_re.match(stripped)
+                if m is None:
+                    m = screen_re.match(stripped)
+                if not m:
+                    continue
+                name = m.group(1).strip().strip("\"'")
+                if name and name not in index:
+                    index[name] = {
+                        "file": rpy.relative_to(game).as_posix(),
+                        "line": lineno,
+                    }
+        return index
 
     @classmethod
     def from_config(cls, config_path: Path | None = None) -> CompositeGenerator:
@@ -241,17 +277,20 @@ class CompositeGenerator:
         playthrough: bool = False,
         max_interactions: int = DEFAULT_MAX_INTERACTIONS,
         playthrough_timeout: float = DEFAULT_PLAYTHROUGH_TIMEOUT_S,
-        quality: int = WEBP_QUALITY,
-        effort: int = WEBP_EFFORT,
+        quality: int = renderer.webp_profile()[0],
+        effort: int = renderer.webp_profile()[1],
         enumerate_unobserved: bool = False,
         bench: int = 0,
+        allow_static_fallback: bool = False,
+        gui_filter: str = "off",
     ) -> dict[str, Any]:
         """Generate composites.
 
         ``mode="both"`` runs the runtime pipeline (introspect → merge →
-        playthrough capture → render → manifests) and falls back to the static
-        pipeline when the runtime worker is unavailable. ``mode="static"``
-        runs the static pipeline only.
+        playthrough capture → render → manifests). When the runtime worker
+        fails the command errors out LOUDLY; the old static pipeline is only
+        used when ``allow_static_fallback`` is set (it is less faithful —
+        no runtime grounding or provenance — and slow).
 
         ``workers`` is the size of the render process pool. Rendering is
         per-sprite: each worker decodes the sprite's unique layers once and
@@ -291,11 +330,43 @@ class CompositeGenerator:
                 effort=effort,
                 enumerate_unobserved=enumerate_unobserved,
                 bench=bench,
+                gui_filter=gui_filter,
             )
             if summary.get("engine") == "runtime":
                 return summary
+            # The static pipeline is the old best-effort parser: less
+            # faithful (no runtime grounding, no provenance) and slow. It is
+            # OPT-IN so a runtime failure is loud instead of silently
+            # producing old-parser output.
+            if not allow_static_fallback:
+                error(
+                    "Runtime pipeline failed; refusing the static fallback "
+                    "(pass --allow-static-fallback to permit it)."
+                )
+                for err in (summary.get("introspection", {}).get("errors") or [])[:3]:
+                    error(err)
+                return summary
             warning("Runtime introspection failed; falling back to the static pipeline.")
-        return self._run_static(runtime_probe=runtime_probe, output_format=output_format, clean=clean)
+            tail = (summary.get("introspection", {}).get("worker_log_tail") or "")[-800:]
+            if tail:
+                warning("Worker log tail: " + tail)
+            static_summary = self._run_static(
+                runtime_probe=runtime_probe,
+                output_format=output_format,
+                clean=False,
+                gui_filter=gui_filter,
+            )
+            static_summary["runtime_fallback"] = {
+                "reason": summary.get("introspection", {}).get("errors", ["unknown"])[:2],
+                "worker_log_tail": tail,
+            }
+            return static_summary
+        return self._run_static(
+            runtime_probe=runtime_probe,
+            output_format=output_format,
+            clean=clean,
+            gui_filter=gui_filter,
+        )
 
     def _run_runtime(
         self,
@@ -307,10 +378,11 @@ class CompositeGenerator:
         playthrough: bool = False,
         max_interactions: int = DEFAULT_MAX_INTERACTIONS,
         playthrough_timeout: float = DEFAULT_PLAYTHROUGH_TIMEOUT_S,
-        quality: int = WEBP_QUALITY,
-        effort: int = WEBP_EFFORT,
+        quality: int = renderer.webp_profile()[0],
+        effort: int = renderer.webp_profile()[1],
         enumerate_unobserved: bool = False,
         bench: int = 0,
+        gui_filter: str = "off",
     ) -> dict[str, Any]:
         cfg = self.config
         fmt = output_format.lower().lstrip(".")
@@ -320,8 +392,11 @@ class CompositeGenerator:
             self._clean_outputs()
 
         # P1.2: fast WebP profile defaults, tunable per run.
-        renderer.WEBP_QUALITY = int(quality)
-        renderer.WEBP_EFFORT = int(effort)
+        # Pool workers re-import renderer on spawn and would revert to the
+        # module defaults — publish the profile through the environment the
+        # initializer's children inherit (renderer reads it per call).
+        os.environ["RENPY_EXPORT_WEBP_QUALITY"] = str(int(quality))
+        os.environ["RENPY_EXPORT_WEBP_EFFORT"] = str(int(effort))
 
         rule("Composite generation (runtime)")
         kv("Game folder", str(cfg.game_folder))
@@ -333,6 +408,7 @@ class CompositeGenerator:
         kv("WebP profile", f"Q{quality}/effort{effort}")
         if enumerate_unobserved:
             kv("Unobserved enumeration", "ON (constructible, not script-reached)")
+        kv("GUI filter", gui_filter if gui_filter != "off" else "off (classify only)")
 
         timings: dict[str, float] = {}
         t0 = time.monotonic()
@@ -346,7 +422,16 @@ class CompositeGenerator:
                 enumerate_unobserved=enumerate_unobserved,
             )
         timings["introspect_s"] = round(time.monotonic() - t0, 2)
-        if not result.ok or result.shard_path is None:
+        # A timed-out worker can still leave a USABLE partial shard (the
+        # meta record and every image_def written before the kill). Salvage
+        # it instead of discarding the minutes already spent — the merged
+        # summary records the partial coverage.
+        partial_shard = (
+            result.timed_out
+            and result.shard_path is not None
+            and result.record_counts.get("image_def", 0) > 0
+        )
+        if (not result.ok or result.shard_path is None) and not partial_shard:
             warning(
                 f"Introspection failed (returncode={result.returncode}, "
                 f"timed_out={result.timed_out}, duration={result.duration_s:.1f}s)"
@@ -358,14 +443,21 @@ class CompositeGenerator:
                 "errors": result.errors[:5],
                 "worker_log_tail": result.worker_log_tail[-1500:],
             }}
+        if partial_shard:
+            warning(
+                f"Introspection TIMED OUT after {result.duration_s:.1f}s "
+                f"({result.record_counts.get('image_def', 0)} image defs "
+                "written); salvaging the partial shard."
+            )
 
         kv("Shard", str(result.shard_path))
         for rtype in ("image_def", "usage", "character", "error"):
             kv(f"  {rtype}", str(result.record_counts.get(rtype, 0)))
 
         merge_t0 = time.monotonic()
-        shard = load_shard(result.shard_path)
-        composites, tag_summaries = plan_composites(shard)
+        # partial_shard (above) guarantees shard_path is set on this path.
+        shard = load_shard(result.shard_path)  # type: ignore[arg-type]
+        composites, tag_summaries = plan_composites(shard, gui_filter=gui_filter)
         timings["merge_s"] = round(time.monotonic() - merge_t0, 2)
 
         playthrough_info: dict[str, Any] = {"enabled": bool(playthrough)}
@@ -405,19 +497,73 @@ class CompositeGenerator:
                     "continuing with static states."
                 )
 
-        renderable = [c for c in composites if c.metadata.get("renderable")]
+        gui_filtered_recs = [
+            c for c in composites if c.metadata.get("gui_filtered")
+        ]
+        renderable = [
+            c
+            for c in composites
+            if c.metadata.get("renderable") and not c.metadata.get("gui_filtered")
+        ]
         total_states = sum(len(c.states) for c in renderable)
         kv("Renderable composites", str(len(renderable)))
         kv("States to render", str(total_states))
+        if gui_filtered_recs:
+            kv(
+                "GUI-filtered composites",
+                f"{len(gui_filtered_recs)} "
+                f"({sum(len(c.states) for c in gui_filtered_recs)} states, "
+                f"mode={gui_filter})",
+            )
 
         # Per-sprite tasks: decode each unique layer ONCE, then composite every
         # state of that sprite from memory (see renderer.render_sprite_task).
-        file_index = build_file_index(cfg.game_folder)
         sprite_tasks: list[dict[str, Any]] = []
         sprite_recs: list[Any] = []
         for rec in renderable:
-            sprite_tasks.append(self._build_sprite_task(rec, fmt, file_index))
+            sprite_tasks.append(self._build_sprite_task(rec, fmt))
             sprite_recs.append(rec)
+
+        # Content dedupe: ~16% of the states rendered byte-identical files
+        # (attribute defaults resolving to the same visible stack). A state
+        # whose placement fingerprint was already rendered shares that file —
+        # its placements are blanked so the renderer no-ops, and the manifest
+        # points at the first written output.
+        fp_registry: dict[Any, str] = {}
+        dup_outputs: dict[tuple[int, int], dict[str, Any]] = {}
+        deduped_count = 0
+        for sprite_i, task in enumerate(sprite_tasks):
+            for state_idx, fp in enumerate(task["fingerprints"]):
+                if fp is None:
+                    continue
+                first = fp_registry.get(fp)
+                if first is None:
+                    fp_registry[fp] = task["states"][state_idx][0]
+                    continue
+                dup_outputs[(sprite_i, state_idx)] = {
+                    "output_path": first,
+                    "duplicate_of": None,
+                }
+                deduped_count += 1
+        # Resolve duplicate_of references after the registry is complete: map
+        # the first output path back to its (name, suffix).
+        first_by_path: dict[str, tuple[str, str]] = {}
+        for task in sprite_tasks:
+            for (out_path, _pl), suffix in zip(task["states"], task["suffixes"]):
+                first_by_path.setdefault(out_path, (task["name"], suffix))
+        for dup_key, dup in dup_outputs.items():
+            sprite_i, state_idx = dup_key
+            first_name_suffix = first_by_path.get(dup["output_path"])
+            dup["duplicate_of"] = (
+                f"{first_name_suffix[0]}{first_name_suffix[1]}"
+                if first_name_suffix
+                else None
+            )
+            # Blank the duplicate's placements: identical pixels are already
+            # on disk, rendering it again would only re-encode the same bytes.
+            sprite_tasks[sprite_i]["states"][state_idx] = (dup["output_path"], [])
+        if deduped_count:
+            kv("Duplicate states (content dedupe)", str(deduped_count))
 
         # --bench N (Phase 0 measurement harness): render only the N heaviest
         # sprites and report per-stage timing instead of a full run.
@@ -466,7 +612,7 @@ class CompositeGenerator:
             return {
                 "engine": "runtime-bench",
                 "bench": bench_rows,
-                "webp_profile": {"quality": renderer.WEBP_QUALITY, "effort": renderer.WEBP_EFFORT},
+                "webp_profile": dict(zip(("quality", "effort"), renderer.webp_profile())),
                 "workers": 1,
             }
 
@@ -474,23 +620,44 @@ class CompositeGenerator:
         records: list[dict[str, Any]] = []
         rendered = skipped = errored = 0
         states_with_missing = 0
+        dedup = 0
 
         worker_count = max(1, min(int(workers), len(sprite_tasks) or 1))
         kv("Render workers", str(worker_count))
-        # P1.3 chunking: split big sprites into ~24-state work items. The
-        # bench showed decode is only ~2s/sprite while compositing+encode is
-        # ~0.7s/state, so a 390-state sprite was a 270s single-worker
-        # critical path; chunks keep the pool busy and cut wall time.
-        chunk_size = 24
+        # P1.3 chunking: split big sprites into work items. Fixed 24-state
+        # chunks re-decoded a 390-state sprite's layers ~17x (the decoded
+        # cache is per chunk); sizing chunks so a big sprite fills the pool
+        # ONCE keeps the parallelism while decoding each layer ~workers
+        # times at most. The 24-state floor keeps small sprites single-item.
         work_items: list[tuple[int, int, int]] = []  # (sprite_idx, start, end)
         for i, t in enumerate(sprite_tasks):
             n_states = len(t["states"])
-            if n_states <= chunk_size * 2:
+            chunk_size = max(24, -(-n_states // max(1, worker_count)))
+            if n_states <= chunk_size:
                 work_items.append((i, 0, n_states))
             else:
                 for s in range(0, n_states, chunk_size):
                     work_items.append((i, s, min(n_states, s + chunk_size)))
         completed_results: dict[int, dict[int, dict[str, Any]]] = {}
+
+        def _sliced_task(si: int, start: int, end: int) -> dict[str, Any]:
+            # Pickle only the chunk's slice: submitting the FULL task
+            # re-pickled every state and layer path of the sprite for each
+            # 24-state chunk.
+            t = sprite_tasks[si]
+            return {
+                "name": t["name"],
+                "layers": t["layers"],
+                "states": t["states"][start:end],
+                "suffixes": t["suffixes"][start:end],
+                "missing": [
+                    (idx - start, src)
+                    for idx, src in t.get("missing", [])
+                    if start <= idx < end
+                ],
+                "character": t.get("character"),
+            }
+
         if worker_count > 1:
             # Children inherit the env at spawn; the initializer re-asserts it.
             os.environ["VIPS_CONCURRENCY"] = "1"
@@ -500,18 +667,19 @@ class CompositeGenerator:
                 futures = {
                     pool.submit(
                         renderer.render_sprite_task,
-                        sprite_tasks[si],
-                        start,
-                        end,
-                    ): si
+                        _sliced_task(si, start, end),
+                        0,
+                        end - start,
+                    ): (si, start)
                     for si, start, end in work_items
                 }
                 with progress_bar(total=len(futures), desc="Rendering", unit="chunk") as bar:
                     for fut in as_completed(futures):
-                        sprite_i = futures[fut]
+                        sprite_i, offset = futures[fut]
                         bucket = completed_results.setdefault(sprite_i, {})
                         for res in fut.result():
-                            bucket[int(res["index"])] = res
+                            # Sliced tasks report slice-relative indices.
+                            bucket[offset + int(res["index"])] = res
                         bar.update(1)
         else:
             renderer._configure_worker()
@@ -524,24 +692,41 @@ class CompositeGenerator:
 
         for sprite_i, rec in enumerate(sprite_recs):
             bucket = completed_results.get(sprite_i, {})
+            task_skipped: dict[int, list[str]] = {}
+            for s_idx, src in sprite_tasks[sprite_i].get("skipped_components", []):
+                task_skipped.setdefault(int(s_idx), []).append(str(src))
             for state_idx, state in enumerate(rec.states):
-                res = bucket.get(
-                    state_idx,
-                    {
+                dup_info = dup_outputs.get((sprite_i, state_idx))
+                if dup_info is not None:
+                    # Content dedupe: identical pixels already on disk under
+                    # the first state's name; no separate file is written.
+                    rr = RenderResult(
+                        output_path=Path(dup_info["output_path"]),
+                        status="rendered",
+                        error=None,
+                        rendered_components=[],
+                        duplicate_of=dup_info.get("duplicate_of"),
+                        skipped_components=task_skipped.get(state_idx) or None,
+                    )
+                else:
+                    default_res: dict[str, Any] = {
                         "output_path": None,
                         "status": "error",
                         "error": "missing chunk result",
                         "rendered_components": [],
-                    },
-                )
-                rr = RenderResult(
-                    output_path=Path(res["output_path"]) if res["output_path"] else None,
-                    status=res["status"],
-                    error=res["error"],
-                    rendered_components=res["rendered_components"] or None,
-                )
+                    }
+                    chunk_res = bucket.get(state_idx, default_res)
+                    rr = RenderResult(
+                        output_path=Path(chunk_res["output_path"]) if chunk_res["output_path"] else None,
+                        status=chunk_res["status"],
+                        error=chunk_res["error"],
+                        rendered_components=chunk_res["rendered_components"] or None,
+                        skipped_components=task_skipped.get(state_idx) or None,
+                    )
                 if rr.status == "rendered":
                     rendered += 1
+                    if rr.duplicate_of:
+                        dedup += 1
                     if rr.error:
                         states_with_missing += 1
                 elif rr.status == "error":
@@ -550,11 +735,72 @@ class CompositeGenerator:
                     skipped += 1
                 self._record_state(rec, state, rr, records)
 
+        # Byte-level sweep: states whose PLACEMENTS differ can still render
+        # identical pixels (a layer fully occluded by another). Hash the
+        # written outputs; drop the later file of each identical group and
+        # repoint every manifest reference at the kept file. Paths are
+        # canonicalized to forward slashes — the manifest records them that
+        # way, while task paths carry the OS separator.
+        def _canon(p: str) -> str:
+            return str(p).replace("\\", "/")
+
+        path_to_state: dict[str, tuple[str, str]] = {}
+        for task, rec in zip(sprite_tasks, sprite_recs):
+            for (out_path, _pl), suffix in zip(task["states"], task["suffixes"]):
+                path_to_state.setdefault(_canon(out_path), (str(rec.name), suffix))
+        path_remap: dict[str, str] = {}
+        content_groups: dict[str, list[str]] = {}
+        written = {
+            _canon(out_path)
+            for task in sprite_tasks
+            for out_path, _pl in task["states"]
+        }
+        for out_path in sorted(written):
+            p = Path(out_path)
+            if not p.is_file():
+                continue
+            # Stream the hash: reading whole WebP outputs into memory for
+            # every state multiplied peak RSS on large runs.
+            h = hashlib.sha1()
+            with p.open("rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            digest = h.hexdigest()
+            content_groups.setdefault(digest, []).append(out_path)
+        for group in content_groups.values():
+            if len(group) < 2:
+                continue
+            keeper = group[0]
+            for later in group[1:]:
+                path_remap[later] = keeper
+                try:
+                    Path(later).unlink()
+                except OSError:
+                    pass
+        if path_remap:
+            kept_name = {
+                keeper: path_to_state.get(keeper, ("?", "?"))
+                for keeper in path_remap.values()
+            }
+            for r in records:
+                for st_entry in r.get("states") or []:
+                    op = st_entry.get("output_path")
+                    if op is None or op not in path_remap:
+                        continue
+                    keeper = path_remap[op]
+                    st_entry["output_path"] = keeper
+                    if not st_entry.get("duplicate_of"):
+                        kn, ks = kept_name.get(keeper, ("?", "?"))
+                        st_entry["duplicate_of"] = f"{kn}{ks}"
+                        dedup += 1
+            byte_dups = len(path_remap)
+            kv("Duplicate outputs removed (byte sweep)", str(byte_dups))
+
         # Non-renderable defs (every condition false under game defaults —
         # the runtime truth is that nothing shows) stay in the manifest as
         # skipped rather than vanishing.
         for rec in composites:
-            if rec.metadata.get("renderable"):
+            if rec.metadata.get("renderable") or rec.metadata.get("gui_filtered"):
                 continue
             skipped += 1
             records.append(
@@ -583,7 +829,81 @@ class CompositeGenerator:
                     "metadata": rec.metadata,
                 }
             )
+
+        # GUI-filtered composites keep their REAL states in the manifest:
+        # the filter is a declared decision, not a silent drop.  The states
+        # are marked "filtered" with the category/reason that removed them.
+        for rec in gui_filtered_recs:
+            skipped += 1
+            gui_meta = rec.metadata.get("gui") or {}
+            category = str(gui_meta.get("category") or "gui")
+            reason = str(gui_meta.get("reason") or "GUI filter")
+            message = f"gui-filtered[{category}]: {reason}"
+            filtered_states: list[dict[str, Any]] = [
+                {
+                    "suffix": state.suffix or "__base",
+                    "state": state.state,
+                    "status": "filtered",
+                    "error": message,
+                    "output_path": None,
+                    "rendered_components": [],
+                }
+                for state in rec.states
+            ]
+            if not filtered_states:
+                filtered_states = [
+                    {
+                        "suffix": "__base",
+                        "state": {"kind": rec.kind, "coverage": "runtime-resolved"},
+                        "status": "filtered",
+                        "error": message,
+                        "output_path": None,
+                        "rendered_components": [],
+                    }
+                ]
+            records.append(
+                {
+                    "name": rec.name,
+                    "tag": rec.tag,
+                    "kind": rec.kind,
+                    "character": rec.character,
+                    "output_path": None,
+                    "components": rec.components,
+                    "usages": rec.usages,
+                    "states": filtered_states,
+                    "missing_components": None,
+                    "metadata": rec.metadata,
+                }
+            )
         records.sort(key=lambda r: str(r["name"]))
+
+        # Provenance: where each composite is DEFINED (.rpy source) and a
+        # site -> composite usage index for downstream substitution.
+        def_index = self._build_definition_index()
+        for r in records:
+            defined = def_index.get(str(r["name"]))
+            if defined is None and " " not in str(r["name"]):
+                defined = def_index.get(str(r["tag"]))
+            if defined is None:
+                # Screen composites carry the runtime location of their
+                # `screen` statement (the source index misses screens that
+                # live in the runtime tree only).
+                defined = (r.get("metadata") or {}).get("defined_at")
+            if defined:
+                r["defined_at"] = defined
+        usage_index: dict[str, list[dict[str, Any]]] = {}
+        for r in records:
+            for u in r.get("usages") or []:
+                key = f"{u.get('source_file')}:{u.get('line')}"
+                usage_index.setdefault(key, []).append(
+                    {
+                        "name": r["name"],
+                        "tag": r["tag"],
+                        "kind": r["kind"],
+                        "cumulative_attrs": u.get("cumulative_attrs") or [],
+                        "output_path": r.get("output_path"),
+                    }
+                )
         timings["render_s"] = round(time.monotonic() - render_t0, 2)
 
         manifest_t0 = time.monotonic()
@@ -608,9 +928,23 @@ class CompositeGenerator:
         comp_path = cfg.report_dir / "composites.json"
         scene_path = cfg.report_dir / "scenes.json"
         summary_path = cfg.report_dir / "summary.json"
+        usage_path = cfg.report_dir / "usage_index.json"
         write_json(char_path, char_manifest)
         write_json(comp_path, comp_manifest)
         write_json(scene_path, scene_manifest)
+        write_json(
+            usage_path,
+            {
+                "schema": 2,
+                "engine": "runtime",
+                "note": (
+                    "site -> composites shown there (downstream substitution "
+                    "index); per-state provenance lives in "
+                    "composites.json states[].produced_by"
+                ),
+                "sites": usage_index,
+            },
+        )
         timings["manifests_s"] = round(time.monotonic() - manifest_t0, 2)
         timings["total_s"] = round(time.monotonic() - t0, 2)
 
@@ -631,11 +965,15 @@ class CompositeGenerator:
                     "partial": 0,
                     "truncated": 0,
                     "non_renderable": 0,
+                    "gui_filtered": 0,
                     "missing_assets": 0,
                 },
             )
             meta_r = r.get("metadata") or {}
-            if meta_r.get("renderable"):
+            if meta_r.get("gui_filtered"):
+                row["gui_filtered"] += 1
+                row["planned_states"] += len(r.get("states") or [])
+            elif meta_r.get("renderable"):
                 row["planned_states"] += len(r.get("states") or [])
                 for st_entry in r.get("states") or []:
                     st_meta = st_entry.get("state") or {}
@@ -643,6 +981,8 @@ class CompositeGenerator:
                         row["partial"] += 1
                     if st_entry.get("status") == "rendered":
                         row["rendered"] += 1
+                    if st_entry.get("duplicate_of"):
+                        row["deduped"] += 1
                     if st_entry.get("error") and "missing" in str(
                         st_entry.get("error")
                     ):
@@ -657,18 +997,120 @@ class CompositeGenerator:
                     int(coverage_by_tag[tag]["observed_attr_sets"]),
                 )
                 budget = d.get("state_budget") or {}
-                coverage_by_tag[tag]["truncated"] = int(
+                truncated = int(
                     budget.get("attr_sets_truncated", 0) or 0
                 ) + int(budget.get("site_states_truncated", 0) or 0) + int(
                     budget.get("combos_truncated", 0) or 0
                 )
-                coverage_by_tag[tag]["deduped"] = int(
-                    budget.get("attr_sets_in", 0) or 0
-                ) - int(budget.get("attr_sets_planned", 0) or 0)
+                if d.get("kind") == "screen":
+                    # `sites_in - states` is NOT truncation: many sites
+                    # render the SAME composition (the screen draws the
+                    # same thing under different variable values) and are
+                    # deduplicated — counting them as dropped states
+                    # reported 1,154 phantom truncations on a run that
+                    # lost nothing. The real signals are the per-screen
+                    # state cap and the screen phase's time budget, and
+                    # they are reported as named lists.
+                    sb = d.get("screen_state_budget") or {}
+                    if sb.get("truncated") or sb.get("budget_exceeded"):
+                        truncated += 1
+                coverage_by_tag[tag]["truncated"] = truncated
+
+        # The screen phase's own limits. A screen that hit the state cap has
+        # MORE states than the export keeps; a screen that ran out of the
+        # phase's time budget is emitted with ZERO states. Both are silent
+        # failures unless they are named here.
+        screens_state_capped = sorted(
+            str(d.get("tag") or d.get("name") or "?")
+            for d in shard.image_defs
+            if (d.get("screen_state_budget") or {}).get("truncated")
+        )
+        screens_budget_exceeded = sorted(
+            str(d.get("tag") or d.get("name") or "?")
+            for d in shard.image_defs
+            if (d.get("screen_state_budget") or {}).get("budget_exceeded")
+        )
+        # The walk itself may have been truncated (step or time budget): the
+        # program points after the cut-off were never reached, so the screens
+        # beyond it are under-covered. A silent truncation is exactly what
+        # produced empty composites in the first place — name it.
+        walk_truncated = bool(
+            (shard.meta or {}).get("walk_step_budget_exceeded")
+            or (shard.meta or {}).get("walk_time_budget_exceeded")
+        )
+        # States dropped because a persistent-gated click re-showed a screen
+        # whose variables the path never scene-grounded (the headless photo
+        # previews). Loud by the same rule as every other truncation: a
+        # number nobody sees is a decision nobody made.
+        progress_gated_dropped = sum(
+            int(d.get("progress_gated_dropped", 0) or 0) for d in shard.image_defs
+        )
+        # States that are REAL but unrenderable: the walk assigns a dim a
+        # value it cannot compute (renpy.random, opaque expressions), so
+        # rendering would guess. They are recorded in the manifests with
+        # coverage "unresolved" — surfaced here so the count is a decision,
+        # not a silent loss.
+        unresolved_states_total = sum(
+            1
+            for d in shard.image_defs
+            for s in d.get("states") or []
+            if s.get("renderable") is False
+        )
+        unresolved_tags = sorted(
+            {
+                str(d.get("tag") or d.get("name") or "?")
+                for d in shard.image_defs
+                if any(s.get("renderable") is False for s in d.get("states") or [])
+            }
+        )
+
+        # GUI classification is always recorded; filtering is an explicit
+        # mode.  Keep both the applied filter and the full category census so
+        # a future mode change can be judged against what was available.
+        gui_class_counts: dict[str, int] = {}
+        gui_filtered_by_category: dict[str, int] = {}
+        for rec in composites:
+            gui_meta = rec.metadata.get("gui") or {}
+            category = str(gui_meta.get("category") or "unknown")
+            gui_class_counts[category] = gui_class_counts.get(category, 0) + 1
+            if rec.metadata.get("gui_filtered"):
+                gui_filtered_by_category[category] = (
+                    gui_filtered_by_category.get(category, 0) + 1
+                )
+        gui_filtered_states = sum(len(c.states) for c in gui_filtered_recs)
 
         summary = {
             "schema": 2,
             "engine": "runtime",
+            # Total grounded states the state budget dropped (never rendered,
+            # never in the manifest). A green run with this > 0 is NOT full
+            # coverage — raise RENPY_EXPORT_STATE_BUDGET / --introspect-timeout.
+            "coverage_truncated_total": sum(
+                int(v.get("truncated", 0) or 0) for v in coverage_by_tag.values()
+            ),
+            # Screens whose state cap cut states off, and screens the screen
+            # phase ran out of time on (those have ZERO states).
+            "screens_state_capped": screens_state_capped,
+            "screens_budget_exceeded": screens_budget_exceeded,
+            # The program walk stopped early (step/time budget): the points
+            # after the cut-off were never reached.
+            "walk_truncated": walk_truncated,
+            "walk_steps": (shard.meta or {}).get("walk_steps"),
+            "walk_sites": (shard.meta or {}).get("walk_sites"),
+            "progress_gated_dropped": progress_gated_dropped,
+            "unresolved_states_total": unresolved_states_total,
+            "unresolved_states_tags": unresolved_tags,
+            # GUI/UI filtering: mode "off" still classifies every composite
+            # (metadata["gui"] in composites.json); a non-off mode names the
+            # composites it removed and the states they contained.
+            "gui_filter": {
+                "mode": gui_filter,
+                "filtered_composites": len(gui_filtered_recs),
+                "filtered_states": gui_filtered_states,
+                "by_category": dict(sorted(gui_filtered_by_category.items())),
+                "names": sorted(c.name for c in gui_filtered_recs),
+            },
+            "gui_classification": dict(sorted(gui_class_counts.items())),
             "playthrough": playthrough_info,
             "game_folder": str(cfg.game_folder),
             "output_dir": str(cfg.output_dir),
@@ -688,8 +1130,13 @@ class CompositeGenerator:
             "composites_with_usages": len(records) - empty_usages,
             "composites_without_usages": empty_usages,
             "states_with_missing_components": states_with_missing,
+            "states_deduplicated": dedup,
             "render_workers": worker_count,
-            "webp_profile": {"quality": renderer.WEBP_QUALITY, "effort": renderer.WEBP_EFFORT},
+            # True when the introspection worker hit the subprocess timeout
+            # and a partial shard was salvaged: the coverage numbers above
+            # describe the partial run, not the full game.
+            "introspect_timed_out": bool(result.timed_out),
+            "webp_profile": dict(zip(("quality", "effort"), renderer.webp_profile())),
             "coverage_by_tag": coverage_by_tag,
             "timings": timings,
             "manifests": {
@@ -697,14 +1144,82 @@ class CompositeGenerator:
                 "composites": str(comp_path),
                 "scenes": str(scene_path),
                 "summary": str(summary_path),
+                "usage_index": str(usage_path),
             },
         }
         write_json(summary_path, summary)
 
         success(
             f"Rendered {rendered} states across {len(renderable)} composites "
-            f"(skipped {skipped}, errors {errored})."
+            f"(skipped {skipped}, errors {errored}, deduped {dedup})."
         )
+        if gui_filtered_recs:
+            kv(
+                "GUI filter",
+                f"mode={gui_filter}: {len(gui_filtered_recs)} composites / "
+                f"{gui_filtered_states} states kept in the manifest as "
+                "'filtered' (not rendered)",
+            )
+        # A truncated tag means GROUNDED states were dropped: the run is not
+        # full coverage even though it exits 0. Say so loudly.
+        _trunc_total = sum(
+            int(v.get("truncated", 0) or 0) for v in coverage_by_tag.values()
+        )
+        if _trunc_total:
+            worst = sorted(
+                coverage_by_tag.items(),
+                key=lambda kv: int(kv[1].get("truncated", 0) or 0),
+                reverse=True,
+            )[:5]
+            warning(
+                f"Coverage INCOMPLETE: {_trunc_total} grounded states were "
+                "truncated by the per-tag state budget (they were never "
+                "rendered). Raise RENPY_EXPORT_STATE_BUDGET or "
+                "--introspect-timeout. Worst tags: "
+                + ", ".join(
+                    f"{t}={int(v.get('truncated', 0) or 0)}" for t, v in worst
+                )
+            )
+        if screens_state_capped:
+            warning(
+                f"Coverage INCOMPLETE: {len(screens_state_capped)} screens hit "
+                "the per-screen state cap (more states exist than were kept): "
+                + ", ".join(screens_state_capped[:10])
+            )
+        if screens_budget_exceeded:
+            warning(
+                f"Coverage INCOMPLETE: the screen phase ran out of its time "
+                f"budget; {len(screens_budget_exceeded)} screens were emitted "
+                "with zero or partial states: "
+                + ", ".join(screens_budget_exceeded[:10])
+                + ". Raise --introspect-timeout."
+            )
+        if walk_truncated:
+            warning(
+                "Coverage INCOMPLETE: the program walk was truncated by its "
+                "budget (step or time); the program points after the cut-off "
+                "were never reached, so the screens beyond it are "
+                "under-covered. Raise --introspect-timeout (and "
+                "RENPY_EXPORT_WALK_BUDGET for the step budget)."
+            )
+        if progress_gated_dropped:
+            # Not a truncation: these states are FICTIONS (a persistent-gated
+            # gallery click re-showing a screen whose variables the path
+            # never scene-grounded). Reported so the drop is a decision, not
+            # a silent loss.
+            kv(
+                "Progress-gated states dropped",
+                f"{progress_gated_dropped} (gallery previews resting on "
+                "default-guessed scene variables; see ANALYSIS_REPORT §14.3)",
+            )
+        if unresolved_states_total:
+            kv(
+                "Unresolved states (real, unrenderable)",
+                f"{unresolved_states_total} across {len(unresolved_tags)} tags: "
+                + ", ".join(unresolved_tags[:8])
+                + " — a dim the walk cannot compute (renpy.random / opaque "
+                "expression); never rendered, recorded in the manifest",
+            )
         kv("Composites with usages", f"{len(records) - empty_usages}/{len(records)}")
         kv("Characters manifest", str(char_path))
         kv("Composites manifest", str(comp_path))
@@ -714,26 +1229,42 @@ class CompositeGenerator:
         return summary
 
     def _build_sprite_task(
-        self, rec: Any, fmt: str, file_index: dict[str, list[Path]]
+        self, rec: Any, fmt: str,
     ) -> dict[str, Any]:
         """Build a picklable per-sprite render task (unique layers + states)."""
         from .renderer import _is_image_file
 
         layers: list[str] = []
         layer_index: dict[str, int] = {}
-        states: list[tuple[str, list[tuple[int, int, int, int, bool, bool, float | None, float | None, tuple[int, int, int, int] | None]]]] = []
+        states: list[tuple[str, list[tuple[int, int, int, int, bool, bool, float | None, float | None, tuple[int, int, int, int] | None, float | None, float | None]]]] = []
+        fingerprints: list[tuple | None] = []
+        suffixes: list[str] = []
         missing: list[tuple[int, str]] = []
+        skipped_components: list[tuple[int, str]] = []
 
         safe_name = rec.name.replace("/", "__").replace(" ", "_")
         out_dir = self.config.output_dir / (rec.character or "shared")
         for state_idx, state in enumerate(rec.states):
+            # The suffix is used verbatim: an EMPTY suffix must keep naming
+            # the base file `<tag>.webp` (the parity gate and downstream
+            # substitution both look it up by tag).
             out_path = out_dir / f"{safe_name}{state.suffix}.{fmt}"
+            if len(str(out_path)) > 240:
+                # Windows MAX_PATH guard: a long cumulative attribute set
+                # must never produce an un-writable path. Keep the head and
+                # disambiguate with the state index.
+                head = (state.suffix or "")[: 220 - len(safe_name) - len(fmt) - 12]
+                out_path = out_dir / f"{safe_name}{head}__s{state_idx}.{fmt}"
             ordered = sorted(state.components, key=lambda c: c.zorder)
-            placements: list[tuple[int, int, int, int, bool, bool, float | None, float | None, tuple[int, int, int, int] | None]] = []
+            placements: list[tuple[int, int, int, int, bool, bool, float | None, float | None, tuple[int, int, int, int] | None, float | None, float | None]] = []
             for comp in ordered:
                 if comp.kind not in ("file", "image") or not _is_image_file(comp.source):
+                    # Non-renderable component (Solid/Text/Frame/colour or an
+                    # unresolvable image reference). Record it — a silent
+                    # drop would under-report what the composite shows.
+                    skipped_components.append((state_idx, f"{comp.kind}:{comp.source}"))
                     continue
-                pth = resolve_component_path(comp.source, self.config.game_folder, file_index=file_index)
+                pth = resolve_component_path(comp.source, self.config.game_folder)
                 if pth is None:
                     missing.append((state_idx, comp.source))
                     continue
@@ -752,6 +1283,8 @@ class CompositeGenerator:
                         comp.alpha,
                         comp.zoom,
                         comp.crop,
+                        comp.xanchor,
+                        comp.yanchor,
                     )
                 )
             # Drop duplicate placements (same file, position and transforms).
@@ -763,11 +1296,23 @@ class CompositeGenerator:
                 seen.add(p)
                 deduped.append(p)
             states.append((str(out_path), deduped))
+            # Content fingerprint: the same placements over the same layer
+            # FILES render byte-identical output. The fingerprint must carry
+            # the resolved layer PATHS, not the per-task layer indices —
+            # indices collide across sprites (layer 0 of dndXS8 is not layer
+            # 0 of haXS2Blow) and merged unrelated composites.
+            fingerprints.append(
+                tuple((layers[p[0]], *p[1:]) for p in deduped) if deduped else None
+            )
+            suffixes.append(state.suffix or "__base")
         return {
             "name": rec.name,
             "layers": layers,
             "states": states,
+            "fingerprints": fingerprints,
+            "suffixes": suffixes,
             "missing": missing,
+            "skipped_components": skipped_components,
             "character": rec.character,
         }
 
@@ -789,6 +1334,10 @@ class CompositeGenerator:
             ),
             "rendered_components": rr.rendered_components or [],
         }
+        if rr.skipped_components:
+            entry["skipped_components"] = rr.skipped_components
+        if rr.duplicate_of:
+            entry["duplicate_of"] = rr.duplicate_of
         for existing in records:
             if existing["name"] == rec.name:
                 existing["states"].append(entry)
@@ -812,7 +1361,14 @@ class CompositeGenerator:
             }
         )
 
-    def _run_static(self, *, runtime_probe: bool = False, output_format: str = "webp", clean: bool = False) -> dict[str, Any]:
+    def _run_static(
+        self,
+        *,
+        runtime_probe: bool = False,
+        output_format: str = "webp",
+        clean: bool = False,
+        gui_filter: str = "off",
+    ) -> dict[str, Any]:
         cfg = self.config
         fmt = output_format.lower().lstrip(".")
         if fmt not in {"png", "webp"}:
@@ -844,7 +1400,6 @@ class CompositeGenerator:
                 char_by_tag[c.image_tag] = c.display_name or c.variable
 
         image_by_name = {img.name: img for img in parsed.images}
-        file_index = build_file_index(cfg.game_folder)
         records: list[CompositeRecord] = []
         rendered = skipped = errored = 0
         for img in parsed.images:
@@ -872,6 +1427,24 @@ class CompositeGenerator:
                     "planned_variants": len(variants),
                 },
             )
+            verdict = classify_and_filter(
+                name=img.name,
+                kind=img.kind,
+                defined_at={"file": rel_source, "line": img.line},
+                sources=[c.source for c in resolved_components],
+                action_classes=(),
+                mode=gui_filter,
+            )
+            rec.metadata["gui"] = verdict.as_dict()
+            if verdict.filtered:
+                rec.metadata["gui_filtered"] = True
+                rec.status = "filtered"
+                rec.error = (
+                    f"gui-filtered[{verdict.category}]: {verdict.reason}"
+                )
+                records.append(rec)
+                skipped += 1
+                continue
             out_dir = cfg.output_dir / (character or "shared")
             rendered_variants: list[dict[str, Any]] = []
             any_rendered = False
@@ -892,7 +1465,7 @@ class CompositeGenerator:
                     metadata=img.metadata,
                 )
                 render_img._output_ext = fmt  # type: ignore[attr-defined]
-                rr = render_image_def(render_img, cfg.game_folder, out_dir, file_index=file_index)
+                rr = render_image_def(render_img, cfg.game_folder, out_dir)
                 entry: dict[str, Any] = {
                     "variant": vname or "base",
                     "state": vstate,
@@ -957,9 +1530,17 @@ class CompositeGenerator:
         write_json(comp_path, comp_manifest)
         write_json(scene_path, scene_manifest)
 
+        gui_filtered_records = [
+            r for r in records if (r.metadata or {}).get("gui_filtered")
+        ]
         summary = {
             "schema": 1,
             "engine": "static",
+            "gui_filter": {
+                "mode": gui_filter,
+                "filtered_composites": len(gui_filtered_records),
+                "names": sorted(r.name for r in gui_filtered_records),
+            },
             "game_folder": str(cfg.game_folder),
             "output_dir": str(cfg.output_dir),
             "report_dir": str(cfg.report_dir),
