@@ -3,8 +3,8 @@
 Lives in the repo (survives `--clean`, which wipes `composites/reports/`).
 
 Game:  0.25.0.1 | Ren'Py Ren'Py 8.3.2.24090902 | screen 1920x1080
-AST: 88101 nodes, 2002 labels, 2258 `default` statements | hook v9-path-sensitive-walk
-Path-sensitive walk: 233101 steps, 7829 grounded site states
+AST: 88101 nodes, 2002 labels, 2258 `default` statements | hook v10.6-persistent-guards
+Path-sensitive walk: 331,708 steps, 42,051 sites — no truncation (§15)
 
 ## 1. Image Architecture
 
@@ -84,3 +84,875 @@ work items, lazy per-chunk decode) + prepped-layer cache (P1.4):
   registry + playthrough already cover the haXS2* assembly images that
   motivated it.
 - Shared-prefix compositing (P1.6): chunking met the speed gate.
+
+## 6. Round 2 — remaining chimeras + manifest provenance
+
+### Chimera root cause (veronicaTop states)
+
+The reported `ve__v_veronicaTop_2/3` states (uniform + lingerie) came from
+THREE stacked defects, all fixed:
+
+1. **Alias assignments ignored.** The outfit system propagates equip
+   templates through `$ veronicaVest = veronicaDefaultVest` (label
+   `veronicaResetDefault`, called after scenes). The walk only matched
+   literal assignments, so the live variable kept its stale value.
+   Fixed: aliases propagate through the path's variable map, falling back
+   to the source variable's game-start `default` when the source is
+   unassigned on the path.
+2. **"Hiding" values filtered out.** The override candidates were filtered
+   against condition literals — `veronicaVest = False` / `veronicaBot = 0`
+   never appear as `==` literals, so undressed values were dropped and the
+   default outfit re-rendered under a forced top. Removed: the path
+   snapshot IS the ground truth; sentinel garbage is impossible because
+   only path-assigned values are candidates.
+3. **Synthetic `_call_*` return-point labels walked as entry points.**
+   Ren'Py's `call x from y` creates a `Label` node right after the call;
+   the orphan pass entered labels mid-flow with an EMPTY variable state,
+   fabricating partial states (e.g. `veronicaTop` changed without the
+   undress literals that precede it). Fixed: `_call*` labels are excluded
+   from the walk's label map.
+
+Additionally the walk was restructured into **two phases** — phase 1 gives
+every label a fresh-state walk (breadth guarantee; hot subroutines like
+`label dia` previously starved later labels via per-node claim caps), and
+phase 2 propagates cross-label state from `start` with the remaining
+budget. Claim caps are now PER (node, call-context) — a per-node cap let
+the first callers of `undressVeronica` (~26 call sites) consume every slot
+and silently reject later contexts. The call-context key collapses to
+(immediate return site, depth) so call-chain permutations cannot explode
+the budget.
+
+### Manifest provenance (cross-verify / downstream substitution)
+
+- `composites.json` records now carry **`defined_at`** — the .rpy source
+  location of the defining `layeredimage`/`image` statement (e.g.
+  `characters.rpy:4100` for `ve`).
+- **`usage_index.json`** (new): site -> composites shown there
+  (7,857 show/scene sites), the downstream substitution index.
+- Per-state **`produced_by`**: the exact show/scene site (file, line,
+  label, cumulative attrs) that produced each state.
+- `usages` was already present per composite (200 sites for `ve`); the
+  220 records with empty usages are sub-images never shown directly
+  (e.g. haXS2* parts).
+
+### Validation
+
+Parity gate re-run after the resolver changes: **14/14 PASS** (interior
+alpha RMS exactly 1.00). Both reported chimeras no longer render; the
+`veronicaTop=2` state now resolves to the correct undressed+swimwear
+combination from its emTest provenance.
+
+## 7. Round 3 — placement fidelity, ownership, screen composites
+
+Three output defects were reported against the round-2 output. Each had a
+distinct root cause in the capture pipeline; all three are fixed and
+verified against the engine's own renderer.
+
+### 7.1 `amB` landed in `shared/` (ownership)
+
+`character` was only assigned on an **exact** `image_tag` match. Only 20 of
+the game's 469 tags match a `Character` exactly, so `amB`, `emB`, `haXS2*`,
+`veB`, `you*` … all fell through to `shared/`.
+
+`merge.resolve_character_owner()` now resolves the owner in four steps,
+most specific first:
+
+1. **exact `image_tag`** (`am` -> Amber),
+2. **asset-folder alias** — a path segment naming the character outside the
+   background tree (`chars/amber/…`, `xxx/hazel/…`, `chars/player*` -> You).
+   The winner must own a **strict majority** of the components, so mixed
+   composites (e.g. `ma`, which borrows mouth/eyes from three characters)
+   stay in `shared/` instead of being filed under whichever name sorts
+   first,
+3. **leading camel-case token** of the tag (`amberIdle1` -> Amber),
+4. **prefix with an upper/digit boundary** (`amB` -> `am`, `youGhost` ->
+   You). The boundary requirement avoids false hits (`sc` + lowercase).
+
+Result: `Amber/amB__ab1_am1_ae3.webp` (was `shared/`), `Hazel/haXS2*`,
+`Emma/emB`, `Veronica/veB`, `You/you*`, `Scarlet/scXS1*`, … Backgrounds
+(`bg*`) stay in `shared/` by design.
+
+### 7.2 Overlaid images were placed at (0,0) (placement)
+
+`bgs/lake/guard.png xpos 1500 ypos 1000` rendered in the top-left corner.
+Root cause: in `_ce_flatten`, the **`children` branch returned before the
+`child` branch**, and a `Transform` is a `Container` — so it always has
+`children` and always took the early return. The only place that applied
+`_ce_transform_props()` was the `child` branch, so every layer position
+was dropped.
+
+The fix mirrors the engine's placement algorithm
+(`renpy.display.displayable.place`):
+
+```
+x = compute_raw(xpos, available_w) + xoffset - compute_raw(xanchor, child_w)
+y = compute_raw(ypos, available_h) + yoffset - compute_raw(yanchor, child_h)
+```
+
+- float `xpos`/`ypos` resolve against the **screen** size
+  (`renpy.config.screen_width/height`), int values are pixels;
+- the **anchor** is scaled by the CHILD's size, which is only known after
+  decoding — so `xanchor`/`yanchor` are carried through
+  (`models.ComponentRef` -> `merge.to_component_ref` ->
+  `generator._build_sprite_task` -> `renderer._apply_anchor`) and applied
+  after decode;
+- `xalign`/`yalign` are **not** re-read as anchors: `TransformState` folds
+  `xalign v` into `xpos=xanchor=v` at set time, so reading the `xalign`
+  property just re-returns `xpos` (a `xpos 1500` layer was reporting
+  "anchor 1500" before this was fixed).
+
+Engine-verified: the parity gate now renders background composites through
+`renpy.render_to_file` and compares them with the pyvips output —
+`bgLake` (3840x2160), `bgLake__v_defBarrLake_s_Lake_s`, `bgHome` and
+`bgDesk` (anchor cases) all PASS with the same 1.00 interior alpha RMS as
+the character sprites.
+
+### 7.3 Screen parts were exported as standalone sprites
+
+`haXS2Arms` has **0 usages** and 1 base state: it is never `show`n, it is
+`add`ed inside `screen haXS2Blow:` together with the background, body,
+head, eyes, brows, mouth and shackles. The screen — not the part — is the
+composite.
+
+New capture stage (hook v10):
+
+- `show screen` / `call screen` compile to `UserStatement`s whose parse
+  dict carries `(name, arguments, predict, transition_expr)`. The walk now
+  records those sites **with the path's variable snapshot** (the ground
+  truth the screen's `if` branches evaluate against) and emits a
+  `show_screen` usage per site.
+- Each shown screen is evaluated through the engine's own screen pipeline
+  (`renpy.ui.detached()` + `renpy.ui.default_fixed()` +
+  `screen.function(**scope)`, with `renpy.ui.screen` bound to a stand-in
+  `ScreenDisplayable`), then flattened to components. Draw order is the
+  screen's tree order (the zorder is reindexed sequentially, because a
+  nested layered image's local zorders would otherwise interleave).
+- **173 screens** are captured, **163 states**. The screen phase costs
+  **~1.9 s** (was ~120 s before the per-screen variable scoping and the
+  per-(screen, variable-combo) evaluation cache).
+- Screens whose sites the walk never reached (deep menu branches outside
+  the walk budget: `q1cg3`, `q1cg5Cor`, `tutPopup7`) fall back to the
+  **static site index** and are evaluated under the game's default store
+  values, flagged `site_kind: "static-default"` and
+  `coverage: "default-resolved"`. No screen is missing from the output.
+- A screen's image parts that are **never shown directly** are marked
+  `metadata.part_of: [<screen>]` and `metadata.renderable: false` — they
+  are not rendered as standalone sprites any more. `haXS2Arms.webp` is
+  gone; `Hazel/haXS2Blow.webp` is the bigger scene composite.
+
+Screen composites also carry provenance: `usages` (the `show_screen`
+sites), `defined_at` (the `screen` statement's source location) and
+per-state `produced_by`.
+
+### Validation (round 3)
+
+- Full pipeline: **2,114 states / 601 composites**, 0 errors, 102 skipped
+  (introspect 160 s, merge 1.5 s, render 247 s, manifests 0.5 s).
+- Parity gate: **18/18 PASS** (14 sprites + 4 background/scene cases),
+  interior alpha RMS 1.00 on every case, engine and composite sizes
+  identical.
+- Ownership: `shared/amB__*.webp` 0, `Amber/amB__*.webp` present.
+- Parts: `shared/haXS2Arms.webp` and `Hazel/haXS2Arms.webp` absent,
+  `Hazel/haXS2Blow.webp` present.
+
+## 8. Round 4 — path normalization, grounded Cor branches, dedupe
+
+Three defects reported against the round-3 output, plus a truthful-baseline
+re-run.
+
+### 8.1 Double-slash asset paths dropped the main layer
+
+`bgMessBroken`/`bgPoolBroken` are declared in the game's own script with
+**double slashes**: `"bgs/mess/broken//bgMessMorning.jpg"`. `os.path` and
+`Path` tolerate them, but `resolve_component_path`'s index and suffix
+matchers are exact-string, so the MAIN layer resolved to `None`, was
+silently dropped, and the background rendered as overlays only.
+
+Fix: one line in `resolve_component_path` —
+`norm = re.sub(r"/+", "/", …)` — before the direct/index/suffix matching.
+Both backgrounds now render their main layer (`missing_components` empty)
+and all 70+ previously-missing double-slash references resolve.
+
+### 8.2 Bare-truthiness conditions were untracked (haXS2Cor)
+
+The haXS2 blow parts switch on `if haXS2Cor:` — a BARE truthiness
+condition with no comparison operator. The condition-variable regex only
+matched `var (<op>) literal`, so:
+
+- `haXS2Cor` was never in the tracked set → no site snapshot ever held it
+  → every haXS2 part (and the `haXS2Blow` screen composite) rendered the
+  default **False** branch, while the game only ever sets
+  `haXS2Cor = True` (quests.rpy 4308/4414/4417/4519, eventReplays 4974)
+  before those scenes — and for brow2-5, mouth3-4, eyes4 and the whole
+  `head2/` set the non-Cor files don't even exist in the archive.
+
+Fixes:
+
+- `_ce_cond_vars_all` now captures every identifier a condition reads
+  (bare truthiness, `not x`, membership), with string literals stripped
+  first (`"{s}Lake{/s}"` must not yield identifiers) and function calls /
+  attribute roots excluded.
+- Bare-condition variables are registered in the layered-image `dims` map
+  so the per-site grounded value (the snapshot) is FORCED, instead of the
+  store default.
+- The screen evaluation's round-2 extension adds the condition variables
+  of the images a screen `add`s — so `haXS2Blow` now evaluates under the
+  site's `haXS2Cor=True` and renders the Cor branch.
+
+Result: `haXS2Blow` has BOTH script-reached states —
+`__v_haXS2Cor_True` (bodyCor/arms1Cor/headCor …, the corruption scenes)
+and `__v_haXS2Cor_False` (the de-corruption ending at quests.rpy:4934).
+The genuinely-missing non-Cor assets (brow2-5, mouth3-4, eyes4, head2/*)
+are reported as missing components — the game itself could not render
+those branches either.
+
+### 8.3 Duplicate-content outputs
+
+Two-stage dedupe:
+
+1. **Placement fingerprint (before writing).** States with the same
+   placements over the same resolved layer files render byte-identical
+   output; the duplicate's placements are blanked (renderer no-ops) and
+   the manifest points at the first written file with
+   `state.duplicate_of`. The fingerprint carries the layer PATHS, not the
+   per-task layer indices — indices collide across sprites (layer 0 of
+   `dndXS8` is not layer 0 of `haXS2Blow`), which initially merged
+   unrelated composites.
+2. **Byte sweep (after rendering).** States whose placements DIFFER can
+   still render identical pixels (a layer fully occluded by another).
+   SHA-1 over the written outputs; the later file of each identical group
+   is deleted and every manifest reference is repointed. Paths are
+   canonicalized to forward slashes — task paths carry the OS separator,
+   manifest records don't, and the first sweep silently repointed nothing.
+
+Result: 2231 rendered states -> 25 placement duplicates + 243 byte
+duplicates = **268 shared files, 0 duplicate files left on disk**, 0
+rendered states with a missing output file, and every deduped state keeps
+its own manifest entry (`output_path` -> shared file, `duplicate_of` ->
+the state it shares).
+
+### Baseline (round 4)
+
+- Full pipeline: **2,231 states / 602 composites**, 0 errors, 101
+  skipped, 268 deduped; introspect 177 s, render 268 s, total 540 s.
+- Parity gate: **18/18 PASS**.
+- `bgMessBroken`/`bgPoolBroken`: main layer present, no missing
+  components.
+- `haXS2Blow`: Cor + non-Cor states, both script-grounded.
+- Remaining missing components (~70 states) are assets the game itself
+  does not ship (bgs/gui variants, the haXS2 non-Cor set) — reported, not
+  silently dropped.
+
+## 9. Round 5 — screen-part discovery behind unexecuted branches
+
+`Amber/amXS1Makeup.webp` rendered as a standalone sprite: the lipstick
+overlays on a transparent canvas. Like `haXS2Arms` it is a screen part —
+`add "amXS1Makeup"` inside `screen amXS1V1:` behind
+`if makeupPotionActive:` — but the round-3 capture missed it because
+`uses_images` only recorded what the state evaluations RESOLVED, and the
+makeup branch never executed (`makeupPotionActive` defaults to False).
+
+Fix (hook v10.2): a **static scan of the screen's SL AST** collects every
+quoted image-name literal — `SLDisplayable.positional` (`add "x"`),
+keyword values (`idle "gui/nav/8.png"`), recursing through `children` and
+`SLIf.entries` — unioned into `uses_images` (with
+`uses_images_static` keeping the scan-only additions for provenance).
+
+Two engine gotchas surfaced:
+
+- **`list` is not `list`.** `renpy.minstore` rebinds
+  `list = RevertableList` in game code, so the hook's
+  `isinstance(positional, list)` was False for the parser's plain lists —
+  the scan silently collected nothing. The check uses the saved builtins
+  (`_CE_LIST = builtins.list`, already the hook's pattern).
+- The scan's raw output includes keysyms (`K_ESCAPE`), event names
+  (`mouseup_2`) and `SetVariable` targets; it is filtered against the
+  image registry, leaving only real image references (181 static-only
+  additions across 173 screens — e.g. the full `haXS2*` part inventory of
+  `haXS2Blow`, the `dndXS*` ATL animations).
+
+Result: **109 composites** are now classified as screen members
+(`part_of` + `renderable: false`) instead of standalone sprites —
+`amXS1Makeup`, `arXS1`'s camera/battery overlays, the `dndXS*` animation
+frames, the rest of the `haXS2*` set. The ground-truth baseline moves to
+2,156 rendered states across 507 composites (95 fewer composites are no
+longer duplicated as standalone parts), parity 18/18 PASS.
+
+Note: the makeup VARIANT of `amXS1V1` is not enumerated —
+`makeupPotionActive = True` is set in a different label's menu branch
+(`werewolfXS1`), and phase-1 fresh-state walks ground only the label-local
+path (the P0.8 unobserved enumeration stays off by user decision). The
+static scan documents the part; the composite state remains
+script-grounded.
+
+## 10. Round 6 — the silent fallback (runtime pipeline was never running)
+
+A full `--clean --mode both` run produced 3,400+ files in the old static
+parser's format and took 30+ minutes. Diagnosis, verified against the
+code and the process tree:
+
+- **The parent timeout killed the runtime worker.** `DEFAULT_TIMEOUT_S`
+  was 180 s while the hook's own budgets summed to ~860 s (walk 260 +
+  state resolution 480 + screens 120). The round-5 action grounding made
+  introspection slower (206.7 s measured in isolation) — just over the
+  parent timeout, so every full run silently fell back.
+- **The fallback was silent and destructive**: `run()` warned and called
+  `_run_static(clean=True)`, whose second `_clean_outputs()` wiped
+  `reports/shards/introspect.ndjson` and the worker log — destroying the
+  evidence of the timeout. The static path has no render pool, hence the
+  single process and ~1.8 files/s.
+
+Fixes:
+
+1. **`--introspect-timeout`** (CLI, both modes; default 1200 s).
+2. **Budgets derived, not independent**: `run_introspection` now seeds the
+   hook's `RENPY_EXPORT_TIME_BUDGET` (74%), `RENPY_EXPORT_WALK_SECONDS`
+   (30%) and `RENPY_EXPORT_SCREEN_BUDGET` (40%) from the parent timeout —
+   **assigned**, not `setdefault`, so a stale environment variable cannot
+   push the worker past the parent timeout. The two sides cannot drift
+   apart again.
+3. **Loud, opt-in fallback**: a runtime failure now errors out (exit 1)
+   with the worker-log tail; the static pipeline only runs with
+   `--allow-static-fallback`, and then with `clean=False` so the partial
+   shard survives, and the static summary records `runtime_fallback`.
+4. **Partial-shard salvage**: a timed-out worker that wrote a meta record
+   and image defs has its shard MERGED (summary:
+   `introspect_timed_out: true`), instead of discarding the minutes
+   already spent.
+5. Render-pool efficiency: chunks are sized so a big sprite fills the pool
+   once (adaptive `max(24, ceil(states / workers))` instead of fixed 24 —
+   a 390-state sprite re-decoded its layers ~17x), only the chunk's slice
+   is pickled per submit, and layer decode uses
+   `access="sequential"` + `copy_memory` (random-access overhead bought
+   nothing on a one-shot copy).
+
+## 11. Round 7 — chimeras in the user's spot-check (8 flagged composites)
+
+A spot-check of rendered outputs found eight wrong composites. Diagnosis,
+each verified against the shard and the game source:
+
+| flag | composite | root cause |
+|---|---|---|
+| 1 | `dndPartyAttack_amber__cond0…` | ConditionSwitch branch of an **animated** `image` (`pause`/`repeat`) — both frames flattened as layers and stacked |
+| 6 | `riverWiggleFX` | same: 2-frame ATL animation blended into one image |
+| 2, 3 | `ghXS2__v_ghXS1Eyes_2_…` | stack **incomplete** — `ghXS1Body` was in neither the site snapshot nor the action pool, so it fell back to the store default 0 and the body vanished |
+| 4 | `giXS1__v_…` | same, plus `photoUIActive` grounded by screen **amPinup1** |
+| 5 | `q1cg3__v_…Brow_0_…` | script-faithful after all: `quests.rpy:6493-6496` zeroes exactly those four dims and leaves `q1cg3Torso` — the fragment is the game's own partial reset |
+| 7 | `veXS6__v_…BG_2_…Eyes_1` | one click sets `BG=2, Mouth=0, Brow=0, Eyes=0` ATOMICALLY; per-variable decomposition cross-producted it into `BG 2` + `Eyes 1` — an unreachable state |
+| 8 | `you__v_youCostume_6_youHair_1001` | two different wardrobe buttons cross-producted; `youCostume` 6/7 have **no** layeredimage branch (they set `youTop` instead) |
+
+Two systemic defects, both fixed:
+
+1. **Animation frames are alternatives in time, not layers in space.**
+   `_ce_flatten` now detects a `Repeat` in an ATL block and keeps only the
+   first frame (`_ce_atl_is_animation` / `_ce_atl_first_frame`). This
+   applies everywhere — ConditionSwitch branches previously stacked every
+   frame because `merge.plan_states` only collapsed frames for
+   `kind == "displayable"`.
+2. **A widget click is one atomic transition, not a per-variable value
+   pool.** `_ce_action_transitions[screen] = [({var: value, …}, action)]`
+   replaces the global per-variable `_ce_action_vars` pool as the state
+   source. Screen states are now `site ground truth + ONE click of THIS
+   screen` — never a cross-product of independent variables, never seeded
+   from another screen's buttons (ghXS1's pose buttons rendered inside
+   ghXS2; amPinup1's `photoUIActive` leaked into giXS1). An action that
+   Jumps folds the target label's leading assignments into the transition
+   (`$ youCostume = 6` + `Jump("equipOutfitPresidente")` → `youTop = 6;
+   youHair = 1`), so the transition is what the click observably produces.
+
+Consequences (measured):
+
+- `youCostume=6 & youHair=1001` states: 283 costume/hair combos → **0
+  chimeras**. `veXS6` `BG2-with-eyes`: **0**.
+- `ghXS2`: every state carries `ghXS1Body=1, ghXS1Brow=1` — the body is
+  back in every variant, and all `grounded_by` entries now name screen
+  `ghXS2`.
+- Zero-state screens 109 → 8. The intermediate run that produced 109 was
+  a **screen-time-budget overrun** (136.6 s > 120 s): registering the
+  screen's actions again on every state evaluation grew the transition
+  pool quadratically. Transitions are now signature-deduped per screen and
+  the phase runs in 108.9 s.
+- A screen whose compiled function raises now reports
+  `screen-eval:<name>` in the shard instead of silently yielding nothing.
+
+## 12. Round 8 — audit of the full state/accounting surface
+
+A second audit classified 13 findings; every one was verified against the
+code before fixing. Verdicts and dispositions:
+
+**P0 — real, fixed**
+
+1. **`you` lost 4,459 grounded states to the 600-state cap, silently**
+   (`site_states_in 5131, planned 682`, `time_budget_exceeded false`).
+   The budget now deducts only NEW stacks (duplicates returned before the
+   check — the old order counted them and truncated early), the default
+   cap is 10000, and a truncated run prints
+   `Coverage INCOMPLETE: N grounded states were truncated …` with the worst
+   tags plus `coverage_truncated_total` in `summary.json`.
+2. **Say-with-attributes was never walked.** `y ye4 "…"` resolves to a
+   Character with `image="you"` and selects a variant exactly like
+   `show you ye4`; ignoring it froze the cumulative attribute container
+   across ~24k dialogue nodes. `_ce_record_say` now resolves the speaker's
+   `image_tag`, applies the attribute mutation, and grounds a site — the
+   same treatment a `show` gets.
+3. **`map_usages` dropped `say`**, so the substitution index had none of
+   the ~1.2k dialogue sites. `say` is now a mapped statement.
+4. **Both dedupe fingerprints omitted visual transforms.** `fp_of` hashed
+   only `(source, x, y, zorder)` — two states differing by alpha, zoom,
+   flip, crop or anchor collapsed before emission. `merge._fingerprint`
+   missed `xanchor`/`yanchor`. Both keys are now complete, and `zoom_y`
+   exists end to end (model → merge → renderer `resize(hscale, vscale)`).
+5. **Plan-time dedupe recorded no alias** — `seen_fp[fp] = suffix` was
+   written and never read. Pixel-identical drops now land in
+   `duplicate_state_aliases` on the kept state.
+6. **Alpha on a 3-band layer raised** `unable to call linear` —
+   `_ensure_rgba_vips` is applied before the multiply.
+7. **Crop placements crashed**: the crop list sat in `_prep_placement`'s
+   cache key (unhashable). It is a tuple now.
+8. **Partial-shard salvage was structurally dead**: `meta` was written
+   last, and the host only salvages a shard it can point at. A bootstrap
+   meta record is written first; the final record supersedes it.
+9. **`--quality`/`--effort` never reached pool workers** (a Windows spawn
+   child re-imports renderer, so the parent's module attribute was
+   invisible). The profile is now read from the environment per call and
+   published by the parent — verified by the module-state guard test.
+10. **Non-renderable components vanished silently** (Solid/Text/Frame or
+    an unresolvable reference). They are now recorded per state as
+    `skipped_components` in the manifest.
+
+**P1 — real, fixed or bounded**
+
+11. **Canvas clipping**: the canvas was `max(x + width)` with no minimum,
+    so a negative-offset part was clipped by `composite2`. The stack is
+    shifted into non-negative space before compositing.
+12. **Rotate / matrixcolor / AlphaMask** remain unmodelled — but they now
+    surface through the `skipped_components` accounting instead of
+    disappearing. Documented limitation.
+13. **`add_state` over-counted** duplicates as planned; screen caps
+    (`64`/`8`) were not folded into `coverage_by_tag.truncated`; a stale
+    `RENPY_EXPORT_TIME_BUDGET` could re-override the derived budgets; the
+    byte sweep read whole files into memory. All four fixed.
+
+**Verified NOT bugs**
+
+- `q1cg3` fragments, `riverHotspots`, `sideroomIsabella`,
+  `monsterTargetSmallCleansed`: the composites are condition-gated and the
+  walk's snapshot at those sites does not hold the gating values
+  (`q1Stage 57..59`, `bgHotspot*`, `campSlutLvl`). The sites ARE found and
+  recorded; the empty default state is faithful. This is fresh-state-walk
+  coverage, now visible in the accounting rather than silent.
+- The 47 missing-asset states match files absent from the archives
+  (`bgs/*`, `chars/war/combat/*`, `gui/nav/*`) — reported per state, not
+  mixed into generic errors.
+
+## 13. Round 9 — the click had no button: guard-checked clicks + mid-scene states
+
+### 13.1 The user's three spot-checks
+
+| Composite | Symptom | Ground truth |
+|---|---|---|
+| `ghXS2__v_…_ghXS1Head_5` | headless slave, a floating eye where the face should be | `ghXS2` draws `head1..head4` only; the value 5 comes from the **ghXS1** screen's own photo-UI button (`elif ghXS1Head == 4: SetVariable("ghXS1Head", 5)`), which is not on screen during `ghXS2` |
+| `giXS1__v_…_giXS1Frame2_2_giXS1Frame3_2` | comic inset panels over the zoomed-out scene | the pose button sets `giXS1Frame2 = 2` together with `giXS1Frame3`; it lives under `if photoUIActive:`, which is **False** in the `emGibblySex` scene — the click could not happen there |
+| `amXS1V1__v_…_amXS1_eyes_3` | no eyes at all | the eyes button's branch is `if amXS1_head == 2:`; the click was applied to a **head 1** site, and the screen draws no eyes for head 1 + eyes 3 |
+
+All three are the same defect: **a click transition recorded only the
+assignments and dropped the conditions under which the button exists and
+the branch it selects.** The pipeline therefore applied buttons that were
+not on screen, and applied the wrong branch of a button to a state in which
+that branch is invisible.
+
+### 13.2 The fix — guards travel with the transition
+
+- The static screen scan now carries the chain of enclosing conditions
+  (the SL2 AST's `entries` conditions) into the transition it records. The
+  `else` branch's guard is the negation of the preceding conditions,
+  because `SLIf.execute` takes the FIRST matching entry.
+- At every site, a transition is applied only if its guards hold.
+- A failing guard is still satisfiable when the player can **click their
+  way into it**: the on-screen click pool (this screen plus the screens
+  co-visible with it, filtered by their own guards) is searched for a
+  transition that sets the guard's variable, and that click's assignments
+  become the state's required pre-click values (restricted to the
+  variables the composite renders). This is what keeps the sex-UI potion
+  variant alive — the potion button only exists at `sexUIActive == 2`,
+  which the player reaches by clicking the UI's own arrow button — and it
+  is what turns amber's `eyes → 3` click into the **complete** variant:
+  the body button (`amXS1_head → 2`) is the prior click, so the state
+  renders head 2 + eyes 3, which is a pair the screen can draw.
+- A guard the pipeline cannot judge is not treated as a veto:
+  - every variable of the guard grounded at the site → the game proves the
+    button is not there → veto;
+  - a variable the target composite renders → the pipeline knows how it
+    renders and the state contradicts it → veto;
+  - an inventory threshold (`potionWhoreMakeup >= 1`) → the player's
+    holdings depend on the playthrough, not on the program point →
+    ignored.
+
+### 13.3 Mid-scene states — a screen's rendering changes while it is on screen
+
+The `show screen` statement's snapshot only captures the **first frame**
+of a scene. The `ghXS2` scene then switches heads, eyes, brows, the penis
+overlay and the cum overlay over ~80 lines of dialogue — every later frame
+was missing from the export, which is why the scene's variants existed
+only through (leaked) button clicks.
+
+The walk now tracks the **on-screen screen stack** (`show screen` adds,
+`hide screen` removes) and records the state of every on-screen screen
+after every script mutation. The mid-scene frames are grounded in the
+script, exactly like the show-site frame — no click, no guess.
+
+Two rules keep the capture faithful:
+
+- **One record per statement.** A Ren'Py `$` statement is atomic — the game
+  never renders the values *between* two assignments of the same statement,
+  so recording them invented states.
+- **`call screen X` does not join the stack.** A called screen is removed
+  when the call returns; leaving it on the stack leaked its state into the
+  statements that follow, which is the same class of defect the guard model
+  was written to remove.
+
+The `ghSlaveReplay` label (`eventReplays.rpy:6339`) is the proof case: it
+sets `ghXS1Head` to 1, 2, 4 and 3 over the scene — **never 5**. The
+headless `ghXS2` composite was therefore never a state of that scene, and
+the mid-scene capture produces the real frames instead.
+
+### 13.4 The capture must be keyed on what the screen DRAWS
+
+The first implementation fingerprinted the **whole path state** at every
+mutation. That is wrong twice over: it counted mutations of variables the
+screen does not read as new screen states, and it made the screen phase
+re-evaluate every guard for every duplicate site. The site count went from
+**3.2k → 36.5k**, the phase ran out of its time budget mid-run, and every
+screen after that point was emitted with **zero states** (`ghXS2`, `giXS1`,
+`veXS6` all came back empty).
+
+The fingerprint is now the screen's **rendering state**: its own
+non-constant variable names plus the condition variables of the images it
+draws (a screen part like `haXS2Arms` switches on `haXS2Cor`, and the part
+belongs to the screen under the `<Screen><Part>` convention). The screen
+phase resolves the same set, so the walk's fingerprint and the phase's
+state composition cannot disagree — if they did, two states differing in a
+variable the screen renders could be merged and one would be lost.
+
+The phase additionally resolves each site **once**: the same base state,
+the same guard values and the same call arguments always yield the same
+composition and the same click set, so the sites differ only in provenance
+(which the usage records keep).
+
+Two silent failures were found and fixed while validating this:
+
+- **The statement name is a tuple, not a string.** `node.parsed` is
+  `('show', 'screen')` / `('hide', 'screen')`, so comparing it to
+  `"show screen"` never matched: the on-screen stack stayed empty and the
+  mid-scene capture silently did nothing at all (while the show-site
+  capture — which only compares the screen's NAME — kept working, so the
+  feature looked alive).
+- **The fingerprint covered the whole path state.** See above: 3.2k → 36.5k
+  sites, the phase ran out of budget, and every screen after the cut-off
+  was emitted with **zero states** (`ghXS2`, `giXS1`, `veXS6` all came back
+  empty). The truncation was visible only in the per-screen
+  `screen_state_budget.sites_in` counter, not as an error.
+
+### 13.5 The per-screen state cap was dropping real states
+
+The screen phase kept at most **64 states per screen**. With the mid-scene
+capture the screens legitimately became stateful — `giXS1` alone has ~200
+distinct renderings — so **14 screens hit the cap** and the states beyond
+it were silently dropped (the truncation was visible only as a count).
+
+The cap is now **256** (`RENPY_EXPORT_SCREEN_STATE_CAP`), the screens that
+reach it are named in the run summary (`screens_state_capped`), and a run
+that hits it prints a loud warning. The cap stays as a bound on the render
+work; the global per-image state budget (`RENPY_EXPORT_STATE_BUDGET`)
+bounds the total.
+
+### 13.6 Budget rebalance (the screen phase was silently truncating)
+
+With the guards, the screen phase grew: the click pool was rebuilt and
+re-tested per transition per site. The phase's share of the run timeout
+(0.15) was already saturated, so the phase ran out of budget before the
+last third of the screens — and every screen after that point was emitted
+with **zero states**.
+
+- The pool is now built **per screen** and its applicability resolved
+  **once per site**; guard evaluations are cached per site.
+- The phase budgets are rebalanced: walk 0.30, screens 0.40, introspect
+  total 0.74 of `--introspect-timeout` (the sum stays inside the parent
+  subprocess timeout, whose default is now **1200s**).
+- A screen that is skipped by the budget must not be emitted as an empty
+  composite: the truncation is reported per screen in
+  `screen_state_budget.sites_in` and the run prints the loud coverage
+  warning.
+
+
+
+## 14. Round 11 — the persistent guard was never judged: headless photo previews
+
+### 14.1 The user's spot-check
+
+| Composite | Symptom | Ground truth |
+|---|---|---|
+| `ghXS2__v_…` (6 states) | headless slave — the screen draws only the unconditional `samEyes1.png`, a floating eye | `ghXS1Head` is absent from the state, so the screen draws no head at all; every real scene path assigns `ghXS1Head` (`camp.rpy:2299-2304`, `ghSlaveReplay`, `quests.rpy:13291`) |
+
+The 6 states did not come from a scene. They come from the **photo album**:
+`photoAlbum`'s button `SetVariable("journalPhoto", 11.40), Jump("journalPhotoView")`
+(`script.rpy:20737`) is guarded by `if persistent.phGloryHole4:` (`script.rpy:20732`),
+and `journalPhotoView` re-shows the glory-hole screen **without assigning any
+`ghXS1*` variable** (`script.rpy:11973-11976`) — the photo preview shows
+whatever the scene left behind. On a walked path that never played the scene,
+those variables sit at their defaults (`ghXS1Head = 0`), and the screen draws
+nothing for them: a headless stack no playthrough shows.
+
+### 14.2 The root cause — a persistent guard could never be evaluated
+
+`_ce_cond_vars_all()` — the condition-variable extractor — skips the
+namespace root `persistent` (it is in `_CE_COND_SKIP`) and skips every name
+that follows a dot. For `persistent.phGloryHole4` it therefore returned **no
+variables at all**, so the guard's evaluation environment was empty, `eval`
+raised `NameError`, and `_ce_guard_eval` returned `None`.
+
+`_ce_guards_resolve` treats `None` as *cannot judge* and **passes** the
+guard. Every persistent-gated button in the game — the whole photo album,
+the journal outfit shop — was clickable on every path, which is how the
+headless previews entered the corpus.
+
+The probe (a stripped-down run of the same scan against the live runtime)
+confirmed both halves: the transition IS registered with its guard chain
+(`guards=('photoAlbumPage == 8', 'persistent.phGalleryHazel1')`) and
+`persistent.phGloryHole4` is `0` in the live store, i.e. the guard is
+perfectly judgeable — the extractor just never put the variable in scope.
+
+### 14.3 The fix — judge the guard, then model the progress gate
+
+Three changes, all in the hook (now `v10.6-persistent-guards`):
+
+1. **The guard is judgeable.** `_ce_guard_env` binds a `persistent` view into
+   the evaluation environment: the path's own persistent value first, then
+   the **declared** `default persistent.X = ...` value, then the live
+   object's. It is never the live object itself — `renpy.persistent.update()`
+   runs *before* the init phase, so that object may carry a real save's
+   progress, which would open gates a fresh game has not opened. The
+   same fallback chain covers plain store variables through the
+   pre-scanned Default nodes (`_default_vals`), because the live store
+   does not yet hold the game's defaults while the walk runs.
+2. **A pure-persistent gate is a progress gate.** When such a guard *fails*
+   (fresh game ⇒ gate closed) but the game assigns that persistent somewhere,
+   the resolver treats it like the inventory thresholds it already ignores:
+   the pipeline cannot know whether the player has unlocked it on this path.
+   Without this, the strict fresh-game model would also delete the REAL
+   routes (the replay gallery returns to the album via `endReplay`, and the
+   journal outfit buttons are persistent-gated).
+3. **Progress-gated states must be scene-grounded.** A gate click re-shows a
+   screen whose variables are leftovers from the scene that opened it. The
+   pipeline knows which variables the script *always* initializes: those
+   **every non-gated state of the same image** grounds (the intersection of
+   the grounded variable sets). A gated state missing one of them came from a
+   path that never played the scene — it is dropped
+   (`_ce_progress_gate_filter`), counted per image in
+   `progress_gated_dropped`.
+
+Measured against the round-10 shard (`intro31`): of **548** gallery-preview
+states, **509** relied on a default-guessed variable and **399** were missing
+a variable the script provably always initializes — including all 6 headless
+`ghXS2` states. The filter keeps the 149 gated states whose path grounded
+every always-initialized variable (the replay-gallery route, where the scene
+really did run first).
+
+### 14.4 The walk is time-bound, not step-bound
+
+`intro30` (round 10) stopped at exactly 800,000 walk steps with ~90k
+statements still enqueued, and the cut-off moved per-screen coverage
+(`giXS2` 183→155 states, `you` 1213→1262). Re-measured with a 2,000,000-step
+cap (`intro31`): the walk then runs out of **time**, not steps — 1.55M steps,
+108,782 sites in the 360s the parent timeout allots it, i.e. **1.9× the
+sites** the 400k cap reached. The default step budget is therefore raised
+above what the wall clock can consume, so the clock governs the walk
+(`walk_time_budget_exceeded` reports it) and per-screen coverage no longer
+depends on an arbitrary step count.
+
+### 14.5 Verification after the fix
+
+The guard fix alone did **not** remove the previews — the `intro32` shard
+still had 547 of them and `progress_gated_dropped` stayed 0. Inspecting the
+states showed why: **none of them is click-grounded** (`grounded_by` is
+null, the only override is the path value `photoUIActive`). They are not
+produced by the photo-album buttons at all — the walk walks into
+`journalPhotoView` by itself. That is §15. (A second lesson from the same
+run: referencing the walk-scope `_default_vals` from the hook-level
+`_ce_guard_env` raised `NameError` and silently emptied seven images' state
+lists — the environment is now best-effort by contract and the plain-store
+defaults live in a hook-level dict the pre-scan only mutates.)
+
+## 15. Round 12 — the walk took every branch of every `if`
+
+### 15.1 How the walk reaches an unreachable branch
+
+`label journalPhotoView:` sits in the file right after the camp-reinforcement
+labels. The last statement of `reinforceLake` is `call interactUI`; the
+interact-UI screen's actions jump away (they never `Return`), but if one
+ever did, Ren'Py would fall through into `journalPhotoView` — and the game
+itself would show the photo view. More importantly, the walk's handler for
+`If` statements enqueued **every** branch unconditionally:
+
+```python
+elif cls == "If":
+    for entry in (getattr(node, "entries", None) or []):
+        ...
+        if block and block[0] is not None:
+            succ.append((block[0], st, rstack, trail))   # every branch
+```
+
+So `if journalPhoto == 11.40:` (`script.rpy:11973`) was walked on **every**
+path through `journalPhotoView` — even though no script statement ever
+assigns `journalPhoto` (only the photo-album *click* does; its declared
+default is `0`). The branch body ran with `journalPhoto` unassigned, the
+`show screen ghXS2` inside it became a site, and the site's state — no
+`ghXS1*` variable configured, `photoUIActive = True` from the label's own
+`$` statement — is the headless photo preview.
+
+This is the same defect class the guard model fixed for *clicks*: a
+transition (here, a branch) applied to a state in which the game cannot
+take it. The walk had no condition model at all.
+
+### 15.2 The fix — judge the branch against the path
+
+`_ce_walk_cond(cond, vm)` judges a script condition the same way the guard
+resolver judges a click guard:
+
+- the path's own value first, then the **declared `default`** — which IS the
+  value of a variable the path never assigned, so
+  `journalPhoto == 11.40` with `journalPhoto` at its default `0` is
+  *provably false* and the branch is skipped. (The live store cannot be the
+  source here: the hook runs at init 999, BEFORE the game's `default`
+  statements are applied, so the guard environment reads the pre-scanned
+  Default nodes instead — the first run with this fix left the conditions
+  unjudgeable and all 548 previews survived.)
+- a variable the walk could not resolve (`x = f()` → `_CE_UNKNOWN`) makes
+  the condition **unjudgeable** → the branch is still walked (dropping it
+  could lose the only route to a real state);
+- the parser's `else` entry (condition `True`) is walked only when the
+  *negation* of the preceding conditions holds — the same rule the screen
+  guard scan uses for `else`.
+
+Menu choices are deliberately left condition-blind: a locked choice's
+condition is usually an inventory threshold (`itemWood >= 5`), which is
+player progress, not a program property — the same class the guard resolver
+already refuses to judge.
+
+### 15.3 The loop the walk cannot complete — and how the branch comes back
+
+Judging the branches exposed a second-order problem. Amber's "unstuck from
+the junk pile" scene sits behind `elif amberSocial == 3:` (`social.rpy:768`)
+inside `label cgJump`, and it holds only on the visit **after** a social
+event set `amberSocial = 3` (`social.rpy:756`) — a day-loop the walk's
+per-node state cap merges away. Judging the branch skipped the scene
+entirely, and with it six of the seven `amXS1V1` eyes-3 variants the user
+asked for.
+
+The fix keeps the reachability model and restores the scene:
+`_ce_branch_assumptions(cond, vm)` — when a branch is provably false on the
+path but its condition is a conjunction of `var == <literal>` terms whose
+literals **the game itself assigns somewhere**, the branch is walked under
+those values as path assumptions. `amberSocial = 3` is script-produced, so
+the scene returns; `journalPhoto == 11.40` is set only by a photo-album
+click, so the gallery previews stay unreachable — the walk models the
+script's own control flow, not the player's clicks. An assumed entry never
+suppresses the chain's fall-through: it is a different playthrough, not
+this one.
+
+### 15.4 What this changes
+
+Measured on the `intro38` shard (hook `v10.6-persistent-guards`, all three
+fixes in):
+
+| Metric | Round 10 (`intro31`) | Round 12 (`intro38`) |
+|---|---|---|
+| walk steps | 1,555,043 (time-truncated) | 331,708 (**no truncation**) |
+| walk sites | 108,782 | 42,051 |
+| walk wall clock | 360.8 s (budget exhausted) | 110.0 s (budget 360 s) |
+| usage records | 32,048 | 25,395 |
+| renderable states | 7,374 | 6,856 |
+| gallery-preview states | 548 (509 guess-based) | **23** (all fully grounded) |
+| headless `ghXS2` states | 6 | **0** |
+| `amXS1V1` eyes-3 variants | 7 (5 headless-adjacent) | 6, all `head=2` |
+| unresolved states | 1 | 2 — both `renpy.random` dims |
+
+The −518 renderable states are the phantom-branch content: states whose
+branch the game could not have taken on the walked path (the 525 preview
+states plus their siblings). The walk gets **3.3× more exploration per
+second** now that 94% of its steps no longer chase unreachable branches, and
+it finishes inside its wall-clock budget instead of being truncated — so the
+round-10 coverage loss from the 800k-step cap is gone as well.
+
+The 23 surviving preview states are the pinup/wall-photo screens whose
+single state carries no guessed variable (`amPinup1-3`, `jaPaPinup1-2`,
+`laPinup2`, …) — reached through the replay gallery with every variable the
+screen renders grounded on the path.
+
+Two states remain honestly unrenderable, both because a `renpy.random`
+value can never be grounded (`combatScreen`/`randEncounter`,
+`miningMinigame`/`miningChanceOfGold`): they are recorded with
+`coverage: "unresolved"` and never rendered, per the standing no-guess rule.
+
+## 16. Round 12 verification (`full39`)
+
+Full pipeline (`--clean --mode both`, hook `v10.6-persistent-guards`),
+exit 0:
+
+| Check | Result |
+|---|---|
+| render errors | **0** (shard errors: the 3 known benign screen-evals) |
+| states rendered | 6,912 across 506 composites (176 skipped, 1,118 deduped, 1,093 byte-duplicates swept) |
+| `engine` / `walk_truncated` / `coverage_truncated_total` | `runtime` / `False` / **0** |
+| `screens_state_capped` / `screens_budget_exceeded` | `[]` / `[]` |
+| parity gate | **18/18 PASS** (alpha_rms 1.00) |
+| headless `ghXS2` composite | absent — 23 variants, all `ghXS1Head` 1/2/3/4 with `ghXS1Body_1` |
+| `giXS1` inset-panel chimera (`EmmaOutfit_1` + `Frame3`) | absent — the Frame2/3 variants that exist are `EmmaOutfit_0`, where the panels do not draw |
+| `amXS1V1` eyes-3 composites | present under `Amber/`, every one `amXS1_head_2` (6 states) |
+| timings | introspect 474 s + merge 3 s + render 493 s = **1,282 s** total (budget 1,200 s introspect) |
+
+The introspection reproduced `intro38` exactly (642 image defs, 25,395
+usages, 3 benign errors) — the run is deterministic.
+
+Every `if` whose condition the path can prove false stops being explored.
+The `journalPhotoView` label alone has ~50 `if journalPhoto == X:` branches
+per path — all phantom. The walkthrough's state space shrinks accordingly,
+which also frees walk budget for the branches that matter. Verification:
+§16.
+
+
+## 17. Round 13 — performance (1,282 s → 772 s)
+
+An external audit proposed five optimisations; each was measured before
+landing, and one was rejected on evidence.
+
+| Change | Audit claim | Measured | Verdict |
+|---|---|---|---|
+| Memoize `resolve_component_path` | 280–400 s | **310 s → 16 s** (the pre-render gap; 60.2 s → 0.5 s for 994 states) | landed — the audit was right, and more precise than it knew: 99.7% of `_build_sprite_task` is path resolution (5.11 ms/call measured in the real mix) |
+| `--workers` 8 → 16 | 80–180 s | benchmark: 8 workers 131 ms/state, 12 → 102, 16 → 97 (memory-bandwidth capped) | landed as the default — −57 s on the full corpus (the big sprite's chunked tail scales worse than the subset) |
+| Drop `smart_subsample` | 150–190 s | the flag alone is 3.0× on the ENCODE (65 → 21 ms) but the encode is ~7% of a state's render → **−19 s** | landed — but the audit's savings estimate was ~8× too high and it mis-attributed the cost (`reduction_effort=0` is free) |
+| Introspection caches | 40–80 s | screen phase 235.7 → 116.3 s, walk 109.2 → 101.9 s (**−143 s** total) | landed — `cond_vars` cache, per-label-set click pool + applicability cache |
+| Memoize `resolve_state` | (part of the above) | −20 s, and it **silently dropped 2 real `tes` states** | REVERTED — `resolve_state` is not pure: DynamicDisplayable layers evaluate through the engine, whose update functions carry side effects, so the same (attributes, combo) can legitimately resolve differently |
+| Unresolved-state shadowing fix | correctness | +9 recorded unresolved rows (bgCabins1, tile1-7/tileEnd) | landed — an unresolved state no longer claims the fingerprint a resolved twin needs |
+| Surface `unresolved_states` in the summary | correctness | 11 across 11 tags now visible | landed |
+| `_prep_placement` cache key | correctness | no change this game (0 components carry alpha/zoom/crop) | landed — `zoom_y` added; `alpha=None` (opaque) no longer collides with `alpha=0.0` (invisible) |
+
+Rejected audit claim: "two layers with the same source at different zorders
+can collapse into one fingerprint" — `zorder` is inside each per-component
+tuple in both `fp_of` and `_fingerprint`, and sorting tuples keeps it
+significant; only exact-duplicate placements collapse, which is the intended
+dedupe.
+
+Result (`full42`, `--clean --mode both`): **771.8 s total** (introspect
+315.3 + merge 3.1 + render 435.8 + manifests 1.4 + pre-render 16.2), 0 render
+errors, 6,912 states across 506 composites, parity **18/18 PASS** (the
+encoder change obligates a re-run), truncation zero, `unresolved_states_total`
+visible in the summary. Two states remain honestly unrenderable
+(`combatScreen`/`randEncounter`, `miningMinigame`/`miningChanceOfGold` —
+`renpy.random` dims).
+
+One pre-existing observation worth recording: the walk's SITE count jitters
+by ~0.1% between identical runs (42,061 / 42,027 / 42,104 across three runs
+of the same hook, identical 331,708 steps) — a site's recorded provenance
+order can flip, but the emitted state compositions are unaffected (verified
+by multiset comparison). Root cause not chased; noted for the next audit.
