@@ -28,11 +28,18 @@ class ComponentRef:
     transform: str | None = None
     x: int = 0
     y: int = 0
+    # Ren'Py anchor: float = fraction of THIS component's size, int = pixels.
+    # The renderer subtracts it after decoding (the engine's place():
+    # x = compute_raw(xpos, room) + xoffset - compute_raw(xanchor, child_w)).
+    xanchor: float | None = None
+    yanchor: float | None = None
     zorder: int = 0
     flip_x: bool = False
     flip_y: bool = False
     alpha: float | None = None
     zoom: float | None = None
+    # Non-uniform zoom: `yzoom 2` must not double the width. None = uniform.
+    zoom_y: float | None = None
     crop: tuple[int, int, int, int] | None = None  # (x, y, w, h) source rect
 
 
@@ -84,6 +91,6 @@ class CompositeRecord:
     components: list[dict[str, Any]] = field(default_factory=list)
     usages: list[dict[str, Any]] = field(default_factory=list)
     character: str | None = None
-    status: Literal["pending", "rendered", "skipped", "error"] = "pending"
+    status: Literal["pending", "rendered", "skipped", "error", "filtered"] = "pending"
     error: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)

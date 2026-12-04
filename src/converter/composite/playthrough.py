@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import CompositeConfig
+from .gui_filter import STANDARD_GUI_SCREENS
 from .runtime_export import (
     _log_tail,
     isolate_archives,
@@ -70,6 +71,9 @@ init 999 python hide:
     _CE_LIST = builtins.list
     _CE_TUPLE = builtins.tuple
     _CE_DICT = builtins.dict
+    # Canonical Ren'Py GUI screen names (injected by the host from
+    # converter.composite.gui_filter so 7.x and 8.x share one list).
+    _CE_STANDARD_GUI_SCREENS = set(@@GUI_SCREEN_NAMES@@)
 
     _st = {
         "n": 0,
@@ -415,6 +419,51 @@ init 999 python hide:
             pass
         return False
 
+    def _ce_gui_screen_names():
+        """Names Ren'Py itself reserves for its GUI (7.x/8.x, no hardcoded
+        game-specific list).  config.overlay_screens / always_shown_screens /
+        per_frame_screens and every config.*_screen string are 7.x-era APIs
+        that 8.x kept, so the same code works on both."""
+        names = set(_CE_STANDARD_GUI_SCREENS)
+        try:
+            for attr in (
+                "overlay_screens",
+                "always_shown_screens",
+                "per_frame_screens",
+            ):
+                for v in getattr(renpy.config, attr, ()) or ():
+                    if isinstance(v, str) and v:
+                        names.add(v)
+            for attr in dir(renpy.config):
+                if not attr.endswith("_screen"):
+                    continue
+                v = getattr(renpy.config, attr, None)
+                if isinstance(v, str) and v:
+                    names.add(v)
+            for attr in ("_game_menu_screen", "_main_menu_screen"):
+                v = getattr(renpy.store, attr, None)
+                if isinstance(v, str) and v:
+                    names.add(v)
+        except Exception:
+            pass
+        return names
+
+    _CE_GUI_SCREENS = _ce_gui_screen_names()
+
+    def _ce_is_gui_screen(name):
+        """True for a standard HUD/menu screen, including numbered variants
+        (navigation2, quick_menu2) and `_screen`-suffixed config names."""
+        if not name:
+            return False
+        if name in _CE_GUI_SCREENS:
+            return True
+        stripped = name.rstrip("0123456789")
+        if stripped != name and stripped in _CE_GUI_SCREENS:
+            return True
+        if name.endswith("_screen") and name[: -len("_screen")] in _CE_GUI_SCREENS:
+            return True
+        return False
+
     def _ce_action_priority(action):
         """Prefer control-transfer actions (Jump/Call/Return) over UI helpers.
 
@@ -499,9 +548,15 @@ init 999 python hide:
 
             cs = renpy.current_screen()
             sname = str(getattr(cs, "screen_name", "") or "") if cs is not None else ""
-            if cs is not None and sname not in ("say", "choice", "input", "main_menu", "notify", "quick_menu", "navigation"):
+            if cs is not None and not _ce_is_gui_screen(sname):
                 widgets = []
                 _ce_collect_actions(cs, widgets)
+                if not widgets:
+                    # Pure HUD/overlay: there is no story action to click.
+                    # Do not count it as a stalled screen; let the periodic
+                    # skip/choice handling continue.
+                    _ce_snapshot_tags()
+                    return
                 # Sort: control-transfer actions (Jump/Call/Return) first.
                 widgets.sort(key=lambda w: _ce_action_priority(getattr(w, "action", None)))
                 ckey = (sname, tuple(repr(getattr(w, "action", None))[:80] for w in widgets))
@@ -583,7 +638,7 @@ init 999 python hide:
             # many interactions means our bypasses cannot resolve it.
             cs = renpy.current_screen()
             sname = str(getattr(cs, "screen_name", "") or "") if cs is not None else ""
-            if sname and sname not in ("say", "choice", "input", "main_menu", "notify", "quick_menu", "navigation"):
+            if sname and not _ce_is_gui_screen(sname):
                 visits = _st.setdefault("screen_visits", {})
                 visits[sname] = visits.get(sname, 0) + 1
                 if visits[sname] == 60:
@@ -729,7 +784,10 @@ def run_playthrough(
             # Remove any stale compiled hook so Ren'Py recompiles the fresh
             # .rpy (a leftover .rpyc with a newer mtime would shadow it).
             remove_hook(hook)
-            hook.write_text(PLAYTHROUGH_HOOK_RPY, encoding="utf-8", newline="\n")
+            hook_text = PLAYTHROUGH_HOOK_RPY.replace(
+                "@@GUI_SCREEN_NAMES@@", repr(tuple(STANDARD_GUI_SCREENS))
+            )
+            hook.write_text(hook_text, encoding="utf-8", newline="\n")
             (out_dir / "last_playthrough_hook.rpy").write_text(
                 hook.read_text(encoding="utf-8"), encoding="utf-8"
             )
