@@ -768,11 +768,15 @@ def plan_composites(
                 src = c.get("source")
                 if src:
                     sources.append(src)
-        if sources:
-            for c in image_def.get("components") or []:
-                src = c.get("source")
-                if src:
-                    sources.append(src)
+        # The definition's OWN components are classification evidence even
+        # when the files and states contributed nothing: an ATL displayable
+        # (`image navButL:` — the quick-menu's gui/nav corner art) has no
+        # registry files and no walk states, and skipping its components
+        # classified it "unknown", which no filter mode can reach.
+        for c in image_def.get("components") or []:
+            src = c.get("source")
+            if src:
+                sources.append(src)
         verdict = _classify(image_def, sources)
         rec = RuntimeComposite(
             name=image_def["name"],

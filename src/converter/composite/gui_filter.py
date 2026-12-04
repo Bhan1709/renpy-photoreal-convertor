@@ -313,12 +313,15 @@ def should_filter(verdict: GuiVerdict, mode: str, *, kind: str) -> bool:
         # is gameplay — story actions advance the plot, render actions
         # (SetVariable/ToggleVariable) change what the player sees — so
         # neither is dropped even when its pixels are all GUI art.
+        # Image-kind composites stay: this game stores its DnD battle art
+        # under gui/ (dndPartyAttack, dndEnemy, dndManticore), so the path
+        # alone cannot separate GUI art from gameplay art — only `all`
+        # drops image composites, and it needs a usage-based signal
+        # (an image only referenced by GUI screens) before it is safe.
         if mode == "assets":
             return kind == "screen" and not (
                 verdict.story_actions or verdict.render_actions
             )
-        # `all` also drops standalone GUI image composites.  Still keep a
-        # screen with widget actions: it is a gameplay entry point.
         return not (verdict.story_actions or verdict.render_actions)
     return False
 
