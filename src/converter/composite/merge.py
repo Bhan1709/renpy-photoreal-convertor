@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .gui_filter import classify_and_filter
+from .gui_filter import classify_and_filter, is_gui_asset
 from .models import ComponentRef
 
 RENDERABLE_KINDS = ("file", "image")
@@ -727,6 +727,7 @@ def plan_composites(
             sources=sources,
             action_classes=image_def.get("action_classes") or (),
             gui_screen_names=gui_screen_names,
+            fallback_sources=image_def.get("uses_images") or (),
             mode=gui_filter,
         )
 
@@ -800,6 +801,25 @@ def plan_composites(
                 ),
             },
         )
+        if (
+            not verdict.filtered
+            and verdict.gui_assets
+            and gui_filter in ("assets", "all")
+        ):
+            # Component-level filtering (the "components" half of the GUI
+            # filter): a mixed composite keeps its states but loses the
+            # gui/-root layers — the game draws those from the unconverted
+            # originals, so baking them into the replacement would be
+            # wrong. Recorded, never silent.
+            _stripped = 0
+            for st in states:
+                kept = [c for c in st.components if not is_gui_asset(c.source)]
+                if len(kept) != len(st.components):
+                    _stripped += len(st.components) - len(kept)
+                    st.components = kept
+            if _stripped:
+                states = [st for st in states if st.components]
+                rec.metadata["gui_components_stripped"] = _stripped
         if verdict.filtered:
             # Keep the real states and metadata: the generator writes a
             # "filtered" record so the manifest explains what was skipped.

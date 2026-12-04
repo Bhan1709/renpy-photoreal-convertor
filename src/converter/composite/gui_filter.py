@@ -61,6 +61,13 @@ GUI_FILTER_MODES: tuple[str, ...] = ("off", "engine", "standard", "assets", "all
 #: in a menu it closes the screen, it does not advance the story.
 STORY_ACTIONS: frozenset[str] = frozenset({"Jump", "Call", "Start"})
 
+#: Widget actions that change what the player sees without advancing the
+#: story (the photo-UI cycles).  A screen carrying these is still
+#: gameplay: dropping it would remove states the player can reach.
+RENDER_ACTIONS: frozenset[str] = frozenset(
+    {"SetVariable", "ToggleVariable", "SetField"}
+)
+
 #: Canonical GUI screen names from the Ren'Py 7.x/8.x template.  Engine
 #: screens are normally caught by their ``renpy/common`` definition; this
 #: set is the fallback for projects that copied the template into their own
@@ -192,6 +199,7 @@ class GuiVerdict:
     total_assets: int = 0
     gui_assets: int = 0
     story_actions: tuple[str, ...] = ()
+    render_actions: tuple[str, ...] = ()
     notes: tuple[str, ...] = ()
 
     def as_dict(self) -> dict[str, Any]:
@@ -202,6 +210,7 @@ class GuiVerdict:
             "total_assets": self.total_assets,
             "gui_assets": self.gui_assets,
             "story_actions": list(self.story_actions),
+            "render_actions": list(self.render_actions),
             "notes": list(self.notes),
         }
 
@@ -214,19 +223,32 @@ def classify_composite(
     sources: Iterable[Any] = (),
     action_classes: Iterable[str] = (),
     gui_screen_names: Iterable[str] = (),
+    fallback_sources: Iterable[Any] = (),
 ) -> GuiVerdict:
     """Classify one composite without deciding whether to filter it yet.
 
     ``kind`` is the shard/registry kind (``screen``, ``layeredimage``,
     ``displayable``, ...).  ``sources`` are every resolved component path
-    across all states; ``action_classes`` are the widget action class names
-    the runtime recorded for a screen (``Jump``, ``SetVariable``, ...).
+    across all states; ``fallback_sources`` are the screen's STATIC asset
+    references (``uses_images``) — the evidence for the pure-GUI screens
+    whose runtime evaluation resolved no file components.  Without them
+    those screens classify as ``unknown`` and no mode can reach them.
+    ``action_classes`` are the widget action class names the runtime
+    recorded for a screen (``Jump``, ``SetVariable``, ...).
     """
-    normalized = sorted({normalize_source(s) for s in sources if str(s or "").strip()})
+    resolved = {normalize_source(s) for s in sources if str(s or "").strip()}
+    static = {normalize_source(s) for s in fallback_sources if str(s or "").strip()}
+    normalized = sorted(resolved | static)
     gui_sources = [s for s in normalized if is_gui_asset(s)]
     story_actions = tuple(sorted(set(map(str, action_classes)) & STORY_ACTIONS))
+    render_actions = tuple(sorted(set(map(str, action_classes)) & RENDER_ACTIONS))
     declared = {str(n).strip() for n in gui_screen_names if str(n).strip()}
     notes: list[str] = []
+    if static - resolved:
+        notes.append(
+            "classified with static asset references "
+            "(runtime components did not resolve)"
+        )
 
     if is_engine_definition(defined_at):
         category = "engine"
@@ -264,6 +286,7 @@ def classify_composite(
         total_assets=len(normalized),
         gui_assets=len(gui_sources),
         story_actions=story_actions,
+        render_actions=render_actions,
         notes=tuple(notes),
     )
 
@@ -286,13 +309,17 @@ def should_filter(verdict: GuiVerdict, mode: str, *, kind: str) -> bool:
     if mode == "standard":
         return False
     if verdict.category == "assets":
-        # `assets` is the safe screen pass: story-driving screens are never
-        # dropped, even when their pixels are all GUI art.
+        # `assets` is the safe screen pass: a screen with any widget action
+        # is gameplay — story actions advance the plot, render actions
+        # (SetVariable/ToggleVariable) change what the player sees — so
+        # neither is dropped even when its pixels are all GUI art.
         if mode == "assets":
-            return kind == "screen" and not verdict.story_actions
+            return kind == "screen" and not (
+                verdict.story_actions or verdict.render_actions
+            )
         # `all` also drops standalone GUI image composites.  Still keep a
-        # story-driving screen: it is a gameplay entry point.
-        return not verdict.story_actions
+        # screen with widget actions: it is a gameplay entry point.
+        return not (verdict.story_actions or verdict.render_actions)
     return False
 
 
@@ -304,6 +331,7 @@ def classify_and_filter(
     sources: Iterable[Any] = (),
     action_classes: Iterable[str] = (),
     gui_screen_names: Iterable[str] = (),
+    fallback_sources: Iterable[Any] = (),
     mode: str = "off",
 ) -> GuiVerdict:
     """Classify a composite and mark whether ``mode`` drops it."""
@@ -314,6 +342,7 @@ def classify_and_filter(
         sources=sources,
         action_classes=action_classes,
         gui_screen_names=gui_screen_names,
+        fallback_sources=fallback_sources,
     )
     filtered = should_filter(verdict, mode, kind=kind)
     if not filtered:
@@ -325,5 +354,6 @@ def classify_and_filter(
         total_assets=verdict.total_assets,
         gui_assets=verdict.gui_assets,
         story_actions=verdict.story_actions,
+        render_actions=verdict.render_actions,
         notes=verdict.notes,
     )
