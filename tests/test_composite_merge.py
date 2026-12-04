@@ -1,0 +1,359 @@
+"""Tests for the runtime shard merge module (pure host-side logic)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from converter.composite.merge import (
+    build_character_records,
+    build_scene_records,
+    load_shard,
+    map_usages,
+    merge_playthrough_states,
+    plan_composites,
+    plan_states,
+    to_component_ref,
+)
+
+
+def _write_shard(path: Path, records: list[dict]) -> Path:
+    path.write_text(
+        "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
+    )
+    return path
+
+
+def _meta() -> dict:
+    return {
+        "type": "meta",
+        "renpy_version": "8.3.2",
+        "screen_width": 1920,
+        "screen_height": 1080,
+    }
+
+
+def test_load_shard(tmp_path: Path) -> None:
+    shard_path = _write_shard(
+        tmp_path / "shard.ndjson",
+        [
+            _meta(),
+            {"type": "image_def", "name": "ha", "tag": "ha", "kind": "layeredimage", "components": []},
+            {"type": "usage", "statement": "show", "name": "ha", "tag": "ha", "source_file": "game/a.rpy", "line": 5},
+            {"type": "character", "variable": "h", "name": "Hazel", "image_tag": "ha"},
+        ],
+    )
+    shard = load_shard(shard_path)
+    assert shard.meta["renpy_version"] == "8.3.2"
+    assert len(shard.image_defs) == 1
+    assert len(shard.usages) == 1
+    assert len(shard.characters) == 1
+
+
+def test_to_component_ref_maps_dynamic_kind() -> None:
+    ref = to_component_ref(
+        {"source": "a.png", "kind": "file", "x": 10, "y": 20, "zorder": 3, "condition": "c", "group": "g", "attribute": "a"}
+    )
+    assert ref.source == "a.png"
+    assert ref.kind == "file"
+    assert (ref.x, ref.y, ref.zorder) == (10, 20, 3)
+    assert ref.condition == "c"
+    assert to_component_ref({"source": "@dynamic:x", "kind": "dynamic"}).kind == "displayable"
+
+
+def test_plan_states_conditionswitch_groups_by_condition() -> None:
+    image_def = {
+        "name": "sw",
+        "tag": "sw",
+        "kind": "conditionswitch",
+        "components": [
+            {"source": "a1.png", "kind": "file", "condition": "condA"},
+            {"source": "a2.png", "kind": "file", "condition": "condA"},
+            {"source": "b1.png", "kind": "file", "condition": "True"},
+        ],
+    }
+    states = plan_states(image_def)
+    assert len(states) == 2
+    assert states[0].suffix.startswith("__cond0_")
+    assert [c.source for c in states[0].components] == ["a1.png", "a2.png"]
+    assert states[0].state["condition"] == "condA"
+    assert [c.source for c in states[1].components] == ["b1.png"]
+    assert states[1].state["branch_index"] == 1
+
+
+def test_plan_states_collapses_atl_animation_frames() -> None:
+    image_def = {
+        "name": "ani",
+        "tag": "ani",
+        "kind": "displayable",
+        "components": [
+            {"source": "f1.png", "kind": "file", "x": 0, "y": 0},
+            {"source": "f2.png", "kind": "file", "x": 0, "y": 0},
+            {"source": "bg.png", "kind": "file", "x": 100, "y": 0},
+        ],
+    }
+    states = plan_states(image_def)
+    assert len(states) == 1
+    assert [c.source for c in states[0].components] == ["f1.png", "bg.png"]
+    assert states[0].state["atl_frames_collapsed"] == 1
+
+
+def test_plan_states_partition_gated_layers_never_stacked() -> None:
+    image_def = {
+        "name": "em",
+        "tag": "em",
+        "kind": "layeredimage",
+        "components": [
+            {"source": "body.png", "kind": "file", "zorder": 0},
+            {"source": "brow.png", "kind": "file", "zorder": 1},
+            {"source": "arm1.png", "kind": "file", "zorder": 2, "condition": "emmaArmL == 1"},
+            {"source": "arm2.png", "kind": "file", "zorder": 3, "condition": "emmaArmL == 2"},
+            {"source": "outfit_top.png", "kind": "file", "zorder": 4, "condition": 'emmaOutfit == "witch"'},
+            {"source": "outfit_leg.png", "kind": "file", "zorder": 5, "condition": 'emmaOutfit == "witch"'},
+        ],
+    }
+    states = plan_states(image_def)
+    # base + one variant per distinct condition (arm1, arm2, witch);
+    # the two witch outfit pieces share one variant.
+    assert len(states) == 4
+    base = states[0]
+    assert base.suffix == ""
+    assert [c.source for c in base.components] == ["body.png", "brow.png"]
+    arm1 = next(s for s in states if "emmaArmL_1" in s.suffix)
+    assert [c.source for c in arm1.components] == ["body.png", "brow.png", "arm1.png"]
+    arm2 = next(s for s in states if "emmaArmL_2" in s.suffix)
+    assert [c.source for c in arm2.components] == ["body.png", "brow.png", "arm2.png"]
+    witch = next(s for s in states if "witch" in s.suffix)
+    assert [c.source for c in witch.components] == [
+        "body.png",
+        "brow.png",
+        "outfit_top.png",
+        "outfit_leg.png",
+    ]
+    assert witch.state["coverage"] == "registry-variant"
+
+
+def test_plan_states_gated_only_has_no_base_state() -> None:
+    image_def = {
+        "name": "x",
+        "tag": "x",
+        "kind": "layeredimage",
+        "components": [
+            {"source": "a.png", "kind": "file", "condition": "x == 1"},
+            {"source": "b.png", "kind": "file", "condition": "x == 2"},
+        ],
+    }
+    states = plan_states(image_def)
+    assert len(states) == 2
+    assert all(s.suffix.startswith("__if_") for s in states)
+    assert all(s.components for s in states)
+
+
+def test_plan_states_uses_worker_full_stacks_and_dedups() -> None:
+    base = [
+        {"source": "body.png", "kind": "file", "zorder": 0},
+        {"source": "arm1.png", "kind": "file", "zorder": 1, "resolved_condition": "emmaArmL == 1"},
+    ]
+    same_stack = list(base)
+    variant = [
+        {"source": "body.png", "kind": "file", "zorder": 0},
+        {"source": "arm2.png", "kind": "file", "zorder": 1, "resolved_condition": "emmaArmL == 2"},
+    ]
+    image_def = {
+        "name": "em",
+        "tag": "em",
+        "kind": "layeredimage",
+        "states": [
+            {"attrs": [], "components": base, "assumptions": 0},
+            {"attrs": ["happy"], "components": same_stack, "assumptions": 0},  # duplicate stack
+            {"attrs": ["waving"], "components": variant, "assumptions": 1},
+        ],
+    }
+    states = plan_states(image_def)
+    # 3 worker states -> 2 unique stacks (fingerprint dedup, user point 4)
+    assert len(states) == 2
+    assert states[0].suffix == ""
+    assert states[0].state["coverage"] == "runtime-resolved"
+    assert states[0].state["fingerprint"] == states[0].state["fingerprint"]
+    waving = states[1]
+    assert "waving" in waving.suffix
+    assert waving.state["assumptions"] == 1
+    assert [c.source for c in waving.components] == ["body.png", "arm2.png"]
+
+
+def test_plan_states_single_default_and_non_renderable() -> None:
+    simple = {"name": "bg", "tag": "bg", "kind": "simple", "components": [{"source": "b.png", "kind": "file"}]}
+    states = plan_states(simple)
+    assert len(states) == 1
+    assert states[0].suffix == ""
+    assert states[0].state["coverage"] == "registry-default"
+
+    text = {"name": "text", "tag": "text", "kind": "displayable", "components": []}
+    assert plan_states(text) == []
+
+
+def _shard_fixture() -> list[dict]:
+    return [
+        _meta(),
+        {
+            "type": "image_def",
+            "name": "ha",
+            "tag": "ha",
+            "kind": "layeredimage",
+            "class": "LayeredImage",
+            "components": [{"source": "chars/ha/body.png", "kind": "file"}],
+            "layers_meta": [],
+            "groups": {},
+            "files": ["chars/ha/body.png"],
+        },
+        {
+            "type": "image_def",
+            "name": "bgRoom",
+            "tag": "bgRoom",
+            "kind": "simple",
+            "class": "Image",
+            "components": [{"source": "bgs/room.png", "kind": "file"}],
+            "files": ["bgs/room.png"],
+        },
+        {"type": "usage", "statement": "show", "name": "ha he5", "tag": "ha", "attributes": ["he5"], "source_file": "game/a.rpy", "line": 10},
+        {"type": "usage", "statement": "show", "name": "ha he5", "tag": "ha", "attributes": ["he5"], "source_file": "game/a.rpy", "line": 10},
+        {"type": "usage", "statement": "hide", "name": "ha", "tag": "ha", "source_file": "game/a.rpy", "line": 20},
+        {"type": "usage", "statement": "scene", "name": "bgRoom", "tag": "bgRoom", "source_file": "game/a.rpy", "line": 1},
+        {"type": "usage", "statement": "say", "speaker": "h", "source_file": "game/a.rpy", "line": 12, "label": "room"},
+        {"type": "character", "variable": "h", "name": "Hazel", "image_tag": "ha", "dynamic": False, "who_args_keys": ["color"]},
+    ]
+
+
+def test_map_usages_attaches_by_tag_and_dedups(tmp_path: Path) -> None:
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
+    mapped = map_usages(shard.image_defs, shard.usages)
+    ha = mapped["ha"]
+    assert len(ha) == 2  # duplicate show deduped, hide attached
+    assert {u["statement"] for u in ha} == {"show", "hide"}
+    show = next(u for u in ha if u["statement"] == "show")
+    assert show["attributes"] == ["he5"]
+    assert mapped["bgRoom"][0]["statement"] == "scene"
+
+
+def test_plan_composites_links_character_and_usages(tmp_path: Path) -> None:
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
+    composites, summaries = plan_composites(shard)
+    by_name = {c.name: c for c in composites}
+    ha = by_name["ha"]
+    assert ha.character == "Hazel"
+    assert len(ha.usages) == 2
+    assert ha.states[0].components[0].source == "chars/ha/body.png"
+    assert summaries["ha"][0]["usages"] == 2
+    assert by_name["bgRoom"].character is None
+
+
+def test_build_character_records_counts_dialogue(tmp_path: Path) -> None:
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
+    _composites, summaries = plan_composites(shard)
+    records = build_character_records(shard.characters, shard.usages, summaries)
+    assert len(records) == 1
+    rec = records[0]
+    assert rec["variable"] == "h"
+    assert rec["display_name"] == "Hazel"
+    assert rec["image_tag"] == "ha"
+    assert rec["dialogue_count"] == 1
+    assert rec["composites"][0]["name"] == "ha"
+
+
+def test_build_scene_records_associates_speakers(tmp_path: Path) -> None:
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
+    scenes = build_scene_records(shard.usages, {"h": "Hazel"})
+    assert len(scenes) == 1
+    scene = scenes[0]
+    assert scene["name"] == "bgRoom"
+    assert scene["say_count"] == 1
+    assert scene["speakers"] == ["Hazel"]
+    assert scene["speaker_variables"] == ["h"]
+    assert scene["shown_tags"] == ["ha"]
+
+
+def test_merge_playthrough_states_adds_and_dedups(tmp_path: Path) -> None:
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
+    composites, _summaries = plan_composites(shard)
+    ha = next(c for c in composites if c.name == "ha")
+    base_count = len(ha.states)
+
+    pt_state = {
+        "type": "state",
+        "tag": "ha",
+        "fingerprint": "abc123def456",
+        "attrs": ["he5"],
+        "speaker": "h",
+        "file": "game/a.rpy",
+        "line": 99,
+        "side_image": "side ha.png",
+        "components": [
+            {"source": "chars/ha/body.png", "kind": "file", "zorder": 0},
+            {"source": "chars/ha/arm2.png", "kind": "file", "zorder": 1, "flip_x": True},
+        ],
+    }
+    added = merge_playthrough_states(composites, [pt_state, dict(pt_state)])
+    assert added == 1  # duplicate fingerprint deduped
+
+    ha = next(c for c in composites if c.name == "ha")
+    assert len(ha.states) == base_count + 1
+    st = ha.states[-1]
+    assert st.suffix.startswith("__pt_abc123def456")
+    assert st.state["coverage"] == "playthrough"
+    assert st.state["speaker"] == "h"
+    assert [c.source for c in st.components] == ["chars/ha/body.png", "chars/ha/arm2.png"]
+    assert st.components[1].flip_x is True
+
+
+def test_merge_playthrough_states_creates_dynamic_tag(tmp_path: Path) -> None:
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
+    composites, _summaries = plan_composites(shard)
+    before = len(composites)
+    pt_state = {
+        "type": "state",
+        "tag": "mysteryGirl",
+        "fingerprint": "fff000111222",
+        "attrs": [],
+        "components": [{"source": "bgs/night.png", "kind": "file"}],
+    }
+    added = merge_playthrough_states(composites, [pt_state])
+    assert added == 1
+    assert len(composites) == before + 1
+    new = next(c for c in composites if c.tag == "mysteryGirl")
+    assert new.metadata.get("dynamic_name") is True
+    assert new.states[0].state["coverage"] == "playthrough"
+
+
+def test_plan_states_preserves_worker_state_metadata() -> None:
+    """P0.5: coverage / symbolic_overrides / state_tag survive the merge."""
+    comps = [{"source": "body.png", "kind": "file", "zorder": 0}]
+    image_def = {
+        "name": "am",
+        "tag": "am",
+        "kind": "layeredimage",
+        "states": [
+            {
+                "attrs": ["ab4", "am2"],
+                "components": comps,
+                "assumptions": 0,
+                "coverage": "partial",
+                "missing_groups": ["amberBoobs"],
+                "symbolic_overrides": {"amberArmR": "1"},
+                "state_tag": "v_amberArmR_1",
+            },
+            {
+                "attrs": ["ab1"],
+                "components": [{"source": "x.png", "kind": "file", "zorder": 0}],
+                "assumptions": 0,
+                "coverage": "unobserved-constructible",
+            },
+        ],
+    }
+    states = plan_states(image_def)
+    assert len(states) == 2
+    first = states[0].state
+    assert first["coverage"] == "partial"
+    assert first["missing_groups"] == ["amberBoobs"]
+    assert first["symbolic_overrides"] == {"amberArmR": "1"}
+    assert first["state_tag"] == "v_amberArmR_1"
+    assert states[1].state["coverage"] == "unobserved-constructible"

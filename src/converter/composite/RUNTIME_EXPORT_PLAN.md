@@ -1,0 +1,765 @@
+# Plan: Runtime-first, usage-driven composite export (parallel, Ren'Py-authoritative)
+
+Status: **M1 COMPLETE** (introspection shard validated on the sample game).
+**M2 COMPLETE** (runtime render + schema-2 manifests, `--mode both`).
+Verified against the staged runtime `CampMourningWood-0.25.0.1-pc`
+(Ren'Py 8.3.2, bundled Python 3.9.10).
+
+## M1 results (validated shard: `reports/shards/introspect.ndjson`)
+
+- 469 `image_def` records (252 layeredimage, 129 simple, 86 ATL displayable,
+  2 conditionswitch) → 3,370 flattened components, **0 placeholders**.
+- 35,461 `usage` records (6,040 show / 2,052 scene / 2,725 hide / 24,644 say),
+  every one label-associated; 2,725 shows carry attributes.
+- 35 `character` records (23 with image_tag, all with who_args keys).
+- 2 empty defs remain: `text`/`vtext` (ParameterizedText — runtime-only).
+- Worker wall time ~50 s (script load dominates; export phase 3.8 s), 9.9 MB
+  shard, 35,966 records, 0 errors.
+- Hook + compiled `.rpyc` removed and extracted-archive dirs restored after
+  every run (verified).
+
+## Pitfall assessment (user review) → implemented in hook v7
+
+1. **Dynamic ConditionSwitch / DynamicDisplayable states** — the "AST blind
+   spot" does not apply to this pipeline (we run inside the runtime and
+   evaluate conditions against the store with `default` statements applied).
+   Residuals, deliberately deferred to M3 playthrough: temporal variation
+   (script mutates variables after game start) and generic (non-ConditionSwitch)
+   `DynamicDisplayable` functions — the latter are detected (`kind`) but not
+   resolved. Blind cross-product expansion rejected as inaccurate (fabricates
+   unreachable states); statement-commit capture is the accurate expansion.
+2. **Cumulative attribute state across sequential shows** — REAL gap, fixed:
+   the worker now maintains a per-tag attribute state machine driven through
+   Ren'Py's own `ImageAttributeContainer` (`apply_attributes` + `predict_show`
+   + `predict_hide`), so merge semantics, group exclusion, negative
+   attributes (`-blush`) and defaults-restoration are exactly the runtime's.
+   `scene` clears the layer's state. Variants are now planned from
+   **cumulative** attribute sets (565 usages in the sample game carry more
+   cumulative than raw attributes, e.g. `show fraB fe0` → `[fe0, fm2, fb2]`).
+3. **Dynamic image names** — detection implemented: `show expression` sites
+   flagged (`dynamic_name: true`) and `renpy.show(` call sites inside
+   `Python`/`EarlyPython` blocks are counted and excerpted in the shard meta
+   (2 sites in the sample game). Resolution requires executing them → M3.
+4. **Nested transforms, offsets, crops** — fixed in the flattener:
+   `Transform`/`Position` wrappers now contribute `xpos/ypos` (+offsets) into
+   component x/y and carry `flip_x` (`xzoom < 0`), `flip_y`, `alpha`, `zoom`;
+   `im.Crop` records its source rect (`crop: [x, y, w, h]`). The pyvips memory
+   compositor applies crop (`extract_area`), flips, `resize`, and alpha-band
+   scaling per placement. (Sample game: 0 occurrences — the machinery exists
+   for games that use them.) The recommendation to inspect compiled
+   `renpy.display.image.images` objects rather than parsing .rpy text is
+   already this pipeline's architecture.
+
+## M2.3: full-stack state resolution (hook v7) — the compositor fix
+
+**Problem (user-reported):** `em.webp` was a chimera — the default state
+stacked ALL 92 condition-gated pose layers (`emmaArmL == N`, outfits, …) on
+top of the 4 base layers. The earlier "partition" fix produced partial
+"base + 1 part" deltas, which are not real states either.
+
+**Fix — full-stack resolution at init-commit (user points 2/3, static form):**
+
+1. The worker applies every `default` statement to the store (2,258 applied),
+   exactly as `Default.execute` does at game start — so condition evaluation
+   sees the same values a new game would.
+2. For each LayeredImage the worker emits one COMPLETE state per observed
+   attribute set (from show/scene statements) plus the default state: every
+   contributing layer (Always + attribute-selected + condition branches
+   resolved to their ACTIVE branch via `renpy.python.py_eval` in store scope
+   — the same context `condition_switch_show` uses). States whose conditions
+   cannot be evaluated are flagged (`assumptions`); unevaluable branches
+   assume the first alternative.
+3. `Attribute`-set computation mirrors `LayeredImage._duplicate` exactly
+   (passed attrs + non-banned defaults; group siblings of passed attrs banned).
+4. States are deduplicated host-side by full ordered-stack fingerprint
+   (`_fingerprint`: ordered (source, x, y, zorder) tuple — user point 4), and
+   every state composites its complete stack in one pyvips pass from the
+   per-sprite decode-once RAM cache (user point 5).
+5. LayeredImages whose default state resolves to no visible layers (all
+   conditions false under game defaults — 54 in the sample game) are recorded
+   as skipped with that reason instead of vanishing or rendering chimeras.
+
+**Validated run (v7):** 469 manifest records (complete), **1,134 state files
+rendered in 113 s** (86 MB; per-sprite decode-once + 8-way process pool ≈
+5× faster than the original per-state file path), 0 errors, only 3 states
+still flag missing components (the game's dangling file references),
+0 reachable-but-empty usages. `ha`: 55 complete states (school-uniform base
+of 15 coherent layers incl. the correct `boobs/bra/boobs2.png` — the dangling
+`boobs1.png` reference disappeared because its branch no longer matches under
+default values). `em`: 58 states, each 12 coherent components.
+
+**Statement-commit capture during playthrough (user points 1/3, full form)**
+remains the M3 deliverable: hooks after show/say/scene/hide commit,
+`get_displayable_by_tag("master", tag)` → render the root displayable → RGBA
+surface → pyvips encode; whole-screen composites via `renpy.render_to_surface`
+on the master layer.
+
+**Ground-truth verification probe (validated M3 snapshot seed):** a temp hook
+with an interact callback can `renpy.show(tag)` at the main menu, then walk
+`scene_lists.get_displayable_by_tag("master", tag)` — three findings baked
+into the method: (1) call `ImageReference.find_target()` or the tree stays an
+unresolved reference; (2) `DynamicDisplayable.child` is None until evaluated —
+force `update(0, 0)` (or snapshot after a rendered frame; the main menu does
+not render the master layer); (3) applying `default` statements at init makes
+menu-time store state equal game-start state. Verified: the engine-built
+stack for `sa` at defaults is **identical, 17/17 layers**, to our emitted
+default state — `sa.webp`'s "multiple arms" (bare arms out of the sleeveless
+vest + empty dangling shirt sleeves + arm behind back) is the game's own
+default sprite, not a compositor bug.
+
+## M2 results (runtime render + schema-2 manifests, `--mode both --workers N`)
+
+- Pipeline: introspect → merge (`merge.py`: state planning, usage mapping,
+  scene association) → parallel pyvips/WebP render (ThreadPoolExecutor,
+  `--workers`) → manifests schema 2. Static pipeline kept as automatic
+  fallback when the runtime worker fails.
+- Validated run: 469 states planned, 426 rendered / 43 skipped / 0 errors;
+  248/467 composites carry script usages, and **all 219 usage-less composites
+  have tags that appear nowhere in show/scene/hide** (exit criterion: zero
+  reachable-but-empty usages — met).
+- `ha`: 436 usages, 105 runtime-resolved components. `kim`: runtime default
+  state resolved through `get_displayable` (the old static guesswork is gone).
+- **Dangling references are a game-data fact, not an extraction gap**: files
+  like `chars/hazel/boobs/boobs1.png` and `bgs/museum/bgMuseum.jpg` are
+  referenced by the scripts but absent from `archive.rpa` itself (verified via
+  rpatool: 8,658 entries, no such names). The renderer flags them per state
+  (`missing components: …`, `states_with_missing_components` in summary) and
+  still renders the remaining layers — the substitute is complete except for
+  files the game itself does not ship.
+- Sequential render took ~550 s for 469 states; parallel rendering with
+  `--workers 8` reduces this substantially (pyvips releases the GIL).
+  **Correction from a measured benchmark** (5 heaviest sprites): the default
+  libvips pool (1 thread/core = 32 here) collides with Python threads and made
+  renders **40× slower** (2.0 s → 87.8 s per render). Even conc=1×8 threads
+  loses to sequential (3.5 s vs 2.0 s per render) — sprite rendering is
+  dominated by reading ~100 large PNGs per layered image. Therefore:
+  **`workers=1` (sequential) is the default and fastest; `--workers N > 1`
+  caps libvips concurrency to `cores // N` to avoid the cliff.** Final
+  validated full run: 426 rendered / 43 skipped / 0 errors in 515 s.
+
+## Hard-won runtime gotchas (apply to M2/M3 hook work)
+
+1. **The store rebinds `list` and `dict`** (to Revertable containers) inside
+   `init python`. `isinstance(plain_list, list)` is **False** there, so every
+   container check against Ren'Py-internal objects must use
+   `builtins.list` / `builtins.dict` captured at hook start (`_CE_LIST`,
+   `_CE_TUPLE`, `_CE_DICT`). This single bug silently emptied the entire
+   ATL/ConditionSwitch flattening; the code looked correct and only differed
+   between init-time (worked) and command-time (failed).
+2. `RawMultipurpose.expressions` entries are **`(expr, interpolants)` tuples**,
+   not strings; `RawContainsExpr` uses singular `.expression`.
+3. `RawChild` nests sub-blocks under **`.children`** (needed for
+   `contains:` ATL blocks).
+4. Say statements are **`TranslateSay`** (translation-wrapped) — match AST
+   classes by identity (`renpy.ast` isinstance), never by `__name__`.
+5. The runtime loads `runtime_base/game`, **not** `config.game_folder`
+   (the staged copy used for indexing/outputs). Hooks and archive isolation
+   must target `runtime_gamedir(config)`.
+6. ImageReference names may be strings ("tag attr") or tuples — normalize via
+   `tuple(str(name).split())`; fall back to `find_target()`.
+7. `renpy.version` is an attribute on the `renpy` package itself.
+
+## 1. Ground truth established by probes
+
+**Proven working** (do not re-litigate):
+
+- Bootstrapping the staged runtime works only through the game's own launcher:
+  `"lib/py3-windows-x86_64/python.exe" CampMourningWood.py . run` with a temporary
+  `init 999 python` hook in `game/`. The probe wrote `tmp_export_probe.json` with
+  469 images in the registry and full script load in 1.63s. `renpy.quit(0)` from
+  init terminates cleanly.
+- Dead ends (do not retry): `import renpy` from a bare script
+  (`ModuleNotFoundError`); even with sys.path fixed, `import renpy.display.*`
+  dies in `render.pyx` (`renpy has no attribute 'object'`); calling
+  `renpy.bootstrap.bootstrap()` directly dies (`__main__` lacks
+  `path_to_gamedir` — the launcher sets `renpy.__main__ = sys.modules[__name__]`
+  before bootstrapping).
+
+**Corrected API facts (verified against this exact 8.3.2 tree):**
+
+- `renpy.arguments.register_command(name, function, uses_display=False)` —
+  `function` takes **no arguments**, parses its own args via
+  `renpy.arguments.ArgumentParser()` (`parse_known_args` exists), returns falsy
+  to terminate Ren'Py after the command. `uses_display=False` forces SDL dummy
+  drivers automatically. Commands run in `post_init` — after full init, before
+  gameplay.
+- `--warp` is built in but takes a **`filename:linenumber`** pair (not a label)
+  and requires `renpy.config.developer = True` (hook can set that).
+  `renpy/warp.py` exists.
+- `renpy.game.script.all_stmts` is a plain list (script.py:134), filled via
+  `collapse_stmts` — fully flattened, no manual block recursion needed.
+- `Show`/`Scene`/`Hide` carry a 7-tuple
+  `imspec = (name, expression, tag, at_expr_list, layer, zorder, behind)`
+  (also 6- and 3-tuple variants). `Scene.imspec` may be None (clear-only
+  scene); `Scene.layer` separate. `ShowLayer` exists. `Say` (ast.py:467):
+  `.who`/`.who_fast`/`.what`/`.attributes`/`.temporary_attributes`/`.interact`.
+- `im.Image` → `.filename`; `im.Composite` (also `LiveComposite`, an alias) →
+  `.size`, `.positions`, `.images`.
+- `ConditionSwitch` is a factory returning
+  `Position(DynamicDisplayable(condition_switch_show, switch, predict_all, ...))`
+  where `switch` is a list of `(condition_string, displayable)` pairs.
+- `DynamicDisplayable` has `.function`, `.args`, `.kwargs`, `.child`
+  (None until first interaction).
+- `LayeredImage` (store class, `renpy/common/00layeredimage.rpy:513`): `.layers`
+  (Always/Attribute/Condition/ConditionGroup `Layer` objects), `.attributes`
+  (list of `Attribute`), `.attribute_to_groups`, `.group_to_attributes`,
+  `.name`. `Layer.get_displayable(attr_set)` resolves a layer for a given
+  attribute set (None when not selected) — the runtime-accurate way to compute
+  default/base states. `Attribute`: `.group`, `.attribute`, `.image`,
+  `.default`, `.variant`; `Layer` checks: `.if_all`, `.if_any`, `.if_not`.
+- Runtime introspection APIs all exist: `get_showing_tags(layer, sort)`,
+  `get_attributes(tag, layer, if_hidden)`, `get_zorder_list(layer)`,
+  `get_side_image(prefix_tag, image_tag, not_showing, layer)`.
+- Duplicate-label hazard: `game/archive.rpa` **and** its extracted `game/archive/`
+  both exist; the extracted dir collides with loose scripts. Moving the
+  extracted dir **outside `game/`** (not just renaming in place — Ren'Py scans
+  any subdirectory) fixes script load; the `.rpa` still supplies assets.
+
+**Known limitation:** persistent is loaded before `init 999`, so the hook's
+savedir override (`RENPY_EXPORT_SAVEDIR`) cannot isolate persistent reads.
+Acceptable: the staged tree is disposable/gitignored; revisit in M3 if
+playthrough behavior is affected.
+
+**Current broken state this replaces:** static reports showed 384 images, 255
+with empty `usages`, and missing components (e.g. `ha` base = body only,
+`kim__kb3` missing brow).
+
+## 2. Architecture — three layers
+
+```
+Host orchestrator (Python 3.14, pyvips)          Ren'Py workers (bundled Py 3.9, SDL dummy)
+┌──────────────────────────────┐   spawn/NDJSON   ┌─────────────────────────────────────┐
+│ plan → spawn workers → merge │ ───────────────► │ Mode 1 "introspect" (1 worker, fast)│
+│ → render (pyvips/webp)       │ ◄─────────────── │ Mode 2 "playthrough" (N workers)    │
+│ → manifests, progress, logs  │                  │ temp hook + register_command        │
+└──────────────────────────────┘                  └─────────────────────────────────────┘
+```
+
+- **Mode 1 (introspect)** — one worker, no display, seconds: dumps the image
+  registry (flattened concrete component plans), characters from the store, and
+  every `show/scene/hide/say` site from `all_stmts`. Kills the empty-`usages`
+  problem on its own.
+- **Mode 2 (playthrough)** — N parallel workers, display init but dummy
+  drivers, one start point each: fast-forwards the game (transitions off,
+  auto-interact, auto-choice) and at every interaction snapshots the actually
+  shown state (tags, attributes, zorder, resolved displayables, speaker, side
+  image, current scene bg). Pixel-accurate drop-in substitutes for
+  `ConditionSwitch`/`DynamicDisplayable` states.
+- **Host rendering** — consumes NDJSON plans; composes with pyvips → WebP
+  (existing deterministic file resolution + archive-dir fallback); Pillow
+  fallback.
+
+## 3. Worker protocol
+
+- Hook file `game/zzz_converter_export_hook.rpy`, generated per run, deleted in
+  `finally` together with its `.rpyc`.
+- Mode 1 invocation:
+  `python.exe CampMourningWood.py . export_introspect --out <shard.ndjson>`.
+- Mode 2 invocation (M3):
+  `python.exe CampMourningWood.py . run --warp <file:line>` with the hook
+  auto-advancing (needs `config.developer = True` in hook).
+- Env: `SDL_VIDEODRIVER=dummy`, `SDL_AUDIODRIVER=dummy`,
+  `RENPY_LESS_UPDATES=1`, `RENPY_EXPORT_SAVEDIR=<temp>/saves`,
+  `PYTHONIOENCODING=utf-8`.
+- Isolation per run (host, try/finally, verified restore):
+  1. Move extracted archive dirs (`.rpa`-stem sibling dirs) to a temp holding
+     dir; restore after all workers exit.
+  2. NDJSON shards in `<report_dir>/shards/`, one record per line, flushed per
+     record so a killed worker still yields partial results.
+- Record types: `meta`, `image_def`, `usage`, `character`, `state` (Mode 2),
+  `scene_assoc` (Mode 2), `error`.
+
+## 4. Capture specification
+
+**Mode 1 — per registry entry**: name tuple → tag/attrs; class; flatten via:
+- `ImageReference` → resolve through registry, recurse.
+- `im.Image` → filename; `im.Composite` → `positions` + `images` (exact x/y per
+  component).
+- `Transform`/`Position`/containers → recurse child (+ raw transform kwargs).
+- `LayeredImage` → enumerate layers with metadata (group/attribute/default/
+  condition/if_all/if_any/if_not), compute default attribute set
+  (defaults minus group-banned, mirroring `_duplicate` without
+  `attribute_function`), and flatten `get_displayable(chosen)` per layer — the
+  runtime-accurate base state.
+- `ConditionSwitch` → all branches as variants (condition text + flattened
+  displayable each).
+- Generic `DynamicDisplayable` → function name + child if resolvable.
+
+**Mode 1 — AST walk** over `all_stmts`: `Show`/`Scene`/`Hide`/`ShowLayer` →
+`(tag, attrs, layer, zorder, behind, at_list, ATL flag)`; `Say` → speaker var
+(+ `who_fast`, say attributes, short what-excerpt); `Label` table with
+`filename:line`; each usage associated to the nearest preceding label in the
+same file.
+
+**Mode 2 — per interaction** (M3): speaker, `get_showing_tags(sort=True)` per
+layer, `get_attributes` per tag, `get_zorder_list`, `get_side_image()`, current
+scene tag, resolved displayable per tag → flatten → state fingerprint =
+hash(tag, attrs, component plan). Overrides (init 999): `config.transitions =
+False`, `_preferences.text_cps = 0`, afm on with 0 delay, auto
+`renpy.end_interaction` for say, auto-pick/iterate choices for branch coverage,
+`config.developer = True` (required for warp). Guards: `--max-interactions`,
+wall-clock timeout, host kills straggler and salvages flushed records.
+
+**Coverage/dedup merge**: states dedup by fingerprint across workers; each
+state links back to every script usage site and playthrough hit counts;
+registry images never seen in playthrough are exported from Mode 1 defaults and
+marked `coverage: "registry-only"`.
+
+## 5. Rendering (host)
+
+- Component plans carry game-relative file paths → resolve through the existing
+  file index (extracted `game/` tree + archive dirs); genuinely missing →
+  recorded in the manifest (no silent gaps).
+- Compose ordered by zorder with per-component x/y on the game's screen canvas
+  (captured in `meta`), pyvips → WebP with alpha (default), Pillow fallback;
+  output `composites/<character|shared>/<tag>__<attrs>__<fp8>.webp`.
+- Parallel compose via `ThreadPoolExecutor` (pyvips releases the GIL);
+  `--workers` flag.
+
+## 6. Manifests (schema 2)
+
+- **characters.json** — variable/display name/aliases, `image_tag`, side
+  images, dialogue counts, per-tag composite records.
+- **composites.json** — name, kind, output, status, full component list
+  (file/x/y/zorder/conditions), non-empty `usages[]` (every script site +
+  playthrough hits), coverage marker, fingerprint, canvas size.
+- **scenes.json** — scene bg → characters shown/speaking, label anchors, say
+  counts (association driven by real speakers, not bg-prefix heuristics).
+- **summary.json** — per-stage timings, worker count, coverage stats, fallback
+  flags.
+
+## 7. Parallelism & budgets
+
+- Mode 2 shards = warp targets (label `filename:line` from Mode 1's label
+  table), one worker each, `N = min(cpu-2, 4)` default. Windows: no fork —
+  `subprocess.Popen` only. Archive-dir isolation is process-global → host
+  performs one move before spawning all Mode 2 workers, restores in `finally`.
+- Per-worker timeout (default 300 s), kill + salvage; per-worker log tail
+  captured into the result for diagnosis.
+
+## 8. CLI / UX (existing `src/cli` vocabulary)
+
+`python -m converter.composite [--mode static|introspect|both] [--workers N]
+[--max-interactions K] [--format webp|png] [--clean] [--config PATH]`
+
+Phases with `rule()`: Index → Introspect → Playthrough → Plan variants → Render
+→ Manifests; `loading()` spinners on subprocess waits; `progress_bar()` over
+the render loop and per-worker interaction counts; `step()/substep()` per
+shard; logging to `logs/composites/<timestamp>.log` plus console `kv()` lines
+with elapsed time per stage. `--clean` sweeps output/report/shard dirs and
+orphaned hook files before a fresh run.
+
+## 9. Static fallback preserved
+
+If `runtime_executable` is missing or bootstrap fails, fall back to the current
+static pipeline automatically and mark `engine: "static"` in `summary.json` —
+existing behavior/tests stay green.
+
+## 10. Milestones
+
+| # | Deliverable | Exit criteria |
+|---|---|---|
+| M1 | Rewrite `runtime_export.py`: hook generator + host runner, Mode 1 only, archive isolation | **DONE** — NDJSON shard with 469 registry entries, characters, 35,461 usages; hook/archive restored after run |
+| M2 | Host merge + pyvips render + manifests from Mode 1 | **DONE** — zero reachable-but-empty usages; `ha`/`kim` runtime-accurate and missing refs reported; parallel render; ruff+mypy clean |
+| M3 | Mode 2 playthrough worker + parallel pool + warp starts + fingerprint dedup | ≥1 warp start per story label or documented skip; states captured with speaker/scene/side-image |
+| M4 | Variant planning (ConditionSwitch branches, LayeredImage attr combos, DynamicDisplayable), scene/character association finalization | Per-variant files on disk; scenes.json populated from real speakers |
+| M5 | CLI polish (spinners/bars/timing/`--clean`), README updates, full clean run, fix residual errors one by one | Summary shows coverage stats; PR-ready diff |
+
+## 11. Risks → mitigations
+
+- Custom-command assumptions → the M1 run itself is the spike; fallback to the
+  proven `init 999` + `run` + `renpy.quit(0)` pattern.
+- Duplicate labels → archive isolation with verified restore; orphan sweep in
+  `--clean`.
+- Warp/developer side effects (dev screens, skip behavior) → snapshot only at
+  interaction points; fallback to natural-start playthrough with choice
+  iteration if warp misbehaves.
+- Game logic crashes mid-playthrough → per-worker try/except, partial-shard
+  salvage, label marked uncovered rather than fatal.
+- ATL/transform positions → record transform list; render with offsets where
+  static; else default placement flagged in metadata.
+- House rules → no git operations without explicit approval; hook/archive
+  restore in `finally`; no secrets; temp files under the OS temp dir (not the
+  repo); `uv run ruff` + `uv run mypy src/` before any commit.
+
+## 12. Phase 5 — Path-sensitive walk + faithfulness overhaul (v9)
+
+Status (Dec 2026): implemented and validated.
+
+- **Walk**: the AST is interpreted over its control-flow graph with an
+  iterative worklist of `(node, state, call-return-stack)` items — Menu/If
+  fork per branch (no phantom fall-through when `else` exists or all choices
+  have bodies), Jump enqueues the target, Call enqueues the callee with a
+  pending return, Return resumes the caller. Per-(node, state) visited caps
+  and step/time budgets bound the walk; unreached labels are walked once with
+  an empty state.
+- **Branch resolution**: engine-first — DynamicDisplayables evaluate through
+  the engine's own `update()` against the (forced) store; the mirror
+  resolver (`_ce_resolve_switch`) is the fallback for unevaluable
+  conditions. `attribute_function` is honored in the chosen-set mirror.
+- **Coverage budgets (P0.6)**: observed attribute sets are uncapped
+  (longest-first); per-image state budget (10000, env-tunable via
+  RENPY_EXPORT_STATE_BUDGET, deducts only new stacks) with explicit
+  truncation fields in `image_def.state_budget`; global wall-clock budget via
+  `RENPY_EXPORT_TIME_BUDGET`.
+- **Partials (P0.7)**: stacks missing Always layers or defaulted group slots
+  are emitted with `coverage: "partial"` + `missing_groups`, never dropped.
+- **Unobserved enumeration (P0.8)**: per-group singletons + pairwise sweeps
+  behind `--enumerate-unobserved` (default OFF — not script-reached), tagged
+  `unobserved-constructible`.
+- **Naming (P0.9 partial)**: all 24,645 dialogue nodes are `TranslateSay`
+  (subclasses `Say`); `im.Composite`-style assembly images (haXS2*) resolve;
+  ambiguous asset paths pick deterministically (shortest relative path).
+- **Renderer (P0.4/P1.2)**: stable zorder stacking (was y-sort), WebP fast
+  profile Q75/effort-0 default with `--quality/--effort`, per-stage timing
+  in task results, `--bench N` harness.
+- **Parity gate**: engine-vs-pyvips comparison (interior-alpha exact at
+  1.00 RMS; interior RGB within encode floor + blend rounding) as the
+  acceptance gate for any resolver change; tooling tracked under
+  `src/converter/composite/validation/`.
+
+## 13. Phase 6 — placement, ownership and screen composites (v10)
+
+Status (Dec 2026): implemented and validated.
+
+- **Placement fidelity**: `_ce_flatten` applies a wrapper's transform props in
+  the `children` branch as well as the `child` branch (a `Transform` is a
+  `Container`, so the early return used to drop every `xpos`/`ypos` of a
+  layered layer). The props mirror `renpy.display.displayable.place`:
+  `x = compute_raw(xpos, room_w) + xoffset - compute_raw(xanchor, child_w)`.
+  Anchors are carried through the pipeline (`ComponentRef.xanchor/yanchor`)
+  and applied after decode (`renderer._apply_anchor`), because the anchor is
+  a fraction of the CHILD's size.
+- **Ownership**: `merge.resolve_character_owner()` resolves a composite's
+  character from the exact image tag, the asset folder (strict majority of
+  components), the tag's leading camel-case token, or an upper/digit-bounded
+  tag prefix — so character sprites land in their character's directory and
+  mixed/background composites stay in `shared/`.
+- **Screen composites**: `show screen` / `call screen` sites are captured with
+  the path's variable snapshot; each screen is evaluated through the engine's
+  screen pipeline (`renpy.ui.detached()` + `renpy.ui.default_fixed()` +
+  `screen.function(**scope)`) and flattened into one composite. Screen-only
+  image parts are marked `part_of` + `renderable: false` instead of being
+  rendered standalone. Screens the walk never reaches fall back to the static
+  site index (`site_kind: "static-default"`).
+- **Budgets**: the screen phase is bounded by `RENPY_EXPORT_SCREEN_BUDGET`
+  (120 s default) and a per-screen state cap (64); the AST walk's step
+  budget is `RENPY_EXPORT_WALK_BUDGET` (400k per phase) with a wall-clock
+  guard `RENPY_EXPORT_WALK_SECONDS` (260 s).
+- **Diagnostics**: `RENPY_EXPORT_DEBUG_SITES` enables the per-site debug
+  counters (claims/calls/returns/site snapshots); they are not collected in
+  normal runs.
+- **Parity gate**: extended with background/scene cases (`bgLake`,
+  `bgLake__v_defBarrLake_s_Lake_s`, `bgHome`, `bgDesk`) — 18/18 PASS.
+
+## 14. Phase 7 — path normalization, grounded bare conditions, dedupe (v10.1)
+
+Status (Dec 2026): implemented and validated.
+
+- **Double-slash asset paths**: the game's own scripts declare
+  `"bgs/mess/broken//bgMessMorning.jpg"`. `resolve_component_path` collapses
+  duplicate slashes before the direct/index/suffix matching, so the main
+  layer of `bgMessBroken`/`bgPoolBroken` (and every other double-slash
+  reference) resolves instead of being silently dropped.
+- **Bare truthiness conditions**: `_ce_cond_vars_all` captures every
+  identifier a condition reads (`if haXS2Cor:`, `not futureView`), not just
+  comparison operands. String literals are stripped first, function calls and
+  attribute roots excluded. Bare-condition variables join the layered-image
+  `dims` map, so per-site resolution FORCES the path's grounded value; the
+  screen evaluation's second round adds the condition variables of the images
+  a screen adds. `haXS2Blow` now renders both script-reached branches
+  (`haXS2Cor=True` for the corruption scenes, `False` for the ending).
+- **Content dedupe**: (1) placement-fingerprint dedupe before writing —
+  identical placements over identical layer files share one output, the
+  fingerprint carries layer PATHS (indices collide across sprites); (2) a
+  byte-level SHA-1 sweep after rendering removes files that differ in
+  placements but not in pixels, repointing manifest references with
+  `state.duplicate_of`. 268 of 2231 states share files; 0 duplicate files
+  remain; 0 dangling output references.
+- **Static screen-part scan**: the screen's SL AST is scanned for quoted
+  image-name literals (`positional`, keyword values, through `children` and
+  `SLIf.entries`) and the result is unioned into `uses_images` after a
+  registry-name filter — so parts added behind unexecuted branches
+  (`amXS1Makeup` under `makeupPotionActive=False`) are still classified as
+  screen members instead of standalone sprites. The hook must match lists
+  with `builtins.list`: `renpy.minstore` rebinds `list = RevertableList` in
+  game code, so plain parser lists fail `isinstance(x, list)`.
+
+## 15. Phase 8 — action-grounded states + a hard timeout contract (v10.3)
+
+Status (Dec 2026): implemented and validated.
+
+- **Widget-action grounding**: screen button actions (`SetVariable`,
+  `ToggleVariable` — this engine stores the target as `field`/`object`, not
+  `variable`) are READ, never executed, from two sources: a static scan of
+  the SL AST's `action`/`alternate`/`clicked` keyword expressions (covering
+  branches the default evaluation never builds — the potion button lives in
+  `sexUIActive == 2`), and the evaluated widget trees. Each assignment is
+  treated as ONE player-reachable value from the scene showing that screen:
+  variants whose path snapshot lacks the variable are rendered with
+  `state.grounded_by` provenance (var, value, screen, action). Screen
+  `if`-condition variables join the per-screen variable set (the SL
+  analysis's `not_constant` misses branch conditions). Layered-image site
+  states get the same enrichment, and `state_budget.grounded_dims` records
+  per variable which values were grounded where — completeness is a
+  measurable manifest property, not an assumption.
+- **Timeout contract**: `DEFAULT_TIMEOUT_S` (1200 s) must exceed the hook's
+  internal budgets, which are now DERIVED from it in `run_introspection`
+  (time budget 74%, walk guard 30%, screen budget 40% — the shares are
+  ASSIGNED, not `setdefault`, so a stale environment variable cannot push
+  the worker past the parent timeout). `--introspect-timeout` exposes the
+  knob.
+- **Loud failure, no destructive fallback**: a runtime failure exits 1 with
+  the worker-log tail; the old static parser pipeline is opt-in via
+  `--allow-static-fallback` (it then runs with `clean=False`, keeps the
+  partial shard, and records `runtime_fallback` in the summary).
+- **Partial-shard salvage**: a timed-out worker that wrote a meta record
+  and image defs is merged (`introspect_timed_out: true` in the summary).
+- **Render pool**: adaptive chunking (`max(24, ceil(states / workers))` —
+  a 390-state sprite re-decoded its layers ~17x under fixed 24-state
+  chunks), slice-only pickling per submit, and
+  `access="sequential"` + `copy_memory` for one-shot layer decode.
+
+## 16. Phase 9 — atomic clicks, no chimeras (v10.4)
+
+Status (Dec 2026): implemented and validated. Driven by a user spot-check
+that flagged eight wrong composites (report §11).
+
+- **ATL animations are frame sequences.** An image block containing
+  `Repeat` is an animation: `_ce_flatten` keeps only the FIRST frame
+  (`_ce_atl_is_animation` / `_ce_atl_first_frame`). Before this,
+  `dndPartyAttack_amber` — a ConditionSwitch of animated images — stacked
+  its attack and idle frames into one overlapping sprite, and
+  `riverWiggleFX` blended its two frames.
+- **One click = one atomic transition.** `_ce_action_transitions` records
+  `{screen: [({var: value, …}, action repr)]}`. A multi-assignment action
+  (`SetVariable("veXS6BG", 2), SetVariable("veXS6Mouth", 0),
+  SetVariable("veXS6Brow", 0), SetVariable("veXS6Eyes", 0)`) is applied as
+  a unit; the old per-variable pool cross-producted it into states the
+  game cannot reach. Transitions are signature-deduped per screen — the
+  evaluated widget tree re-offers the same actions on every resolution,
+  which grew the pool quadratically and overran the screen budget
+  (136.6 s > 120 s, silently zeroing every screen processed after it).
+- **Screen states are `site truth + one click of this screen`.** No
+  cross-product across variables and no cross-screen seeding. An action
+  that Jumps folds the target label's leading assignments into the
+  transition, so `$ youCostume = 6` yields `youTop = 6; youHair = 1` —
+  what the click observably produces — instead of a costume index with no
+  layeredimage branch.
+- **Diagnostics**: a screen whose compiled function raises now emits a
+  `screen-eval:<name>` error record instead of silently producing zero
+  states.
+
+## 17. Phase 10 — say grounding and audit hardening (v10.5)
+
+Status (Dec 2026): implemented and validated (parity 18/18, 0 render
+errors).
+
+- **Say-with-attributes is walked.** `y ye4 "…"` resolves the speaker's
+  `image_tag`, applies the attribute mutation to the cumulative container
+  AND ADVANCES THE PATH STATE, so a later `show` on the same path resolves
+  against the post-dialogue state. `apply_attributes` mutates the shared
+  container, so the mutation is saved/restored — without that, consecutive
+  dialogue lines accumulated each other's attributes and the sets grew
+  without bound (giant suffixes, over-long paths, `VipsForeignSaveWebpFile`
+  failures). `say` is a mapped statement in `map_usages`: the substitution
+  index now covers 13,310 dialogue sites.
+- **State naming carries everything that distinguishes a state** (attrs +
+  variable combo), and the collision disambiguator re-derives from the base
+  (`~2`, `~3`) instead of appending to a growing suffix.
+- **MAX_PATH guard** on output paths; an empty suffix still names the base
+  file `<tag>.webp` (the parity gate looks composites up by tag).
+- **Truncation is loud**: the budget deducts only new stacks, the default
+  is 10000, and a truncated run prints
+  `Coverage INCOMPLETE: N grounded states were truncated …` plus
+  `coverage_truncated_total` in the summary.
+
+Reachability contract (the user's standing requirement): every rendered
+state corresponds to one concrete program point — a walked show/scene/say
+site under its path variable snapshot, optionally plus one real widget
+click from a co-visible screen. Nothing is enumerated combinatorially.
+
+## 18. Phase 11 — button guards and mid-scene frames (v10.5)
+
+Status (Dec 2026): implemented; validated against the user's spot-checks
+and the parity gate.
+
+- **A click carries its guards.** The static screen scan walks the SL2
+  AST's condition chain (`entries`) while it records a widget action, so
+  every transition knows the conditions under which its button exists and
+  the branch it selects. The `else` branch is guarded by the negation of
+  the preceding conditions (`SLIf.execute` takes the first match). At a
+  site, a transition is applied only when its guards hold — which removes
+  the class of "the button was not on screen" states:
+  `ghXS2` with `ghXS1Head 5` (the value only ghXS1's own button
+  produces), `giXS1` with the photo-UI pose overlays in a scene where
+  `photoUIActive` is False, `amXS1V1` with `eyes 3` under `head 1`.
+- **Clicks that the player can reach by clicking first.** A failing guard
+  is not automatically a veto: the on-screen click pool is searched for a
+  transition that sets the guard's variable, and that click's assignments
+  become the state's required preconditions (restricted to the variables
+  the composite renders). The sex-UI potion variant survives this way
+  (`sexUIActive == 2` is reached by the UI's own arrow button), and
+  amber's `eyes → 3` click becomes the drawable head-2 variant instead of
+  the headless one.
+- **Unjudgeable guards are not vetoes.** A guard whose variables are all
+  grounded at the site is enforced (the game proves the button is not
+  there); a guard on a variable the target renders is enforced; an
+  inventory threshold (`potionWhoreMakeup >= 1`) is ignored, because the
+  player's holdings depend on the playthrough, not on the program point.
+- **Mid-scene frames are grounded in the script.** The walk tracks the
+  on-screen screen stack (`show screen` adds, `hide screen` removes) and
+  records every on-screen screen's state after each script mutation, so a
+  scene's later frames (the `ghXS2` head/eye/overlay changes) are exported
+  as what they are: program states, not click guesses. Two rules keep the
+  capture faithful: one record per **statement** (a `$` statement is
+  atomic — the game never renders the values between two assignments of
+  it), and `call screen X` does **not** join the stack (a called screen is
+  removed when the call returns).
+- **A screen's state is keyed on what it DRAWS.** The fingerprint of a
+  screen's state is its own non-constant variable names plus the
+  condition variables of the images it draws (a screen part switches on
+  its own conditions — `haXS2Arms` on `haXS2Cor` — and the parts belong to
+  the screen under the `<Screen><Part>` convention). Fingerprinting the
+  whole path state instead counted mutations of variables the screen does
+  not read as new states: the site count went 3.2k → 36.5k, the screen
+  phase ran out of budget, and every screen after that point was emitted
+  with zero states. The screen phase resolves the **same** variable set, so
+  the walk's fingerprint and the phase's state composition cannot disagree.
+- **One resolution per distinct state.** The same base state, the same
+  guard values and the same call arguments always yield the same
+  composition and the same click set; the sites differ only in provenance,
+  which the usage records keep. The screen phase skips the duplicates
+  instead of re-evaluating every guard for each of them.
+- **Budgets.** The screen phase's share of `--introspect-timeout` is 0.40
+  (walk 0.30, introspect total 0.74); the default timeout is 1200s. The
+  click pool is built per screen and resolved once per site, with cached
+  guard evaluations — the phase must not run out of budget, because a
+  screen that is skipped is emitted with zero states.
+- **The per-screen state cap is 256** (`RENPY_EXPORT_SCREEN_STATE_CAP`).
+  The mid-scene capture made the screens legitimately stateful (`giXS1` has
+  ~200 distinct renderings) and the old cap of 64 silently dropped the
+  rest. Every screen that reaches the cap is named in the summary
+  (`screens_state_capped`) and warned about.
+
+
+
+## 19. Phase 12 — persistent guards and the progress-gate filter (v10.6)
+
+Status (Dec 2026): implemented; verified against the `intro32` shard and the
+user's spot-checks (§15 of the analysis report).
+
+- **A persistent guard is judgeable now.** `_ce_cond_vars_all()` skips the
+  namespace root `persistent` and every dotted name, so the guard
+  `persistent.phGloryHole4` produced an EMPTY evaluation environment, `eval`
+  raised `NameError`, and the resolver read that as "cannot judge" — and
+  passed it. Every persistent-gated button (the whole photo album, the
+  journal outfit shop) was clickable on every path. `_ce_guard_env` now
+  binds a `persistent` view built from the path's own persistent value,
+  else the **declared** `default persistent.X = ...`, else the live object —
+  never the live object alone, because `renpy.persistent.update()` runs
+  before the init phase and may carry a real save's progress.
+- **A pure-persistent gate is a progress gate.** When such a guard fails and
+  the game assigns that persistent somewhere, the guard is ignored the way
+  the inventory thresholds are: whether the player has unlocked it is
+  progress, not a property of the program point. The strict fresh-game
+  model would otherwise close every photo-album gate and delete the real
+  replay-gallery route with the fictions.
+- **Progress-gated states must be scene-grounded.** A gate click re-shows a
+  screen whose variables are leftovers from the scene that opened it; a
+  walked path that never played that scene falls back to the store default
+  and renders a partial stack (`ghXS2` with `ghXS1Head = 0`: no head, only
+  the unconditional `samEyes1.png` — a floating eye). The filter computes
+  the variables every NON-gated state of the same image grounds (the
+  intersection — what the script provably always initializes) and drops
+  gated states missing one. Measured on the round-10 corpus: 548
+  gallery-preview states, 509 of them resting on a default-guessed
+  variable, 399 missing an always-initialized variable — including all six
+  headless `ghXS2` states; the filter keeps the 149 whose path grounded
+  every one of them. Per-image counts land in
+  `progress_gated_dropped`.
+- **The walk is time-bound.** The 400k step cap was binding (the run
+  stopped at ~800k steps with ~90k statements still enqueued, and the
+  cut-off moved per-screen coverage: `giXS2` 183→155 states). With a
+  2,000,000 cap the walk exhausts its 360 s wall clock first — 1.55M steps,
+  108,782 sites, 1.9× the sites the old cap reached — so the clock governs
+  the walk and `walk_time_budget_exceeded` reports it.
+
+Hook contract unchanged: `--introspect-timeout` (default 1200 s) still
+derives walk 0.30 / screens 0.40 / total 0.74; `RENPY_EXPORT_WALK_BUDGET`
+now defaults to 2,000,000 steps.
+
+## 20. Phase 13 — the walk judges its branches (v10.6)
+
+Status (Dec 2026): implemented; measured in §16 of the analysis report.
+
+- **`If` branches are conditional now.** The walk enqueued EVERY branch of
+  every `if` (`renpy/parser.py if_statement` gives one `If` node with FLAT
+  entries — `elif` is a sibling entry, `else` an entry whose condition is
+  the literal `'True'`). Walking `if journalPhoto == 11.40:` on a path that
+  never set `journalPhoto` is what produced the photo-album preview states:
+  the branch body ran, `show screen ghXS2` became a site, and the site's
+  state — no `ghXS1*` variable configured — is the headless photo preview.
+- **`_ce_walk_cond(cond, vm)`** judges a branch the way the guard resolver
+  judges a click: the path's value first, then the store default (which IS
+  the value of a variable the path never assigned), and `_CE_UNKNOWN` makes
+  the condition *unjudgeable* — the branch is still walked. An `elif`/`else`
+  entry additionally requires the negation of its predecessors (the same
+  rule the screen guard scan uses); the implicit else (the fall-through) is
+  suppressed when an entry provably ran.
+- **Menu choices stay condition-blind** on purpose: a locked choice's
+  condition is usually an inventory threshold (`itemWood >= 5`), which is
+  player progress rather than a program property — the class the guard
+  resolver already refuses to judge.
+- **A provably-false branch can still be walked when the game itself
+  produces the values its condition names.** `_ce_branch_assumptions`
+  returns `{var: value}` for a condition that is a conjunction of
+  `var == <literal>` terms whose literals the script assigns somewhere; the
+  branch is then walked under those values as path assumptions. This
+  restores the loop-dependent scenes the judging had skipped — amber's
+  "unstuck" scene sits behind `elif amberSocial == 3`, which holds only on
+  the visit AFTER a social event set it, a day-loop the walk's per-node
+  state cap merges away — and it leaves the click-only branches skipped:
+  `journalPhoto` is never script-assigned, so the gallery previews stay
+  unreachable. An assumed entry never suppresses the chain's fall-through.
+- **The guard environment is best effort by contract.** Any failure to
+  build it returns what was built so far (the eval then raises on the
+  missing name and the resolver reads "cannot judge") — an aborting
+  environment silently emptied seven images' state lists in the first
+  measured run. The plain-store `default`s live in a hook-level dict
+  (`_ce_store_defaults`) the pre-scan only mutates, because the hook runs
+  at init 999, before the game's `default` statements are applied.
+
+## 21. Phase 14 — performance contract (v10.6)
+
+Status (Dec 2026): measured on the reference machine (i9-14900HX, 24C/32T),
+§17 of the analysis report.
+
+- **Path resolution is memoized** (`resolve_component_path`, lru_cache per
+  (source, game folder)). Archive-backed sources miss the exact index and
+  scan every entry, which was 99.7% of the pre-render task build. A
+  caller-supplied `file_index` bypasses the memo (its verdicts must not be
+  cached under the folder key). 310 s → 16 s.
+- **`--workers` defaults to 16** (was 8). Measured: 131 ms/state at 8
+  workers, 102 at 12, 97 at 16 — memory-bandwidth capped, 16 is the
+  measured best. VIPS_CONCURRENCY stays 1 per worker by design
+  (parallelism from processes, not libvips threads).
+- **`smart_subsample` is off** in `_write_webp`: libwebp's sharp-YUV
+  resampler tripled the encode for no visible gain at Q75 on game art.
+  `reduction_effort=0` stays (free). Any encoder change obligates a parity
+  gate re-run.
+- **Introspection caches**: `_ce_cond_vars_all` (tuple, shared), and the
+  layered path's click pool is built once per label set with its
+  applicability verdict cached per (label set, guard-relevant values) —
+  the guard-relevant names include `persistent.X` references, which the
+  condition-variable extractor reports only as namespace roots.
+- **`resolve_state` is deliberately NOT memoized** — it is not pure
+  (DynamicDisplayable layers evaluate through the engine; update functions
+  carry side effects), and memoizing it silently dropped two real `tes`
+  states. Measured, then reverted.
+- **Correctness hardening in the same round**: an unresolved state no
+  longer claims the fingerprint a resolved twin needs (separate
+  fingerprint sets); `unresolved_states_total` / `_tags` are in the run
+  summary and printed; `_prep_placement`'s cache key includes `zoom_y` and
+  groups alpha by effect (`None`/1.0 opaque vs <1.0) so an opaque
+  placement can never reuse an invisible buffer.

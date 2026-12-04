@@ -1,0 +1,106 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from PIL import Image
+
+from converter.composite.generator import CompositeGenerator
+
+
+def _write_png(path: Path, color=(255, 0, 0, 255)) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGBA", (16, 16), color).save(path)
+
+
+def test_generator_creates_manifests_and_renders(tmp_path: Path) -> None:
+    project = tmp_path
+    game = project / "game"
+    game.mkdir()
+    _write_png(game / "chars/eileen/base.png", (255, 0, 0, 255))
+    _write_png(game / "chars/eileen/happy.png", (0, 255, 0, 128))
+    (game / "characters.rpy").write_text(
+        """
+define e = Character("Eileen", image="eileen")
+layeredimage eileen:
+    always:
+        "chars/eileen/base.png"
+    if happy:
+        "chars/eileen/happy.png"
+""".lstrip(),
+        encoding="utf-8",
+    )
+    (game / "script.rpy").write_text(
+        """
+label start:
+    scene bg room
+    show eileen happy
+    e "Hi"
+""".lstrip(),
+        encoding="utf-8",
+    )
+
+    config = project / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "game_folder": "game",
+                "source_path": ".",
+                "runtime_base": ".",
+                "runtime_executable": "",
+                "runtime_version": "",
+                "launcher_name": "",
+                "active_script_set": ["characters.rpy", "script.rpy"],
+                "output_dir": "out",
+                "report_dir": "reports",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    # Run from project root context by monkeypatching config loader through direct class use.
+    import converter.composite.config as cfg_mod
+    from converter.composite.config import load_composite_config
+
+    old_root = cfg_mod.PROJECT_ROOT
+    cfg_mod.PROJECT_ROOT = project
+    try:
+        # reload path resolution by constructing via load after patching module constant is insufficient;
+        # instead create config object manually through patched load using temp cwd expectation.
+        cfg = load_composite_config(config)
+    finally:
+        cfg_mod.PROJECT_ROOT = old_root
+
+    # Fix resolved paths: load_composite_config used patched PROJECT_ROOT only for _resolve? It captured module constant at import.
+    # Simpler: build generator with manually constructed config.
+    from converter.composite.config import CompositeConfig
+
+    cfg = CompositeConfig(
+        config_path=config,
+        game_folder=game,
+        source_path=project,
+        runtime_base=project,
+        runtime_executable=None,
+        runtime_version="",
+        launcher_name="",
+        active_script_set=("characters.rpy", "script.rpy"),
+        output_dir=project / "out",
+        report_dir=project / "reports",
+        raw={},
+    )
+
+    summary = CompositeGenerator(cfg).run()
+    assert summary["composites_rendered"] >= 1
+
+    chars = json.loads((project / "reports/characters.json").read_text(encoding="utf-8"))
+    comps = json.loads((project / "reports/composites.json").read_text(encoding="utf-8"))
+    scenes = json.loads((project / "reports/scenes.json").read_text(encoding="utf-8"))
+
+    assert chars["schema"] == 1
+    assert comps["schema"] == 1
+    assert scenes["schema"] == 1
+    assert any(c["image_tag"] == "eileen" for c in chars["characters"])
+    eileen = next(r for r in comps["composites"] if r["name"] == "eileen")
+    assert eileen["status"] == "rendered"
+    assert eileen["character"] == "Eileen"
+    assert any(u["statement"] == "show" for u in eileen["usages"])
