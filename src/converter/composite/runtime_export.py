@@ -1297,7 +1297,17 @@ init 999 python hide:
                         "RawTime",
                     ):
                         continue
-                    got = _ce_atl_children(s, depth + 1)
+                    # Recurse rather than collecting the sub-tree: a block's
+                    # statements are alternatives in TIME (frame, pause,
+                    # frame, ...), so only its FIRST frame is on screen at
+                    # t=0. _ce_atl_children stacks every frame of the
+                    # sequence into one composite — dndXS10's prone-bone
+                    # animation rendered four dick frames on top of each
+                    # other. The expression fallback is capped to one
+                    # component for the same reason.
+                    got = _ce_atl_first_frame(s, depth + 1)
+                    if not got:
+                        got = _ce_atl_children(s, depth + 1)[:1]
                     if got:
                         return got
         blk = getattr(node, "block", None)
