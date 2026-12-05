@@ -13,17 +13,26 @@ NDJSON introspection shard containing:
 - ``error``      — per-item capture failures (non-fatal, contained).
 
 See ``RUNTIME_EXPORT_PLAN.md`` for the full design and milestone plan.
+
+Supported engine floor: **Ren'Py 8.x**. Both hook bodies are Python 3 (they
+use f-strings and PEP 526 annotations), and every Ren'Py 7.x runs Python
+2.7 — 7.6 included, which renpy.org describes as "a feature release that
+retains support for Python 2.7". Python 3 arrived with Ren'Py 8.0, so a
+7.x engine cannot even compile the hook; :func:`require_python3_runtime`
+fails fast with that explanation instead of a confusing SyntaxError from
+inside the game.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -1773,7 +1782,7 @@ init 999 python hide:
             if isinstance(entry, _CE_TUPLE) and len(entry) == 2:
                 _ce_scan_screen_images(entry[1], out, depth + 1)
 
-    def _ce_scan_screen_actions(node, screen_name, depth=0, guards=()):
+    def _ce_scan_screen_actions(node, screen_name, depth=0, guards=(), _seen=None):
         """Statically collect the variable assignments a screen's widget
         actions perform, as ATOMIC per-click transitions.
 
@@ -1784,6 +1793,12 @@ init 999 python hide:
         side-effect-free; renpy.run executes them, not construction), so the
         assignments can be read without any interaction.
 
+        A `use some_screen` statement contributes the USED screen's widgets
+        to the parent, so its AST is descended too — a parent whose only
+        Jump lives in a used child would otherwise carry no action evidence
+        and be classified pure-GUI. `_seen` bounds the traversal: screens
+        can form cycles through `use`.
+
         The chain of enclosing branch conditions is recorded with the
         transition (`guards`): a button only exists where those conditions
         hold, so a click may only be applied to a state in which the game
@@ -1792,6 +1807,34 @@ init 999 python hide:
         takes the first matching entry), so its guard is the negation of the
         preceding conditions."""
         if node is None or depth > 32:
+            return
+        cls_name = node.__class__.__name__
+        if cls_name == "SLUse":
+            # A `use` statement: descend into the used screen's AST with the
+            # SAME screen attribution — its widgets ARE the parent's.
+            target = str(getattr(node, "target", "") or "")
+            if _seen is None:
+                _seen = set()
+            if target and target not in _seen:
+                _seen.add(target)
+                try:
+                    _used = renpy.display.screen.get_screen_variant(target)
+                    _used_ast = getattr(_used, "ast", None)
+                    if _used_ast is not None:
+                        try:
+                            if not getattr(_used_ast, "prepared", False):
+                                _used_ast.prepare_screen()
+                        except Exception:
+                            pass
+                        _ce_scan_screen_actions(
+                            _used_ast, screen_name, depth + 1, guards, _seen
+                        )
+                except Exception:
+                    pass
+            for _uch in getattr(node, "children", None) or []:
+                _ce_scan_screen_actions(
+                    _uch, screen_name, depth + 1, guards, _seen
+                )
             return
         try:
             kw = getattr(node, "keyword", None)
@@ -1812,7 +1855,7 @@ init 999 python hide:
         except Exception:
             pass
         for ch in getattr(node, "children", None) or []:
-            _ce_scan_screen_actions(ch, screen_name, depth + 1, guards)
+            _ce_scan_screen_actions(ch, screen_name, depth + 1, guards, _seen)
         _prev_conds: list = []
         for entry in getattr(node, "entries", None) or []:
             if not (isinstance(entry, _CE_TUPLE) and len(entry) == 2):
@@ -1840,7 +1883,7 @@ init 999 python hide:
                 )
             else:
                 sub = guards
-            _ce_scan_screen_actions(block, screen_name, depth + 1, sub)
+            _ce_scan_screen_actions(block, screen_name, depth + 1, sub, _seen)
 
     # Player-reachable variable assignments from screen widget actions
     # (SetVariable/ToggleVariable on buttons): var -> [(value, screen, action
@@ -2341,6 +2384,18 @@ init 999 python hide:
 
     def _ce_export(out, t0):
         registry = renpy.display.image.images
+        # ONE shared deadline for the walk, the state resolution and the
+        # screen phase. The per-phase budgets overlap the parent timeout
+        # (0.30 + 0.40 + 0.74 = 1.44 of --introspect-timeout), so a slow
+        # walk used to push the worker past the parent's kill and the last
+        # screens silently produced zero states. Each phase now runs until
+        # min(its own cap, this shared end).
+        try:
+            _ce_shared_deadline = t0 + float(
+                os.environ.get("RENPY_EXPORT_TOTAL_BUDGET", "1140")
+            )
+        except Exception:
+            _ce_shared_deadline = t0 + 1140.0
 
         def _ce_gui_screen_names():
             """Screen names Ren'Py itself reserves for its GUI.
@@ -2379,11 +2434,13 @@ init 999 python hide:
         # expires, remaining images record time_budget_exceeded instead of
         # silently degrading.
         try:
-            _ce_deadline = time.time() + float(
-                os.environ.get("RENPY_EXPORT_TIME_BUDGET", "480")
+            _ce_deadline = min(
+                time.time()
+                + float(os.environ.get("RENPY_EXPORT_TIME_BUDGET", "480")),
+                _ce_shared_deadline,
             )
         except Exception:
-            _ce_deadline = time.time() + 480.0
+            _ce_deadline = min(time.time() + 480.0, _ce_shared_deadline)
 
         # --- AST walk FIRST: usages feed full-stack variant planning. -------
         nodes = []
@@ -4255,7 +4312,9 @@ init 999 python hide:
                 _action_screens += 1
 
         # The walk's wall clock starts AFTER the pre-passes above.
-        _ce_walk_deadline = time.time() + _ce_walk_seconds
+        _ce_walk_deadline = min(
+            time.time() + _ce_walk_seconds, _ce_shared_deadline
+        )
 
         # CLICK-ONLY labels: jump targets of screen buttons that the script
         # itself never jumps/calls to. Their only real entry is a player
@@ -4432,6 +4491,16 @@ init 999 python hide:
             screen_budget_s = 120.0
             try:
                 screen_budget_s = float(os.environ.get("RENPY_EXPORT_SCREEN_BUDGET", "120"))
+            except Exception:
+                pass
+            # Never run past the shared deadline: the earlier phases leave
+            # what they do not use, but the parent kills the worker at
+            # --introspect-timeout regardless of which phase overran.
+            try:
+                screen_budget_s = max(
+                    5.0,
+                    min(screen_budget_s, _ce_shared_deadline - time.time()),
+                )
             except Exception:
                 pass
             screen_t0 = time.time()
@@ -5248,6 +5317,7 @@ class IntrospectionResult:
     timed_out: bool
     returncode: int | None
     isolated_archives: list[str]
+    recovered_archives: list[str] = field(default_factory=list)
 
 
 def _empty_counts() -> dict[str, int]:
@@ -5309,6 +5379,51 @@ def remove_hook(hook_path: Path) -> None:
             pass
 
 
+def require_python3_runtime(config: CompositeConfig) -> str:
+    """Fail fast when the engine cannot compile the Python 3 hook.
+
+    The hook bodies are Python 3 (f-strings, PEP 526 annotations), and
+    Ren'Py compiles every script in ``game/`` at startup — so on a Python 2
+    engine (all Ren'Py 7.x, 7.6 included) the run would die with a bare
+    ``SyntaxError`` from inside the game instead of an explanation.
+
+    Two independent signals, checked in order:
+
+    - ``runtime_version`` from ``config.json`` — a major < 8 is refused.
+    - the interpreter path: a Ren'Py 8 SDK bundles its Python at
+      ``lib/py3-<platform>/python.exe``; a 7.x SDK has no ``py3-`` marker.
+
+    Returns a short description of the evidence for the caller's log.
+    """
+    version = str(config.runtime_version or "").strip()
+    match = re.match(r"(\d+)\.(\d+)", version)
+    if match:
+        major = int(match.group(1))
+        if major < 8:
+            raise ValueError(
+                f"Ren'Py {version} runs Python 2 and cannot compile the "
+                "composite export hook (Python 3 only). The supported floor "
+                "is Ren'Py 8.x — re-staging the game under a Ren'Py 8 SDK "
+                "is required."
+            )
+        return f"renpy {version}"
+    exe = str(config.runtime_executable or "")
+    if exe and "py3-" not in exe.lower():
+        raise ValueError(
+            f"the runtime interpreter {exe!r} is not a Ren'Py 8 Python 3 "
+            "build (expected a lib/py3-<platform> layout), so it cannot "
+            "compile the composite export hook (Python 3 only). The "
+            "supported floor is Ren'Py 8.x."
+        )
+    if not version and not exe:
+        raise ValueError(
+            "config.json names no runtime_version and no runtime_executable, "
+            "so the Python 3 floor for the composite export hook cannot be "
+            "verified."
+        )
+    return f"interpreter {exe}" if exe else "runtime_version unset"
+
+
 def isolate_archives(game_folder: Path, holding_dir: Path) -> list[tuple[Path, Path]]:
     """Move extracted archive dirs (``.rpa`` stem siblings) out of ``game/``.
 
@@ -5339,7 +5454,60 @@ def restore_archives(moved: list[tuple[Path, Path]]) -> list[str]:
     for src, dst in moved:
         if not src.exists() and dst.exists():
             shutil.move(str(dst), str(src))
+        restored.append(str(src))
+    return restored
+
+
+ISOLATION_MARKER = "archives-isolated.json"
+
+
+def write_isolation_marker(path: Path, moved: list[tuple[Path, Path]]) -> None:
+    """Record archive isolation so a hard-killed run can be recovered.
+
+    The holding directory is a ``TemporaryDirectory``: ``restore_archives``
+    in a ``finally`` covers normal exits and exceptions, but a SIGKILL or a
+    power loss leaves the extracted copies parked outside ``game/`` with
+    nothing telling the next run where they went. The marker lives in the
+    REPORT dir — never in the temporary holding dir — so it survives.
+    """
+    if not moved:
+        return
+    payload = {
+        "isolated": [
+            {"from": str(src), "to": str(dst)} for src, dst in moved
+        ]
+    }
+    path.write_text(
+        json.dumps(payload, indent=2) + "\n", encoding="utf-8"
+    )
+
+
+def recover_isolated_archives(path: Path) -> list[str]:
+    """Restore archive dirs a previous run left isolated, and clear the marker.
+
+    Returns the restored source paths so the caller can surface the
+    recovery instead of silently continuing without the extracted copies.
+    """
+    if not path.exists():
+        return []
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        # A truncated marker (written mid-crash) must not wedge every later
+        # run: leave it for inspection and continue.
+        return []
+    restored: list[str] = []
+    for entry in payload.get("isolated") or []:
+        src = Path(str(entry.get("from", "")))
+        dst = Path(str(entry.get("to", "")))
+        if not src.exists() and dst.exists():
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(dst), str(src))
             restored.append(str(src))
+    try:
+        path.unlink()
+    except OSError:
+        pass
     return restored
 
 
@@ -5389,6 +5557,7 @@ def run_introspection(
     pairwise sweeps tagged "unobserved-constructible") — combinations no
     execution path produces. Off by default.
     """
+    require_python3_runtime(config)
     exe = config.runtime_executable
     launcher = config.runtime_base / config.launcher_name
     if exe is None:
@@ -5405,6 +5574,11 @@ def run_introspection(
     saves.mkdir(parents=True, exist_ok=True)
     if shard.exists():
         shard.unlink()
+    # A previous run that died hard may have left extracted archive copies
+    # parked outside game/. Recover them FIRST: isolating on top of the
+    # missing copies would silently change which scripts the engine loads.
+    isolation_marker = out_dir / ISOLATION_MARKER
+    recovered = recover_isolated_archives(isolation_marker)
 
     env = os.environ.copy()
     env.update(
@@ -5438,6 +5612,12 @@ def run_introspection(
     env["RENPY_EXPORT_TIME_BUDGET"] = str(int(timeout * 0.74))
     env["RENPY_EXPORT_WALK_SECONDS"] = str(int(timeout * 0.30))
     env["RENPY_EXPORT_SCREEN_BUDGET"] = str(int(timeout * 0.40))
+    # The three phase budgets above OVERLAP the parent timeout on paper
+    # (0.30 + 0.40 + 0.74 = 1.44), which is why the walk could overrun and
+    # starve the screen phase. The hook now also holds one SHARED deadline
+    # (below): each phase runs until min(its own cap, the shared end), so a
+    # slow walk can no longer push the worker past the parent's kill.
+    env["RENPY_EXPORT_TOTAL_BUDGET"] = str(int(timeout * 0.95))
 
     started = time.monotonic()
     timed_out = False
@@ -5450,6 +5630,11 @@ def run_introspection(
         gamedir = runtime_gamedir(config)
         try:
             isolated = isolate_archives(gamedir, holding)
+            # Written AFTER the move and cleared after the restore: a run
+            # killed hard leaves the marker behind, and the next run
+            # restores from it instead of silently continuing without the
+            # extracted copies.
+            write_isolation_marker(isolation_marker, isolated)
             hook = write_hook(gamedir, copy_to=out_dir / "last_hook.rpy")
             cmd = [str(exe), str(launcher), ".", COMMAND_NAME, "--out", str(shard)]
             with open(log_path, "wb") as log_fh:
@@ -5471,6 +5656,11 @@ def run_introspection(
             if hook is not None:
                 remove_hook(hook)
             restore_archives(isolated)
+            if isolation_marker.exists():
+                try:
+                    isolation_marker.unlink()
+                except OSError:
+                    pass
 
     duration = time.monotonic() - started
     counts, meta, errors = read_shard_summary(shard)
@@ -5486,4 +5676,5 @@ def run_introspection(
         timed_out=timed_out,
         returncode=returncode,
         isolated_archives=[str(src) for src, _dst in isolated],
+        recovered_archives=recovered,
     )

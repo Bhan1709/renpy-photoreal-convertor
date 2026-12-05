@@ -657,9 +657,13 @@ def merge_playthrough_states(
     by_tag: dict[str, RuntimeComposite] = {}
     for rec in composites:
         by_tag.setdefault(rec.tag, rec)
-    used_suffixes: dict[str, set[str]] = {}
-    for rec in composites:
-        used_suffixes[rec.name] = {s.suffix for s in rec.states}
+    # Keyed by the RECORD, not the name: two definitions can share a name
+    # (this shard yields two `peXS1` and two `q1cg3` composites), and a
+    # name key let the second overwrite the first's reserved suffixes — the
+    # playthrough states added to it could then collide.
+    used_suffixes: dict[int, set[str]] = {
+        id(rec): {s.suffix for s in rec.states} for rec in composites
+    }
 
     added = 0
     for pt in state_records:
@@ -681,7 +685,7 @@ def merge_playthrough_states(
             )
             composites.append(target)
             by_tag[tag] = target
-            used_suffixes[target.name] = set()
+            used_suffixes[id(target)] = set()
         existing = {s.state.get("fingerprint") for s in target.states}
         if fp in existing:
             continue
@@ -690,7 +694,7 @@ def merge_playthrough_states(
         if not comps:
             continue
         suffix = f"__pt_{fp}"
-        used = used_suffixes.setdefault(target.name, set())
+        used = used_suffixes.setdefault(id(target), set())
         n = 2
         while suffix in used:
             suffix = f"__pt_{fp}_{n}"

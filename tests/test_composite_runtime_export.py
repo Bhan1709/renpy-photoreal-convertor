@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
+from converter.composite.config import DEFAULT_CONFIG_PATH, load_composite_config
 from converter.composite.runtime_export import (
     COMMAND_NAME,
     HOOK_FILENAME,
     HOOK_RPY,
+    ISOLATION_MARKER,
     isolate_archives,
     read_shard_summary,
+    recover_isolated_archives,
     remove_hook,
+    require_python3_runtime,
     restore_archives,
     write_hook,
+    write_isolation_marker,
 )
 
 
@@ -51,6 +59,58 @@ def test_ungrounded_default_check_is_narrow() -> None:
     assert "if _cv in _active_cond_vars:" in HOOK_RPY
     assert "if any(v in combo for v in _other_vars):" in HOOK_RPY
     assert "if obs != repr(_CE_UNKNOWN)" in HOOK_RPY
+
+
+def test_hook_bodies_compile_as_python3() -> None:
+    """The hooks are 5k-line STRINGS: a syntax error surfaces only when the
+    20-minute introspection run fails at game start. Compiling them here
+    catches unbalanced blocks before that. Ren'Py compiles the whole .rpy at
+    startup, so the Python-3 requirement is real for every Ren'Py 7.x (all
+    Python 2.7, 7.6 included) — see require_python3_runtime."""
+    from converter.composite.playthrough import PLAYTHROUGH_HOOK_RPY
+
+    def _python_body(hook: str, placeholder: str = "@@") -> str:
+        # Ren'Py compiles the `init 999 python hide:` block: drop the header
+        # lines, dedent one level, and substitute the host-side placeholders.
+        lines = hook.replace(placeholder, "('sub','stituted')").split("\n")
+        start = next(i for i, line in enumerate(lines) if line and line[0] in " \t")
+        return "\n".join(
+            line.removeprefix("    ") for line in lines[start:]
+        )
+
+    compile(_python_body(HOOK_RPY), "export_hook", "exec")
+    compile(
+        _python_body(PLAYTHROUGH_HOOK_RPY, "@@GUI_SCREEN_NAMES@@"),
+        "playthrough_hook",
+        "exec",
+    )
+
+
+def test_python3_floor_refuses_a_renpy7_runtime() -> None:
+    """Every Ren'Py 7.x runs Python 2.7 (7.6 included), so it cannot compile
+    the hook. The check must say so before the run, not from a game-side
+    SyntaxError."""
+    cfg = load_composite_config(DEFAULT_CONFIG_PATH)
+    floor = require_python3_runtime(cfg)  # this repo stages a Ren'Py 8.3.2 game
+    assert "8" in floor or "interpreter" in floor
+
+    py7 = replace(
+        cfg,
+        runtime_version="7.6.3",
+        runtime_executable=cfg.runtime_executable,
+    )
+    with pytest.raises(ValueError, match="Python 2"):
+        require_python3_runtime(py7)
+
+    # No version string: the interpreter layout is the second signal. A
+    # Ren'Py 8 SDK bundles Python at lib/py3-<platform>/python.exe.
+    py7_path = replace(
+        cfg,
+        runtime_version="",
+        runtime_executable=Path("game/lib/windows-x86_64/python.exe"),
+    )
+    with pytest.raises(ValueError, match="py3"):
+        require_python3_runtime(py7_path)
 
 
 def test_carried_seed_uses_action_label_not_target() -> None:
@@ -178,6 +238,51 @@ def test_isolate_archives_skips_missing_dir(tmp_path: Path) -> None:
     holding = tmp_path / "holding"
     holding.mkdir()
     assert isolate_archives(game, holding) == []
+
+
+def test_isolation_marker_recovers_after_a_hard_kill(tmp_path: Path) -> None:
+    """A SIGKILL skips every finally: the extracted archive copies stay
+    parked outside game/ with nothing telling the next run where they went.
+    The marker lives in the report dir so it survives, and the next run
+    restores from it."""
+    game = tmp_path / "game"
+    game.mkdir()
+    (game / "archive.rpa").write_bytes(b"")
+    extracted = game / "archive"
+    extracted.mkdir()
+    (extracted / "social.rpyc").write_bytes(b"")
+    holding = tmp_path / "report" / "holding"
+    holding.mkdir(parents=True)
+    marker = tmp_path / "report" / ISOLATION_MARKER
+
+    moved = isolate_archives(game, holding)
+    write_isolation_marker(marker, moved)
+    assert marker.exists()
+    assert not extracted.exists()
+
+    # The next run recovers BEFORE isolating: the copies are back where the
+    # game expects them, and a normal isolation cycle works again.
+    assert recover_isolated_archives(marker) == [str(extracted)]
+    assert (extracted / "social.rpyc").exists()
+    assert not marker.exists()
+    moved2 = isolate_archives(game, tmp_path / "holding2")
+    assert [(src, dst.relative_to(tmp_path / "holding2")) for src, dst in moved2] == [
+        (extracted, Path("archive"))
+    ]
+    restore_archives(moved2)
+    assert (extracted / "social.rpyc").exists()
+
+
+def test_isolation_marker_survives_a_truncated_write(tmp_path: Path) -> None:
+    """A marker written mid-crash must not wedge every later run."""
+    marker = tmp_path / ISOLATION_MARKER
+    marker.write_text('{"isolated": [{"from": ', encoding="utf-8")
+    assert recover_isolated_archives(marker) == []
+    assert marker.exists(), "a truncated marker is left for inspection"
+
+
+def test_isolation_marker_absent_is_a_no_op(tmp_path: Path) -> None:
+    assert recover_isolated_archives(tmp_path / ISOLATION_MARKER) == []
 
 
 def test_read_shard_summary(tmp_path: Path) -> None:

@@ -898,3 +898,32 @@ summary except as generic per-state skips.
   excludes `SetScreenVariable`/`SetLocalVariable`/`SetDict`/`Function`;
   playthrough states bypass the strip; the static fallback classifies with
   less evidence (recorded as `gui_evidence`).
+
+## 27. Phase 19 — engine floor, hook compile gate, crash recovery
+
+Status (Dec 2026): implemented; measured in §22 of the analysis report.
+
+- **Floor = Ren'Py 8.x.** The hooks are Python 3 (f-strings, PEP 526) and
+  every Ren'Py 7.x runs Python 2.7 — renpy.org on 7.6: "a feature release
+  that retains support for Python 2.7". `require_python3_runtime` checks
+  `runtime_version` and the interpreter layout (`lib/py3-<platform>`) and
+  raises with the explanation; both runners call it. The package README
+  states the floor.
+- **Compile gate**: both hook bodies are compiled as Python 3 in the test
+  suite (the playthrough body needs its placeholder substituted). A hook
+  syntax error now fails in a second instead of after a full run.
+- **Crash recovery for archive isolation**: the isolation writes
+  `archives-isolated.json` into the REPORT dir (never the temporary holding
+  dir) and the next run restores from it before isolating, so a hard-killed
+  run cannot leave the game silently missing its extracted copies. A
+  truncated marker is left in place and reported, not wedged.
+- **Shared deadline**: `RENPY_EXPORT_TOTAL_BUDGET` (0.95 of the introspect
+  timeout) bounds all three phases — each runs until
+  `min(own cap, shared end)`. The per-phase caps (0.30 walk / 0.40 screens /
+  0.74 state resolution) overlap the parent timeout by design history, and
+  a slow walk could push the worker past the parent's kill.
+- **Parity gate containment**: the probe saves are redirected out of the
+  live game tree.
+- Carried forward: `runtime_probe.py` (second bootstrap, opt-in path),
+  static-pipeline classification parity (labelled in its manifest), and a
+  py2 hook port (out of scope now that the floor is explicit).

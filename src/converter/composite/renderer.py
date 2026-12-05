@@ -244,6 +244,17 @@ def _ensure_rgba_vips(img):
 
 
 def _render_vips(layers: list[tuple[Path, tuple[int, int], float | None, float | None]], out_path: Path) -> RenderResult:
+    """Composite the layers onto a content bounding box.
+
+    SIZING CONTRACT: the canvas spans (0, 0) of GAME SPACE to the union of
+    the placed layers — not the game resolution. Component x/y are
+    game-space coordinates, so pasting the output at (0, 0) reproduces the
+    engine's placement; measured on this shard, no component carries a
+    negative x/y, so the origin never shifts. Downstream consumers that
+    need the frame size can read the state's component extents from the
+    manifest. The parity gate (engine render vs composite, alpha_rms 1.00)
+    validates the sizing end to end.
+    """
     assert pyvips is not None
     imgs = []
     for p, (x, y), xa, ya in layers:

@@ -1,4 +1,10 @@
-"""GUI/UI classification for composite generation (Ren'Py 7.x and 8.x).
+"""GUI/UI classification for composite generation.
+
+The NAME and DEFINITION signals here are version-general: they describe
+Ren'Py's own conventions rather than a version table, so they read 7.x and
+8.x game data alike.  (The runtime pipeline that FEEDS this classifier is
+Python 3 and therefore requires a Ren'Py 8.x engine — see the floor
+statement in :mod:`converter.composite.runtime_export`.)
 
 There is no single runtime flag that says "this screen is GUI".  Ren'Py
 ships engine screens under ``renpy/common``, the project template defines
@@ -68,10 +74,24 @@ GUI_FILTER_MODES: tuple[str, ...] = ("off", "engine", "standard", "assets", "all
 STORY_ACTIONS: frozenset[str] = frozenset({"Jump", "Call", "Start"})
 
 #: Widget actions that change what the player sees without advancing the
-#: story (the photo-UI cycles).  A screen carrying these is still
-#: gameplay: dropping it would remove states the player can reach.
+#: story (the photo-UI cycles, custom HUDs driven by screen-local state).
+#: A screen carrying these is still gameplay: dropping it would remove
+#: states the player can reach.  Deliberately ABSENT: ``Show``/``Hide``
+#: (navigation, like the menu-closing ``Return``) and ``Function`` is
+#: INCLUDED conservatively — it can be anything, and filtering is a drop,
+#: so an unknown action protects the screen.
 RENDER_ACTIONS: frozenset[str] = frozenset(
-    {"SetVariable", "ToggleVariable", "SetField"}
+    {
+        "SetVariable",
+        "ToggleVariable",
+        "SetField",
+        "ToggleField",
+        "SetDict",
+        "SetScreenVariable",
+        "ToggleScreenVariable",
+        "SetLocalVariable",
+        "Function",
+    }
 )
 
 #: Canonical GUI screen names from the Ren'Py 7.x/8.x template.  Engine
@@ -303,7 +323,17 @@ def classify_composite(
 
 
 def should_filter(verdict: GuiVerdict, mode: str, *, kind: str) -> bool:
-    """Apply an opt-in filter mode to a classification."""
+    """Apply an opt-in filter mode to a classification.
+
+    ``unknown`` is never filtered in any mode: a composite whose components
+    did not resolve has no evidence it is GUI art, and the pipeline renders
+    rather than drops when the evidence is absent.
+
+    ``kind`` (``screen`` vs ``layeredimage``/``displayable``) is part of the
+    signature for policy symmetry with :func:`classify_composite`; the
+    current policy keys on the CATEGORY, which already separates screens
+    from images, so it is intentionally unread here.
+    """
     mode = str(mode or "off").strip().lower()
     if mode not in GUI_FILTER_MODES:
         raise ValueError(

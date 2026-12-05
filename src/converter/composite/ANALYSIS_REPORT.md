@@ -1196,3 +1196,80 @@ with less evidence (now recorded as `gui_evidence` in its manifest); the
 run summary counts composites by list, so the two duplicated names in this
 shard (`peXS1`, `q1cg3`) make "across N composites" exceed the distinct
 count by two.
+
+## 22. Round 19 — generality, engine floor and robustness (review-driven)
+
+A second external review covered the whole package. Its two S1 findings and
+four of its S2 findings were already fixed in rounds 16-18 (it read a
+pre-#81 snapshot); this round takes the remaining ones. Two of its claims
+were corrected by measurement:
+
+- **The engine floor is Ren'Py 8.x, not 7.6+.** The review's version table
+  said "7.6+ (Py3)"; renpy.org: *"Ren'Py 7.6 is a feature release that
+  retains support for Python 2.7"*. Python 3 arrived with 8.0, so the
+  Python-3 hook means NO 7.x engine can run the pipeline — stricter than
+  the review stated. `require_python3_runtime` now fails fast with that
+  explanation (`runtime_version` < 8, or an interpreter path without the
+  Ren'Py 8 `lib/py3-` marker), and the package README states the floor.
+- **The dedupe is already manifest-visible.** 1,147 states carry
+  `duplicate_of`; the review's "record duplicate_of per state instead of
+  only rewriting output_path" was already implemented. The output_path
+  rewrite contract is now documented at the dedupe site.
+
+Also corrected by measurement: `build_file_index` already filters to image
+extensions; the `part_of` cascade from a filtered owner has zero impact
+here (the two cascaded parts are themselves pure-GUI `assets`); no
+component carries a negative x/y, so content-box canvases always start at
+game (0,0); and the two screens the review could have cited for the
+`action_classes` snapshot gap (`bgDesk`, `monsterTarget10`) actually got
+their actions from a CO-VISIBLE screen's click pool, not from their own
+widgets — their own snapshot is correctly empty.
+
+Implemented:
+
+- **Engine floor**: `require_python3_runtime` (version + interpreter
+  layout), called by both the introspection and the playthrough runners;
+  floor documented in the package README and the module docstrings.
+- **Hook compile test**: both 5k-line hook bodies are compiled as Python 3
+  in CI (the playthrough body needs its `@@GUI_SCREEN_NAMES@@` placeholder
+  substituted first). A syntax error now fails in a second, not after a
+  20-minute run.
+- **`SLUse` traversal**: `use some_screen` statements descend into the used
+  screen's AST with the parent's attribution and a cycle guard. This game's
+  used children are all template screens, so no classification changed —
+  the fix is for the general case the review described.
+- **`RENDER_ACTIONS` extended** to the screen-state actions
+  (`SetScreenVariable`, `ToggleScreenVariable`, `SetLocalVariable`,
+  `SetDict`, `ToggleField`) and, conservatively, `Function`. `Show`/`Hide`
+  stay OUT (navigation, like the menu-closing `Return`). No filter verdict
+  changed on this shard (its screens carry none of the added actions).
+- **Archive-isolation crash marker**: the isolation writes
+  `archives-isolated.json` into the report dir and the next run recovers
+  from it before isolating, so a hard-killed run can no longer leave the
+  game silently missing its extracted copies.
+- **Shared deadline**: the three phase budgets (0.30/0.40/0.74 of the
+  introspect timeout — 1.44×, which is how a slow walk starved the screen
+  phase) now run until `min(own cap, shared end)`, with the shared end at
+  0.95 of the timeout.
+- **`used_suffixes` keyed by record**, not name: this shard yields two
+  `peXS1` and two `q1cg3` composites, so the name key lost the first
+  record's reserved suffixes.
+- **`validate_parity`** redirects the engine's saves out of the live game
+  tree and takes the workdir from a module-level constant; the parity
+  comparison no longer risks the live game's save data.
+- **Hygiene**: the dedupe `output_path`/`duplicate_of` contract documented;
+  the canvas sizing contract documented (content box, origin at game
+  (0,0), validated by the parity gate); `unknown` documented as always
+  rendered; `kind` documented as intentionally unread;
+  `manifest.write_json` uses a plain import; `config.PROJECT_ROOT` carries
+  its src-layout assumption in a comment; the definition index warns when
+  it is empty (a game staged without decompile); the playthrough records
+  `candidates_truncated` when its 24-action clamp fires.
+
+Full run: 7,216 states across 417 composites, 0 render errors, parity
+**18/18**, 129 tests, ruff and mypy clean.
+
+Deliberately not taken: `runtime_probe.py` (a second, engine-uninitialised
+bootstrap feeding an opt-in static path — fix-or-delete is a separate
+decision), the static pipeline's classification parity (now labelled
+`gui_evidence: static`), and a py2 port of the hooks (the floor is 8.x).

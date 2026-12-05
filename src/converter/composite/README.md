@@ -4,6 +4,16 @@ Downstream stage for `src/converter/decompile`. It reads the decompile-generated
 `src/converter/config.json`, parses staged Ren'Py scripts, and produces
 composite/sprite outputs plus JSON manifests for downstream work.
 
+## Engine requirement
+
+**Ren'Py 8.x.** The runtime hooks (introspection and playthrough capture) are
+Python 3 — f-strings and PEP 526 annotations — and every Ren'Py 7.x runs
+Python 2.7 (7.6 included), so a 7.x engine cannot compile them.
+`require_python3_runtime` checks `runtime_version` / the interpreter layout
+before the run and fails with that explanation. The name/definition
+classification in `gui_filter.py` is version-general and reads 7.x data
+alike, but the pipeline that feeds it is not.
+
 ## What it handles
 
 - **LayeredImage**: parsed into attributes/groups/conditions/components; renders a

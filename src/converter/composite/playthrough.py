@@ -27,6 +27,7 @@ from .runtime_export import (
     _log_tail,
     isolate_archives,
     remove_hook,
+    require_python3_runtime,
     restore_archives,
     runtime_gamedir,
 )
@@ -582,6 +583,10 @@ init 999 python hide:
                     "screen": sname,
                     "action_class": (type(act).__name__ if act is not None else "MouseArea"),
                     "candidates": [repr(getattr(w, "action", None))[:70] for w in widgets[:8]],
+                    # _ce_collect_actions clamps at 24: a long menu (character
+                    # creator, gallery) silently loses branches beyond it.
+                    # Recorded so the coverage report can say so.
+                    "candidates_truncated": len(widgets) >= 24,
                 })
                 if act is None:
                     return  # MouseArea/custom handler — stall guard handles it
@@ -730,6 +735,8 @@ def run_playthrough(
     timeout: float = DEFAULT_PLAYTHROUGH_TIMEOUT_S,
 ) -> PlaythroughResult:
     """Run the Mode 2 playthrough capture in a headless Ren'Py worker."""
+    # The playthrough hook is Python 3 too — same floor as the export hook.
+    require_python3_runtime(config)
     exe = config.runtime_executable
     launcher = config.runtime_base / config.launcher_name
     if exe is None or not exe.exists():
