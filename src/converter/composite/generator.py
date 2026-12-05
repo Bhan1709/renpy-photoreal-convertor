@@ -23,7 +23,7 @@ from cli import error, info, kv, loading, progress_bar, rule, success, warning
 
 from . import renderer
 from .config import CompositeConfig, load_composite_config
-from .gui_filter import classify_and_filter
+from .gui_filter import GUI_FILTER_MODES, classify_and_filter
 from .manifest import (
     build_character_manifest,
     build_composite_manifest,
@@ -308,6 +308,11 @@ class CompositeGenerator:
         ``quality``/``effort`` tune the WebP output profile (P1.2: fast
         defaults are Q75/effort 0).
 
+        Raises:
+            ValueError: on an unknown ``gui_filter`` mode — checked BEFORE
+                the runtime pipeline starts (the introspection alone is
+                minutes; failing afterwards wasted the whole run).
+
         ``enumerate_unobserved`` opts into P0.8 items 2+4 (per-group
         singletons + pairwise group sweeps tagged
         "unobserved-constructible"). These combinations are NOT produced by
@@ -317,6 +322,12 @@ class CompositeGenerator:
         ``bench`` renders only the N heaviest sprites with per-stage timing
         (decode/composite+encode per state) instead of a full run.
         """
+        # Validate BEFORE any pipeline stage: an unknown mode used to fail
+        # only at planning time, after the multi-minute introspection.
+        if str(gui_filter or "").strip().lower() not in GUI_FILTER_MODES:
+            raise ValueError(
+                "gui filter mode must be one of: " + ", ".join(GUI_FILTER_MODES)
+            )
         if mode == "both":
             summary = self._run_runtime(
                 output_format=output_format,
@@ -514,6 +525,27 @@ class CompositeGenerator:
                 f"{len(gui_filtered_recs)} "
                 f"({sum(len(c.states) for c in gui_filtered_recs)} states, "
                 f"mode={gui_filter})",
+            )
+        # The components half of the filter: mixed composites lose their
+        # gui/ layers, and composites whose every state was gui/ art have
+        # nothing left to render. Both are decisions, counted here and
+        # recorded per composite — before this, 14 protected screens were
+        # stripped to empty files and showed up only as per-state skips.
+        _gui_stripped_recs = [
+            c for c in composites if c.metadata.get("gui_components_stripped")
+        ]
+        if _gui_stripped_recs:
+            kv(
+                "GUI components stripped",
+                f"{sum(c.metadata.get('gui_components_stripped', 0) for c in _gui_stripped_recs)} "
+                f"components across {len(_gui_stripped_recs)} composites",
+            )
+        _gui_emptied_recs = [c for c in composites if c.metadata.get("gui_emptied")]
+        if _gui_emptied_recs:
+            kv(
+                "GUI-emptied composites (not renderable)",
+                f"{len(_gui_emptied_recs)} "
+                f"({sum(len(c.metadata.get('gui_states_emptied') or []) for c in _gui_emptied_recs)} states)",
             )
 
         # Per-sprite tasks: decode each unique layer ONCE, then composite every
@@ -798,11 +830,25 @@ class CompositeGenerator:
 
         # Non-renderable defs (every condition false under game defaults —
         # the runtime truth is that nothing shows) stay in the manifest as
-        # skipped rather than vanishing.
+        # skipped rather than vanishing.  A composite emptied by the gui
+        # component strip gets its own reason: "no visible layers" would
+        # hide the decision that removed the layers.
         for rec in composites:
             if rec.metadata.get("renderable") or rec.metadata.get("gui_filtered"):
                 continue
             skipped += 1
+            if rec.metadata.get("gui_emptied"):
+                _skip_error = (
+                    "every component is a gui/ asset: stripped by the "
+                    "components half of the gui filter "
+                    f"(mode={rec.metadata.get('gui', {}).get('mode')}, "
+                    f"{rec.metadata.get('gui_components_stripped', 0)} components)"
+                )
+            else:
+                _skip_error = (
+                    "default state resolves to no visible layers "
+                    "(all conditions false under game defaults)"
+                )
             records.append(
                 {
                     "name": rec.name,
@@ -817,10 +863,7 @@ class CompositeGenerator:
                             "suffix": "__base",
                             "state": {"kind": rec.kind, "coverage": "runtime-resolved"},
                             "status": "skipped",
-                            "error": (
-                                "default state resolves to no visible layers "
-                                "(all conditions false under game defaults)"
-                            ),
+                            "error": _skip_error,
                             "output_path": None,
                             "rendered_components": [],
                         }
@@ -1435,7 +1478,12 @@ class CompositeGenerator:
                 action_classes=(),
                 mode=gui_filter,
             )
-            rec.metadata["gui"] = verdict.as_dict()
+            # The static fallback has no action evidence, no config-declared
+            # screen names and no component stripping: the same --gui-filter
+            # classifies LESS here than in the runtime pipeline. Recorded so
+            # a reader of the manifest knows why the two disagree.
+            rec.metadata["gui"] = dict(verdict.as_dict(), mode=gui_filter)
+            rec.metadata["gui_evidence"] = "static (no action_classes, no config screen names)"
             if verdict.filtered:
                 rec.metadata["gui_filtered"] = True
                 rec.status = "filtered"

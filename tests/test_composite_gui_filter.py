@@ -79,6 +79,26 @@ def test_standard_gui_screen_names_cover_numbered_variants() -> None:
     assert not is_standard_gui_screen("")
 
 
+def test_standard_gui_screen_variants_do_not_swallow_game_screens() -> None:
+    """A permissive ``_\\w+`` suffix matched any game screen whose name
+    merely began with a canonical one — ``save_room``, ``load_game`` and
+    ``help_custom`` would all have been dropped in standard mode."""
+    for name in (
+        "save_room",
+        "history_log",
+        "input_data",
+        "help_custom",
+        "load_game",
+        "main_menu_custom",
+        "navigation_root",
+    ):
+        assert not is_standard_gui_screen(name), name
+    # Ren'Py's real variant conventions still classify.
+    assert is_standard_gui_screen("navigation2")
+    assert is_standard_gui_screen("quick_menu2")
+    assert is_standard_gui_screen("save_screen")
+
+
 def test_is_gui_asset_accepts_ui_roots_only() -> None:
     assert is_gui_asset("gui/frame.png")
     assert is_gui_asset("images/ui/arrow.png")
@@ -156,6 +176,50 @@ def test_assets_mode_never_drops_a_story_driving_screen() -> None:
     )
     assert verdict.category == "gameplay"
     assert not should_filter(verdict, "all", kind="screen")
+
+
+def test_assets_mode_never_drops_a_render_action_screen() -> None:
+    """The photo-UI screens carry no Jump at all — only SetVariable widgets
+    that change what the player sees. They are gameplay."""
+    verdict = classify_composite(
+        name="sexUI",
+        kind="screen",
+        sources=["gui/sexui.png"],
+        action_classes=["SetVariable"],
+    )
+    assert verdict.category == "assets"
+    assert not should_filter(verdict, "assets", kind="screen")
+    assert not should_filter(verdict, "all", kind="screen")
+
+
+def test_all_mode_is_an_alias_of_assets() -> None:
+    """The documented screens-vs-images split is not implemented: `all`
+    must behave exactly like `assets` for every category, or the docs lie."""
+    cases = [
+        classify_composite(name="say", kind="screen"),
+        classify_composite(
+            name="console", kind="screen", defined_at={"file": "renpy/common/_console.rpy"}
+        ),
+        classify_composite(name="hud", kind="screen", sources=["gui/hud.png"]),
+        classify_composite(
+            name="ha", kind="layeredimage", sources=["chars/ha/body.png"]
+        ),
+        classify_composite(
+            name="mix", kind="screen", sources=["gui/a.png", "chars/ha/body.png"]
+        ),
+    ]
+    for verdict in cases:
+        for mode in ("assets", "all"):
+            assert should_filter(verdict, mode, kind="screen") == should_filter(
+                verdict, "assets", kind="screen"
+            )
+
+
+def test_uppercase_mode_behaves_like_lowercase() -> None:
+    """`should_filter` lowercases; the stripping step must agree, or a
+    programmatic 'ASSETS' filters a composite but never strips it."""
+    verdict = classify_composite(name="hud", kind="screen", sources=["gui/hud.png"])
+    assert should_filter(verdict, "ASSETS", kind="screen")
 
 
 def test_filter_modes_are_additive() -> None:
@@ -282,3 +346,211 @@ def test_every_documented_mode_is_accepted() -> None:
     verdict = classify_composite(name="ha", kind="layeredimage", sources=["chars/ha/body.png"])
     for mode in GUI_FILTER_MODES:
         assert should_filter(verdict, mode, kind="layeredimage") is False
+
+
+def test_plan_composites_strips_gui_layers_from_mixed_composites(
+    tmp_path: Path,
+) -> None:
+    """A mixed composite keeps its states but loses the gui/ layers: the
+    game draws those from the unconverted originals."""
+    shard = load_shard(
+        _write_shard(
+            tmp_path / "s.ndjson",
+            [
+                {"type": "meta", "renpy_version": "8.3.2"},
+                _screen_def(
+                    "mixed",
+                    sources=("gui/hud.png", "chars/ha/body.png"),
+                ),
+            ],
+        )
+    )
+    composites, _ = plan_composites(shard, gui_filter="assets")
+    rec = composites[0]
+    assert rec.metadata["gui"]["category"] == "mixed"
+    assert rec.metadata["renderable"] is True
+    assert not rec.metadata.get("gui_emptied")
+    assert rec.metadata["gui_components_stripped"] == 1
+    assert len(rec.states) == 1
+    assert [c.source for c in rec.states[0].components] == ["chars/ha/body.png"]
+    # The per-state evidence: the count and the component_count were
+    # derived pre-strip and must not lie afterwards.
+    assert rec.states[0].state["gui_components_stripped"] == 1
+    assert rec.states[0].state["component_count"] == 1
+
+
+def test_plan_composites_never_silently_empties_a_protected_screen(
+    tmp_path: Path,
+) -> None:
+    """A screen whose every component is gui/ art and whose widget actions
+    advance the story is classified gameplay — the guard protects it — and
+    then stripping removed every layer anyway: 14 such screens rendered as
+    empty files. The composite is now a named non-renderable decision."""
+    shard = load_shard(
+        _write_shard(
+            tmp_path / "s.ndjson",
+            [
+                {"type": "meta", "renpy_version": "8.3.2"},
+                _screen_def(
+                    "journal",
+                    sources=("gui/journal.png",),
+                    action_classes=("Jump", "SetVariable"),
+                ),
+            ],
+        )
+    )
+    composites, _ = plan_composites(shard, gui_filter="assets")
+    rec = composites[0]
+    assert rec.metadata["gui"]["category"] == "gameplay"
+    assert rec.metadata["gui_emptied"] is True
+    assert rec.metadata["renderable"] is False
+    assert not rec.metadata.get("gui_filtered")
+    assert rec.metadata["gui_components_stripped"] == 1
+    emptied = rec.metadata["gui_states_emptied"]
+    assert len(emptied) == 1
+    assert emptied[0]["components"] == 1
+    assert rec.states == []
+
+
+def test_plan_composites_drops_only_the_emptied_states(tmp_path: Path) -> None:
+    """One all-gui state among mixed states must not cost the composite:
+    the emptied state goes, the rest keep rendering."""
+    shard = load_shard(
+        _write_shard(
+            tmp_path / "s.ndjson",
+            [
+                {"type": "meta", "renpy_version": "8.3.2"},
+                {
+                    "type": "image_def",
+                    "name": "wardrobe",
+                    "tag": "wardrobe",
+                    "kind": "screen",
+                    "files": [],
+                    "components": [],
+                    "defined_at": {"file": "game/screens.rpy", "line": 1},
+                    "action_classes": ["Jump", "SetVariable"],
+                    "states": [
+                        {
+                            "attrs": [],
+                            "components": [
+                                {"source": "gui/wardrobe.png", "kind": "file", "zorder": 0}
+                            ],
+                        },
+                        {
+                            "attrs": ["open"],
+                            "components": [
+                                {"source": "gui/wardrobe.png", "kind": "file", "zorder": 0},
+                                {"source": "chars/ha/body.png", "kind": "file", "zorder": 1},
+                            ],
+                        },
+                    ],
+                },
+            ],
+        )
+    )
+    composites, _ = plan_composites(shard, gui_filter="assets")
+    rec = composites[0]
+    assert rec.metadata["renderable"] is True
+    assert not rec.metadata.get("gui_emptied")
+    assert rec.metadata["gui_states_emptied"]
+    assert len(rec.states) == 1
+    assert [c.source for c in rec.states[0].components] == ["chars/ha/body.png"]
+
+
+def test_plan_composites_resolves_uses_images_through_the_registry(
+    tmp_path: Path,
+) -> None:
+    """``uses_images`` are image NAMES, not paths: feeding them to the
+    classifier as asset sources could never match a GUI root, it only
+    inflated the asset total and flipped four gameplay screens to mixed."""
+    shard = load_shard(
+        _write_shard(
+            tmp_path / "s.ndjson",
+            [
+                {"type": "meta", "renpy_version": "8.3.2"},
+                _screen_def(
+                    "hudScreen",
+                    sources=("gui/hud.png",),
+                ),
+                _screen_def(
+                    "unknownRef",
+                    sources=("gui/hud.png",),
+                ),
+                {
+                    "type": "image_def",
+                    "name": "combatGhost",
+                    "tag": "combatGhost",
+                    "kind": "displayable",
+                    "files": [],
+                    "components": [],
+                    "states": [
+                        {
+                            "attrs": [],
+                            "components": [
+                                {"source": "chars/ghost/body.png", "kind": "file", "zorder": 0}
+                            ],
+                        }
+                    ],
+                },
+            ],
+        )
+    )
+    # Wire the static references AFTER load: _screen_def has no key for it.
+    records = _iter_shard(tmp_path / "s.ndjson")
+    for rec in records:
+        if rec.get("name") == "hudScreen":
+            rec["uses_images"] = ["combatGhost"]
+        if rec.get("name") == "unknownRef":
+            rec["uses_images"] = ["notInTheRegistry"]
+    (tmp_path / "s.ndjson").write_text(
+        "\n".join(json.dumps(r) for r in records), encoding="utf-8"
+    )
+    shard = load_shard(tmp_path / "s.ndjson")
+    composites, _ = plan_composites(shard, gui_filter="assets")
+    by_name = {c.name: c for c in composites}
+
+    # hudScreen: gui/ hud + the referenced image's gameplay art = mixed,
+    # never filtered. The reference became computable evidence.
+    hud = by_name["hudScreen"]
+    assert hud.metadata["gui"]["category"] == "mixed"
+    assert hud.metadata["gui"]["total_assets"] == 2
+    assert not hud.metadata.get("static_references")
+
+    # A name that resolves to nothing is still recorded — as a reference,
+    # not as an asset that feeds the ratio.
+    unknown = by_name["unknownRef"]
+    assert unknown.metadata["gui"]["category"] == "assets"
+    assert unknown.metadata["static_references"] == ["notInTheRegistry"]
+    assert unknown.metadata["gui"]["total_assets"] == 1
+
+
+def _iter_shard(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line]
+
+
+def test_plan_composites_rejects_an_unknown_mode(tmp_path: Path) -> None:
+    shard = load_shard(
+        _write_shard(
+            tmp_path / "s.ndjson",
+            [
+                {"type": "meta", "renpy_version": "8.3.2"},
+                _screen_def("say"),
+            ],
+        )
+    )
+    with pytest.raises(ValueError, match="gui filter mode"):
+        plan_composites(shard, gui_filter="bogus")
+
+
+def test_plan_composites_records_the_filter_mode(tmp_path: Path) -> None:
+    shard = load_shard(
+        _write_shard(
+            tmp_path / "s.ndjson",
+            [
+                {"type": "meta", "renpy_version": "8.3.2"},
+                _screen_def("say"),
+            ],
+        )
+    )
+    composites, _ = plan_composites(shard, gui_filter="standard")
+    assert composites[0].metadata["gui"]["mode"] == "standard"

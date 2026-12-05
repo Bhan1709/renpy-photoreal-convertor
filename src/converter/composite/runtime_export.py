@@ -5060,6 +5060,15 @@ init 999 python hide:
                     }
                 except Exception:
                     out.error("screen:%s" % _snm, traceback.format_exc())
+                # Re-snapshot AFTER the state resolution: evaluating the
+                # widget tree collects action classes the pre-evaluation
+                # snapshot could not know (a branch the default store never
+                # builds). Two screens — bgDesk, monsterTarget10 — had
+                # grounded actions in their states and an EMPTY snapshot,
+                # so the classifier saw no evidence protecting them.
+                rec["action_classes"] = sorted(
+                    _ce_screen_action_classes.get(_snm) or ()
+                )
                 out.write(rec)
                 if err:
                     out.error("screen:%s" % _snm, err)
