@@ -176,7 +176,10 @@ def test_filter_modes_are_additive() -> None:
     assert should_filter(standard, "standard", kind="screen")
     assert not should_filter(assets, "standard", kind="screen")
     assert should_filter(assets, "assets", kind="screen")
-    assert not should_filter(assets, "assets", kind="layeredimage")
+    # A pure-GUI IMAGE composite is dropped too (the game owner accepted
+    # the DnD battle art under gui/ going with it).
+    assert should_filter(assets, "assets", kind="layeredimage")
+    assert should_filter(assets, "assets", kind="displayable")
     assert should_filter(assets, "all", kind="layeredimage")
     assert not should_filter(gameplay, "all", kind="layeredimage")
 

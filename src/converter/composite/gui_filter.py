@@ -309,16 +309,14 @@ def should_filter(verdict: GuiVerdict, mode: str, *, kind: str) -> bool:
     if mode == "standard":
         return False
     if verdict.category == "assets":
-        # `assets` is the safe screen pass: a screen with any widget action
-        # is gameplay — story actions advance the plot, render actions
-        # (SetVariable/ToggleVariable) change what the player sees — so
-        # neither is dropped even when its pixels are all GUI art.
-        if mode == "assets":
-            return kind == "screen" and not (
-                verdict.story_actions or verdict.render_actions
-            )
-        # `all` also drops standalone GUI image composites.  Still keep a
-        # screen with widget actions: it is a gameplay entry point.
+        # `assets` drops every pure-GUI composite, screens and images: a
+        # screen with any widget action is gameplay (story actions advance
+        # the plot, render actions like SetVariable change what the player
+        # sees), and an image whose every component lives under Ren'Py's
+        # gui/ roots is GUI art by the framework's own convention.  The
+        # game owner accepted that this also drops the DnD battle art this
+        # title stores under gui/ (dndPartyAttack, dndEnemy, dndManticore,
+        # dndAdventureMap).  `all` remains as a compatible alias.
         return not (verdict.story_actions or verdict.render_actions)
     return False
 
