@@ -39,8 +39,13 @@ Filter modes are deliberately opt-in and additive::
     off       classify and annotate only (default; current behaviour)
     engine    drop engine/common composites
     standard  engine + canonical/config-declared GUI screens
-    assets    standard + GUI-only screens without story actions
-    all       assets + GUI-only image composites (aggressive)
+    assets    standard + every pure-GUI composite — screens AND images.  A
+              mixed composite is never dropped, but it loses its gui/ layers
+              (the game draws those from the unconverted originals); a
+              composite whose every state is gui/ art has nothing left and
+              is recorded as a named, non-renderable decision.
+    all       alias of ``assets`` (kept for CLI compatibility; the earlier
+              screens-vs-images split is not implemented)
 
 The host-side helper is pure and testable.  The runtime hook supplies the
 two pieces it cannot know statically: ``gui_screen_names`` (from
@@ -49,6 +54,7 @@ two pieces it cannot know statically: ``gui_screen_names`` (from
 
 from __future__ import annotations
 
+import dataclasses
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -72,8 +78,9 @@ RENDER_ACTIONS: frozenset[str] = frozenset(
 #: screens are normally caught by their ``renpy/common`` definition; this
 #: set is the fallback for projects that copied the template into their own
 #: ``screens.rpy`` (the normal case).
-STANDARD_GUI_SCREENS: tuple[str, ...] = (
-    "about",
+STANDARD_GUI_SCREENS: frozenset[str] = frozenset(
+    (
+        "about",
     "bubble",
     "choice",
     "confirm",
@@ -110,16 +117,20 @@ STANDARD_GUI_SCREENS: tuple[str, ...] = (
     "_main_menu",
     "_performance",
     "_progress",
-    "_trace_screen",
-    "_translation_info",
+        "_trace_screen",
+        "_translation_info",
+    )
 )
 
 #: ``navigation2``/``quick_menu2``/``save_screen`` style variants are used
-#: by real projects; match them without enumerating every suffix.
+#: by real projects; match them without enumerating every suffix.  Ren'Py's
+#: own convention is numeric or a literal ``_screen`` suffix — a permissive
+#: ``_\w+`` would also swallow game screens whose names merely BEGIN with a
+#: canonical one (``save_room``, ``load_game``, ``help_custom``).
 _STANDARD_GUI_RE = re.compile(
     r"^(?:"
     + "|".join(re.escape(n) for n in STANDARD_GUI_SCREENS if not n.startswith("_"))
-    + r")(?:_\w+|\d+)?$"
+    + r")(?:(?:\d+|_screen))?$"
 )
 
 #: Directories that hold Ren'Py's own GUI art.  A component is a GUI asset
@@ -313,10 +324,10 @@ def should_filter(verdict: GuiVerdict, mode: str, *, kind: str) -> bool:
         # screen with any widget action is gameplay (story actions advance
         # the plot, render actions like SetVariable change what the player
         # sees), and an image whose every component lives under Ren'Py's
-        # gui/ roots is GUI art by the framework's own convention.  The
-        # game owner accepted that this also drops the DnD battle art this
-        # title stores under gui/ (dndPartyAttack, dndEnemy, dndManticore,
-        # dndAdventureMap).  `all` remains as a compatible alias.
+        # gui/ roots is GUI art by the framework's own convention.  `all`
+        # is an alias of this mode.  Per-game exceptions (this title's DnD
+        # battle art under gui/, the owner accepted dropping it) belong in
+        # the game's own analysis/config, not in this classifier.
         return not (verdict.story_actions or verdict.render_actions)
     return False
 
@@ -345,13 +356,4 @@ def classify_and_filter(
     filtered = should_filter(verdict, mode, kind=kind)
     if not filtered:
         return verdict
-    return GuiVerdict(
-        category=verdict.category,
-        reason=verdict.reason,
-        filtered=True,
-        total_assets=verdict.total_assets,
-        gui_assets=verdict.gui_assets,
-        story_actions=verdict.story_actions,
-        render_actions=verdict.render_actions,
-        notes=verdict.notes,
-    )
+    return dataclasses.replace(verdict, filtered=True)

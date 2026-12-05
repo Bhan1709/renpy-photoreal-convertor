@@ -862,3 +862,39 @@ defaults. The result was bodies without faces on every photo-album screen.
   a layer the game always shows, so the state is recorded `unresolved` and
   never rendered. Requires at least two sibling sites; a screen with one
   site has no sibling evidence and keeps its default-resolved state.
+
+## 26. Phase 18 — GUI component strip is a named decision (review-driven)
+
+Status (Dec 2026): implemented; measured in §21 of the analysis report.
+
+The components half of the GUI filter strips a composite's `gui/` layers
+because the game draws those from the unconverted originals. It ran
+unconditionally on every non-filtered composite with GUI assets, so a screen
+whose pixels are entirely GUI art — the exact case the gameplay guard
+protects — was stripped to nothing: 14 composites (journal, interactUI,
+wardrobeUI, the minigames, ...) rendered as empty files, invisible in the
+summary except as generic per-state skips.
+
+- A state that would lose every component is dropped and counted
+  (`gui_states_emptied`); the composite that loses ALL its states becomes
+  non-renderable with `gui_emptied` and a strip-specific reason in its
+  manifest record. Stripping and emptying are separate counters, and the
+  run output reports both.
+- `RuntimeComposite.states` is rebound to the post-strip list (the strip
+  used to rebind a local, so summaries and render tasks kept the emptied
+  states), and `component_count` is refreshed per state.
+- `uses_images` are image names; they are resolved through the registry to
+  component paths before classification. Unresolvable names are recorded as
+  `static_references` and never feed the asset ratio.
+- `_STANDARD_GUI_RE` matches Ren'Py's real variant convention (numeric or
+  `_screen`); the permissive `_\w+` classified any screen whose name began
+  with a canonical one.
+- `action_classes` is re-snapshotted after the widget tree is evaluated, so
+  classes discovered only at evaluation time protect the screen.
+- The mode is normalized once in `plan_composites` and validated in
+  `generator.run` before the introspection; it is stamped into every `gui`
+  verdict so composites.json is self-describing.
+- Known gaps carried forward: no `SLUse` traversal; `RENDER_ACTIONS`
+  excludes `SetScreenVariable`/`SetLocalVariable`/`SetDict`/`Function`;
+  playthrough states bypass the strip; the static fallback classifies with
+  less evidence (recorded as `gui_evidence`).

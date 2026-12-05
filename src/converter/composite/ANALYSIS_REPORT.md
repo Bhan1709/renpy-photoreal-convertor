@@ -1126,3 +1126,73 @@ Full run (`--clean --mode both --gui-filter assets`):
 | parity gate | **18/18 PASS** (alpha_rms 1.00) |
 | timings | introspect 308.0 s + render 213.2 s; **532.3 s total** |
 | flagged states | the three body/face-less album outputs are gone; the album renders 19 complete `ghXS1` states (body + brow + head + eyes [+ cock/panel]) |
+
+## 21. Round 18 — GUI policy hardening (review-driven)
+
+An external review of the GUI filter's policy layer found the component
+strip defeating the gameplay guard. Verified against the shard, the numbers
+were slightly worse than reported:
+
+| Review claim | Measured |
+|---|---|
+| 12 screens fully emptied by stripping | **14** (also `edgeScroll`, `dndPartyIdle`) |
+| 28 emptied states | **33** |
+| 20 composites stripped | **19**, 133 components |
+| 4 gameplay→mixed flips from `uses_images` | exactly those 4 (`combatScreen`, `interactUI`, `miningMinigame`, `nailingMinigame`) |
+
+`journal` is the clearest case: category `gameplay` (Jump + SetVariable),
+12 components stripped, `renderable: true`, 4 states each rendering an
+empty file. The guard classified correctly; stripping then neutralized it.
+
+Fixes, each verified on the shard:
+
+- **Stripping never empties a state.** A state that would lose every
+  component is dropped and counted (`gui_states_emptied`); a composite left
+  without any state becomes a non-renderable record carrying the stripping
+  reason (`gui_emptied`), so the 12 fully-GUI screens are now named
+  decisions instead of empty files — and they no longer inflate
+  "Renderable composites" (429 → 417).
+- **`rec.states` is rebound.** The strip previously reassigned a local, so
+  the record kept rendering the emptied states; the per-tag summary and the
+  render tasks now see the post-strip list, and `component_count` is
+  refreshed (the fingerprint stays the state's identity — it keys playthrough
+  dedupe).
+- **`uses_images` are resolved through the registry.** They are image NAMES,
+  never paths, so feeding them to the classifier could never match a GUI
+  root; it only inflated `total_assets` (interactUI 2 → 32) and broke the
+  all-GUI test. Resolving them makes the reference computable: three of the
+  four flips revert to `gameplay`, `interactUI` is legitimately `mixed` on
+  real evidence (54 resolved paths). Names that resolve to nothing are
+  recorded as `static_references` and never feed the ratio.
+- **`_STANDARD_GUI_RE` tightened** to Ren'Py's actual variant convention
+  (numeric or `_screen`). The permissive `_\w+` classified `save_room`,
+  `load_game`, `help_custom` and friends as canonical screens — none exist
+  in this title, so the fix is portability, not a behavior change here.
+- **`action_classes` re-snapshotted after widget evaluation.** Two screens
+  (`bgDesk`, `monsterTarget10`) had grounded actions in their states and an
+  empty snapshot, so the classifier saw no evidence protecting them.
+- **Reporting:** the strip and the emptied composites are counted in the run
+  output; the non-renderable record says why ("every component is a gui/
+  asset: stripped by the components half of the gui filter (mode=assets,
+  N components)"); the filter mode is stamped into every `gui` verdict.
+- **Hygiene:** the mode is normalized once in `plan_composites` (a
+  programmatic `ASSETS` used to filter without stripping) and validated in
+  `generator.run` before the multi-minute introspection; `all` is documented
+  as the alias it is (the module docstring and CLI help still described a
+  removed screens-vs-images split); `STANDARD_GUI_SCREENS` is a frozenset;
+  `classify_and_filter` uses `dataclasses.replace`.
+
+Full run (`--clean --mode both --gui-filter assets`): 7,216 states across
+417 composites, 0 render errors, 90 filtered composites / 116 states,
+132 components stripped across 19 composites, 12 composites emptied,
+parity **18/18**, 122 tests.
+
+Known remaining gaps, deliberately not taken in this round: `use`d
+sub-screen actions are not scanned (no `SLUse` traversal); `RENDER_ACTIONS`
+does not cover `SetScreenVariable`/`SetLocalVariable`/`SetDict`/`Function`
+(`Function` occurs once in this shard); playthrough states are merged after
+the strip, so they keep their gui/ layers; the static fallback classifies
+with less evidence (now recorded as `gui_evidence` in its manifest); the
+run summary counts composites by list, so the two duplicated names in this
+shard (`peXS1`, `q1cg3`) make "across N composites" exceed the distinct
+count by two.

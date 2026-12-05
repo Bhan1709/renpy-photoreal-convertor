@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .gui_filter import classify_and_filter, is_gui_asset
+from .gui_filter import GUI_FILTER_MODES, classify_and_filter, is_gui_asset
 from .models import ComponentRef
 
 RENDERABLE_KINDS = ("file", "image")
@@ -716,6 +716,31 @@ def merge_playthrough_states(
     return added
 
 
+def _static_asset_sources(
+    image_def: dict[str, Any], registry_sources: dict[str, list[str]]
+) -> tuple[list[str], list[str]]:
+    """Resolve a definition's ``uses_images`` to actual component paths.
+
+    ``uses_images`` are IMAGE NAMES (``combatGhost``, ``navButL``), never
+    paths, so feeding them to the classifier as asset sources could never
+    match a GUI root — it only inflated the asset total and, by breaking
+    the all-components-are-GUI test, flipped four gameplay screens to
+    ``mixed``.  Resolving each name through the registry yields the paths
+    the classifier can actually judge.  Names that resolve to nothing are
+    returned separately: they are still evidence the screen references
+    something, but they must not feed the asset ratio.
+    """
+    resolved: list[str] = []
+    unresolved: list[str] = []
+    for name in image_def.get("uses_images") or []:
+        sources = registry_sources.get(str(name))
+        if sources:
+            resolved.extend(sources)
+        else:
+            unresolved.append(str(name))
+    return resolved, unresolved
+
+
 def plan_composites(
     shard: ShardData,
     gui_filter: str = "off",
@@ -731,12 +756,36 @@ def plan_composites(
     Returns the composites and, separately, per-tag composite summaries for
     the character manifest.
     """
+    gui_filter = str(gui_filter or "off").strip().lower()
+    if gui_filter not in GUI_FILTER_MODES:
+        raise ValueError(
+            "gui filter mode must be one of: " + ", ".join(GUI_FILTER_MODES)
+        )
     usages_by_name = map_usages(shard.image_defs, shard.usages)
     tags = character_by_tag(shard.characters)
     gui_screen_names = tuple(shard.meta.get("gui_screen_names") or ())
+    # Image name -> that image's own component paths: what lets a screen's
+    # STATIC references be judged as assets instead of dead names.
+    registry_sources: dict[str, list[str]] = {}
+    for image_def in shard.image_defs:
+        name = str(image_def.get("name", ""))
+        if not name:
+            continue
+        sources = [
+            str(c.get("source"))
+            for c in image_def.get("components") or []
+            if isinstance(c, dict) and c.get("source")
+        ]
+        sources.extend(str(f) for f in image_def.get("files") or [])
+        for st in image_def.get("states") or []:
+            for c in st.get("components") or []:
+                if isinstance(c, dict) and c.get("source"):
+                    sources.append(str(c.get("source")))
+        registry_sources[name] = sources
 
     def _classify(image_def: dict[str, Any], sources: list[str]) -> Any:
         defined_at = image_def.get("defined_at")
+        static, _unresolved = _static_asset_sources(image_def, registry_sources)
         return classify_and_filter(
             name=str(image_def.get("name", "")),
             kind=str(image_def.get("kind", "displayable")),
@@ -744,7 +793,7 @@ def plan_composites(
             sources=sources,
             action_classes=image_def.get("action_classes") or (),
             gui_screen_names=gui_screen_names,
-            fallback_sources=image_def.get("uses_images") or (),
+            fallback_sources=static,
             mode=gui_filter,
         )
 
@@ -771,7 +820,7 @@ def plan_composites(
                     components=image_def.get("components", []),
                     metadata={
                         "renderable": False,
-                        "gui": verdict.as_dict(),
+                        "gui": dict(verdict.as_dict(), mode=gui_filter),
                         **({"gui_filtered": True} if verdict.filtered else {}),
                     },
                 )
@@ -795,6 +844,9 @@ def plan_composites(
             if src:
                 sources.append(src)
         verdict = _classify(image_def, sources)
+        _static_resolved, _static_unresolved = _static_asset_sources(
+            image_def, registry_sources
+        )
         rec = RuntimeComposite(
             name=image_def["name"],
             tag=tag,
@@ -807,7 +859,7 @@ def plan_composites(
             components=image_def.get("components", []),
             metadata={
                 "renderable": True,
-                "gui": verdict.as_dict(),
+                "gui": dict(verdict.as_dict(), mode=gui_filter),
                 "groups": image_def.get("groups", {}),
                 "layer_count": len(image_def.get("layers_meta", [])),
                 "registry_files": image_def.get("files", []),
@@ -823,6 +875,11 @@ def plan_composites(
                 ),
             },
         )
+        if _static_unresolved:
+            # Image names that resolve to nothing in the registry are still
+            # references, but they are NOT asset paths: keeping them out of
+            # the asset ratio is what makes the verdict computable.
+            rec.metadata["static_references"] = sorted(set(_static_unresolved))
         if (
             not verdict.filtered
             and verdict.gui_assets
@@ -833,15 +890,56 @@ def plan_composites(
             # gui/-root layers — the game draws those from the unconverted
             # originals, so baking them into the replacement would be
             # wrong. Recorded, never silent.
+            #
+            # A state whose EVERY component is gui/ art has nothing left.
+            # Stripping it would render an empty file; keeping it would
+            # bake the overlay in after all. The state is dropped and
+            # counted, and when that leaves the composite without any
+            # state the composite becomes a non-renderable record with the
+            # stripping reason — the gameplay guard protected journal,
+            # interactUI and friends by category, and stripping then
+            # neutralized them anyway: 14 composites / 33 states rendered
+            # as empty files with no decision recorded anywhere.
             _stripped = 0
+            _emptied: list[dict[str, Any]] = []
+            _kept_states: list[RuntimeState] = []
             for st in states:
                 kept = [c for c in st.components if not is_gui_asset(c.source)]
-                if len(kept) != len(st.components):
-                    _stripped += len(st.components) - len(kept)
-                    st.components = kept
-            if _stripped:
-                states = [st for st in states if st.components]
+                if len(kept) == len(st.components):
+                    _kept_states.append(st)
+                    continue
+                if not kept:
+                    _emptied.append(
+                        {
+                            "suffix": st.suffix,
+                            "state_tag": st.state.get("state_tag"),
+                            "components": len(st.components),
+                        }
+                    )
+                    continue
+                _removed = len(st.components) - len(kept)
+                _stripped += _removed
+                st.components = kept
+                # component_count was derived pre-strip; the fingerprint
+                # stays the state's IDENTITY (it keys playthrough dedupe),
+                # so only the count is refreshed.
+                st.state["component_count"] = len(kept)
+                st.state["gui_components_stripped"] = _removed
+                _kept_states.append(st)
+            if _stripped or _emptied:
+                _stripped += sum(int(e["components"]) for e in _emptied)
                 rec.metadata["gui_components_stripped"] = _stripped
+                if _emptied:
+                    rec.metadata["gui_states_emptied"] = _emptied
+                # The rebind that updates the RECORD, not just this local:
+                # RuntimeComposite.states was built from the pre-strip list,
+                # so summaries and render tasks kept rendering the emptied
+                # states.
+                states = _kept_states
+                rec.states = states
+            if not states:
+                rec.metadata["renderable"] = False
+                rec.metadata["gui_emptied"] = True
         if verdict.filtered:
             # Keep the real states and metadata: the generator writes a
             # "filtered" record so the manifest explains what was skipped.
