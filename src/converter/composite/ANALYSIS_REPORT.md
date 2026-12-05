@@ -3,8 +3,8 @@
 Lives in the repo (survives `--clean`, which wipes `composites/reports/`).
 
 Game:  0.25.0.1 | Ren'Py Ren'Py 8.3.2.24090902 | screen 1920x1080
-AST: 88101 nodes, 2002 labels, 2258 `default` statements | hook v10.6-persistent-guards
-Path-sensitive walk: 331,708 steps, 42,051 sites — no truncation (§15)
+AST: 88101 nodes, 2002 labels, 2258 `default` statements | hook v10.8-grounded-paths
+Latest verification: §18 (5,769 rendered states, 0 errors, parity 18/18).
 
 ## 1. Image Architecture
 
@@ -956,3 +956,173 @@ by ~0.1% between identical runs (42,061 / 42,027 / 42,104 across three runs
 of the same hook, identical 331,708 steps) — a site's recorded provenance
 order can flip, but the emitted state compositions are unaffected (verified
 by multiset comparison). Root cause not chased; noted for the next audit.
+
+## 18. Round 15 — label boundaries, nested parts, and default-grounding
+
+The 15-output review exposed four distinct defects. The first diagnosis of
+the `tod=5` phantom (`call screen` lacking a `Return()` action) was wrong:
+the recorded trail proved the walk crossed a **label boundary**
+(`cabins.rpyc:2657` → the `Label` at 2659 → 2660). Fixes in hook v10.8:
+
+- **Labels do not fall through.** Reaching a `Label` through `node.next`
+  ends the previous label's block. The walk now returns to the caller (or
+  ends the path) instead of entering the next label with the old store.
+  Return-site labels from `call x from _call_*` are unwrapped by
+  `_ce_resume_site` — treating those as boundaries initially ended every
+  called label's continuation and was caught by the full-run comparison.
+  `bgCabins1__v_tod_5.webp` is gone; the other 14 `bgCabins1` states remain.
+- **`default` is not a script-produced branch value.** Defaults were removed
+  from `_ce_assigned_values`: they are initial values, not evidence that a
+  later path can independently enter an earlier stage's branch. The
+  `introStage == 0` replay with a polluted store no longer occurs.
+- **Default-valued dimensions are checked only on positive evidence of a
+  partial stack.** If a site's selected value has no active condition in its
+  whole condition family, and every other dimension in the missing branch is
+  ungrounded, a concrete non-default value observed elsewhere makes that
+  default a guess. The state is recorded `unresolved` with
+  `assumption_evidence`, not rendered. Grounded alternatives, unknown
+  values, and conditions suppressed by another *grounded* dimension do not
+  trigger the rule. Both remaining eyeless `bgIntroModel1` states are now
+  unresolved; the correctly paired Head=2 variants render.
+- **Nested registry images are collected statically from every layer**, not
+  only layers selected by a grounded state. `homeFurniture` and
+  `fireFliesTransform` are now `part_of` `bgHome`/`bgLakeView`, with
+  `renderable: false`; their parents retain `nested_images` provenance.
+  Images that are also shown directly remain standalone.
+- **Quoted literal usages attach.** `show expression "bgSideroomXmas"` is
+  unwrapped by `map_usages`; that composite now has its real show/hide sites
+  instead of `usages: 0`.
+- The expected no-op clear-run probe no longer writes `consumeprobe-skip`
+  error records. Only the three known benign `screen-eval` errors remain.
+
+Full run (`--clean --mode both --gui-filter assets`, hook v10.8):
+
+| Check | Result |
+|---|---|
+| rendered states | **5,769 across 427 composites**; 276 skipped, 0 render errors |
+| shard | 642 image defs, 25,496 usages, **3 benign errors** |
+| GUI filter | 89 composites / 101 states retained in the manifest as filtered |
+| unresolved | 92 recorded, never rendered, with dimensions/provenance |
+| parity gate | **18/18 PASS** (alpha_rms 1.00) |
+| timings | introspect 58.3 s + render 106.8 s; **169.1 s total** |
+| flagged GUI group | `homeLakeFX`, `riverFish1`, `cabins3Squirrel`, `bgRiverRocky`, `riverWiggleFX`, `showerLeaf2`, `cabins3SquirrelTree`, `rainFX` all `gameplay`, all with real show sites |
+
+## 19. Round 16 — click-carried replay states (hook v10.8+)
+
+Two `ghXS1` outputs were reported wrong (a floating demon cock with no body;
+a panel variant missing the body layer). The composite component lists were
+faithful to the walk — the defect was in the walk's **entry store**.
+
+`ghSamReplay` (and 232 other labels in this game) is reachable ONLY through a
+screen button. The walk seeded those labels with a fresh store. But the
+replay label never resets `ghXS1Body` — the engine relies on the value the
+originating scene set (`ghXS1Body = 1` at 8 sites, never reset to 0). The
+fresh seed rendered the replay WITHOUT the body.
+
+Fix: click-only labels are seeded with the store of the screen's show-site —
+what the click actually carries — instead of a fresh default store.
+
+Implementation details that mattered (each measured, not guessed):
+
+- Jump/Call **actions** store the label in `.label`; the AST nodes use
+  `.target`. Reading `.target` collected nothing.
+- The click's own assignments (`SetVariable("journalPhoto", 5.80)`) must
+  travel with the jump — collected AFTER `_ce_action_group` fills `acc`,
+  and WITHOUT a tracked-vars filter (`journalPhoto` is read only by the
+  never-shown `journalPhotoZoom` screen, so it is not tracked).
+- The replay chain is transitive (`interactUI → photoAlbum →
+  journalPhotoView → ghXS1 → ghSamReplay`), so carried seeding iterates to a
+  fixed point: a jumping screen may itself live inside a click-only label,
+  whose sites only appear after that label's carried seeds are walked.
+- Each (screen, target, click-assignment-set) is a distinct seed; a
+  (screen, target) dedupe let the first of ~110 photo buttons win.
+- A carried path keeps its own claim namespace for its whole life. The
+  shared 4-slot per-node cap evicted all but the first four seeds at the very
+  next statement.
+- Click-only labels with no predecessor show-sites keep the fresh-seed
+  fallback (counted in `walk_carried_fallback_labels`).
+
+Full run (`--clean --mode both --gui-filter assets`):
+
+| Check | Result |
+|---|---|
+| rendered states | **6,690 across 427 composites**; 0 render errors |
+| shard | 642 image defs, 26,636 usages, **3 benign errors** |
+| carried seeding | 233 click-only labels; 3,083 carried seeds; 58 fallback labels |
+| walk | 626,276 steps; no step/time budget exceeded |
+| unresolved | 86 recorded, never rendered |
+| parity gate | **18/18 PASS** (alpha_rms 1.00) |
+| timings | introspect 222.7 s + render 194.5 s; **427.3 s total** |
+| flagged `ghXS1` states | both now carry `ghXS1Body_1` + `sam/body.png`, produced at `eventReplays.rpy:6276/6289` |
+
+## 20. Round 17 — carried store diversity (hook v10.9+)
+
+Three more `ghXS1` outputs were reported wrong (a body with no face, a body
+alone, a body with a head but no eyes). All three came from the photo album —
+`journalPhotoView` — and they were the same class of defect as round 16, one
+level up: **the store the album click carries.**
+
+`journalPhotoView` sets only `ghXS1Body = 1` before `show screen ghXS1`.
+The head, brow, eyes and cock come from the store the player had when they
+clicked the photo — the leftovers of the Sam scene that unlocked it. The walk
+seeded the album's show sites with two snapshots, both effectively empty, so
+the photo viewer resolved all of its states from store defaults: a body
+without a face. And the same substitution produced fragments on every other
+photo-album screen (`ghXS2` drew a hand and eyes with no body, `jaPaPinup2`
+drew only its background).
+
+### Measured, not guessed
+
+Instrumenting the site recorder showed the album screen with **447 candidate
+show sites holding 446 distinct stores** — every replay label in this game
+ends at `call screen photoAlbum`, so the album's sites carry each replay's
+leftovers, and three of them held a complete `ghXS1*` set. The site list was
+deduplicated by the screen's RENDERING variables, which kept 2 of those 446
+stores (the empty main-menu gallery one among them). The fix:
+
+- **`screen_carry_sites`** — the same sites, deduplicated by the FULL store,
+  used only by the carried seeding. The screen phase keeps its cheap
+  rendering-variable dedupe, because it does not care which store a click
+  would carry.
+- **Branch-specific projection.** A jumping screen can hold hundreds of
+  distinct stores, and most are irrelevant to ONE click: a photo-5.8 click
+  matters only through the variables the `journalPhoto == 5.80` branch reads.
+  Those are known once the target has been walked — the sites it recorded
+  whose snapshot matches the click's own assignments (value match, not just
+  key match; a key match alone covered the whole album, 579 variables, and
+  spent the cap on arbitrary stores). Each candidate store is reduced to that
+  projection and deduplicated, so one store per DISTINCT relevant binding is
+  seeded.
+- **Coverage before diversity.** Phase A seeds every pair once; phase B seeds
+  the informative store variants, cap-limited. Without that ordering the
+  global seed budget ran out at 195 of 233 click-only labels.
+- **The seed is the candidate's FULL store.** The projection only selects it.
+  Reducing the store to the projection dropped variables the branch reads but
+  the projection had not yet learned about (`ghXS1Body` on the first pass) and
+  rendered the replay without its body.
+- **The carried tag includes the projection.** A pair's seeds otherwise share
+  one claim namespace, and the 4-slot per-node cap evicted every store after
+  the first four at the label's first statement.
+
+### Default-guessed fragments become unresolved
+
+A dim the path never assigned keeps the store default. That default
+FABRICATES a partial stack when every sibling site of the screen grounds the
+dim to a value that renders its layer: the game's own sites never show the
+screen with the layer suppressed, so the store cannot hold the default at a
+site the game reaches through play. `_ce_resolve_screen_states` now marks
+such a dim unresolved (recorded, never rendered) — the six `ghXS1` photo
+fragments and the equivalent fragments on the other album screens.
+
+Full run (`--clean --mode both --gui-filter assets`):
+
+| Check | Result |
+|---|---|
+| rendered states | **7,216 across 429 composites**; 0 render errors |
+| shard | 642 image defs, 27,013 usages, **3 benign errors** |
+| carried seeding | 222 click-only labels; 3,261 carried seeds; 11 fallback labels |
+| walk | 1,061,702 steps; no step/time budget exceeded |
+| unresolved | 148 recorded, never rendered (was 86) |
+| parity gate | **18/18 PASS** (alpha_rms 1.00) |
+| timings | introspect 308.0 s + render 213.2 s; **532.3 s total** |
+| flagged states | the three body/face-less album outputs are gone; the album renders 19 complete `ghXS1` states (body + brow + head + eyes [+ cock/panel]) |

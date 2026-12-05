@@ -355,6 +355,20 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
     return states
 
 
+def _unquote_expr(name: Any) -> str:
+    """The image name of a `show expression "name"` style usage.
+
+    Ren'Py records the expression SOURCE, so the usage's name arrives
+    quoted: `"bgSideroomXmas"`. The registry stores the bare name, so the
+    usage never matched and the image looked unused (usages: 0) even
+    though the game shows it. Unwrap a quoted literal; anything else is
+    returned unchanged (a dynamic expression names no single image)."""
+    text = str(name or "").strip()
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        return text[1:-1].strip()
+    return text
+
+
 def map_usages(
     image_defs: list[dict[str, Any]], usages: list[dict[str, Any]]
 ) -> dict[str, list[dict[str, Any]]]:
@@ -362,7 +376,8 @@ def map_usages(
 
     A usage references images by tag (first name token) and, when the usage
     names a full image name, by exact name too. ``show_screen`` sites attach
-    to their screen composite.
+    to their screen composite. ``show expression "name"`` names the image as
+    a quoted literal — unwrapped here so the usage attaches to it.
     """
     by_tag: dict[str, list[str]] = defaultdict(list)
     by_name: set[str] = set()
@@ -379,8 +394,10 @@ def map_usages(
         tag = u.get("tag")
         name = u.get("name")
         targets: set[str] = set()
-        if name and name in by_name:
-            targets.add(name)
+        for cand in (name, tag):
+            bare = _unquote_expr(cand)
+            if bare and bare in by_name:
+                targets.add(bare)
         if tag:
             targets.update(by_tag.get(tag, []))
         if not targets:
@@ -795,6 +812,7 @@ def plan_composites(
                 "layer_count": len(image_def.get("layers_meta", [])),
                 "registry_files": image_def.get("files", []),
                 "uses_images": image_def.get("uses_images") or [],
+                "nested_images": image_def.get("nested_images") or [],
                 "defined_at": image_def.get("defined_at"),
                 "site_kind": image_def.get("site_kind"),
                 # Progress-gated (persistent-click) states dropped because
@@ -844,11 +862,19 @@ def plan_composites(
     # shown directly (no show/scene usage of its own) belongs to the bigger
     # screen composite — documented in the manifest with `part_of`, not
     # rendered as a standalone sprite.
+    #
+    # The same rule holds for an image another image DRAWS: a layered image
+    # may use another image as one of its layers (`layeredimage bgHome: if
+    # ...: "homeFurniture"`). That referenced image is a part of the
+    # bigger composite — it is never displayed on its own.
     part_of: dict[str, list[str]] = defaultdict(list)
     for rec in composites:
         if rec.kind == "screen":
             for nm in rec.metadata.get("uses_images") or []:
                 part_of[nm].append(rec.name)
+    for rec in composites:
+        for nm in rec.metadata.get("nested_images") or []:
+            part_of[nm].append(rec.name)
     if part_of:
         for rec in composites:
             if rec.name in part_of and not _shown_directly(rec.usages):
