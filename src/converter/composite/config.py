@@ -8,6 +8,9 @@ from pathlib import Path
 from typing import Any
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+# NOTE: this assumes the package lives at <root>/src/converter/composite —
+# true for this repo's src layout and its mise/uv workflow. A wheel/zip
+# install would resolve to site-packages; pass an absolute config_path then.
 DEFAULT_CONFIG_PATH = PROJECT_ROOT / "src" / "converter" / "config.json"
 
 

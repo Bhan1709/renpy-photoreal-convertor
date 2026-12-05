@@ -561,6 +561,12 @@ class CompositeGenerator:
         # whose placement fingerprint was already rendered shares that file —
         # its placements are blanked so the renderer no-ops, and the manifest
         # points at the first written output.
+        #
+        # CONTRACT for consumers: the state's `output_path` is the CANONICAL
+        # file (shared with the state it duplicates) and `duplicate_of` names
+        # that state ("name+suffix"). A one-to-one file-per-state listing of
+        # output_dir is therefore NOT the state count — read duplicate_of to
+        # recover which states share a file.
         fp_registry: dict[Any, str] = {}
         dup_outputs: dict[tuple[int, int], dict[str, Any]] = {}
         deduped_count = 0
@@ -923,6 +929,16 @@ class CompositeGenerator:
         # Provenance: where each composite is DEFINED (.rpy source) and a
         # site -> composite usage index for downstream substitution.
         def_index = self._build_definition_index()
+        if not def_index:
+            # A game staged without decompile ships only .rpyc, so the
+            # source index is silently empty and every `defined_at` falls
+            # back to the runtime record (or disappears). Report the gap
+            # instead of letting the manifest silently lose provenance.
+            warning(
+                "definition index is empty: no .rpy sources under "
+                f"{self.config.game_folder} — run decompile first for "
+                "definition provenance."
+            )
         for r in records:
             defined = def_index.get(str(r["name"]))
             if defined is None and " " not in str(r["name"]):

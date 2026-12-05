@@ -192,6 +192,42 @@ def test_assets_mode_never_drops_a_render_action_screen() -> None:
     assert not should_filter(verdict, "all", kind="screen")
 
 
+def test_assets_mode_never_drops_a_screen_local_state_screen() -> None:
+    """Custom HUDs are commonly driven by screen-local state actions; a
+    screen whose only widget actions are those is classified assets and
+    must survive assets/all (render rather than drop)."""
+    for action in (
+        "SetScreenVariable",
+        "ToggleScreenVariable",
+        "SetLocalVariable",
+        "SetDict",
+        "ToggleField",
+        "Function",
+    ):
+        verdict = classify_composite(
+            name="customHud",
+            kind="screen",
+            sources=["gui/hud.png"],
+            action_classes=[action],
+        )
+        assert not should_filter(verdict, "assets", kind="screen"), action
+        assert not should_filter(verdict, "all", kind="screen"), action
+
+
+def test_navigation_actions_do_not_protect_a_pure_gui_screen() -> None:
+    """Show/Hide are navigation, like the menu-closing Return: they do not
+    make a screen gameplay, so a pure-GUI screen carrying only them is
+    still droppable in assets/all."""
+    verdict = classify_composite(
+        name="customOverlay",
+        kind="screen",
+        sources=["gui/overlay.png"],
+        action_classes=["Show", "Hide"],
+    )
+    assert verdict.category == "assets"
+    assert should_filter(verdict, "assets", kind="screen")
+
+
 def test_all_mode_is_an_alias_of_assets() -> None:
     """The documented screens-vs-images split is not implemented: `all`
     must behave exactly like `assets` for every category, or the docs lie."""
