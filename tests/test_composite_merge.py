@@ -235,6 +235,92 @@ def test_map_usages_attaches_by_tag_and_dedups(tmp_path: Path) -> None:
     assert mapped["bgRoom"][0]["statement"] == "scene"
 
 
+def test_map_usages_unwraps_quoted_expression_name(tmp_path: Path) -> None:
+    records = _shard_fixture() + [
+        {
+            "type": "usage",
+            "statement": "show",
+            "name": '"bgRoom"',
+            "tag": '"bgRoom"',
+            "source_file": "game/a.rpy",
+            "line": 42,
+        }
+    ]
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", records))
+    mapped = map_usages(shard.image_defs, shard.usages)
+    assert any(u["line"] == 42 for u in mapped["bgRoom"])
+
+
+def test_nested_image_part_is_not_rendered_standalone(tmp_path: Path) -> None:
+    records = [
+        _meta(),
+        {
+            "type": "image_def",
+            "name": "bgHome",
+            "tag": "bgHome",
+            "kind": "layeredimage",
+            "components": [{"source": "bgs/home/day.jpg", "kind": "file"}],
+            "nested_images": ["homeFurniture"],
+        },
+        {
+            "type": "image_def",
+            "name": "homeFurniture",
+            "tag": "homeFurniture",
+            "kind": "layeredimage",
+            "components": [{"source": "bgs/home/furniture.png", "kind": "file"}],
+        },
+        {
+            "type": "usage",
+            "statement": "scene",
+            "name": "bgHome",
+            "tag": "bgHome",
+            "source_file": "game/home.rpy",
+            "line": 10,
+        },
+    ]
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", records))
+    composites, _summaries = plan_composites(shard)
+    by_name = {c.name: c for c in composites}
+    part = by_name["homeFurniture"]
+    assert part.metadata["part_of"] == ["bgHome"]
+    assert part.metadata["renderable"] is False
+    assert by_name["bgHome"].metadata["renderable"] is not False
+
+
+def test_nested_image_part_still_renderable_when_shown_directly(tmp_path: Path) -> None:
+    records = [
+        _meta(),
+        {
+            "type": "image_def",
+            "name": "bgHome",
+            "tag": "bgHome",
+            "kind": "layeredimage",
+            "components": [{"source": "bgs/home/day.jpg", "kind": "file"}],
+            "nested_images": ["homeFurniture"],
+        },
+        {
+            "type": "image_def",
+            "name": "homeFurniture",
+            "tag": "homeFurniture",
+            "kind": "layeredimage",
+            "components": [{"source": "bgs/home/furniture.png", "kind": "file"}],
+        },
+        {
+            "type": "usage",
+            "statement": "show",
+            "name": "homeFurniture",
+            "tag": "homeFurniture",
+            "source_file": "game/home.rpy",
+            "line": 20,
+        },
+    ]
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", records))
+    composites, _summaries = plan_composites(shard)
+    part = next(c for c in composites if c.name == "homeFurniture")
+    assert "part_of" not in part.metadata
+    assert part.metadata["renderable"] is not False
+
+
 def test_plan_composites_links_character_and_usages(tmp_path: Path) -> None:
     shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
     composites, summaries = plan_composites(shard)

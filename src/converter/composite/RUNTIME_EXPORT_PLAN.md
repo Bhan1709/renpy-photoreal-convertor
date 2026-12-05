@@ -763,3 +763,102 @@ Status (Dec 2026): measured on the reference machine (i9-14900HX, 24C/32T),
   summary and printed; `_prep_placement`'s cache key includes `zoom_y` and
   groups alpha by effect (`None`/1.0 opaque vs <1.0) so an opaque
   placement can never reuse an invisible buffer.
+
+## 22. Phase 15 — grounded paths and parts (v10.8)
+
+Status (Dec 2026): implemented; measured in §18 of the analysis report.
+
+- **The walk stops at label boundaries.** Ren'Py's AST chains the last
+  statement of a label block to the next top-level statement for the
+  compiler, but at runtime the label ends. The walk now models that:
+  a `Label` reached through `node.next` is an implicit return (pop the
+  call stack, or end the path), never an entry into the next label. This
+  was the real root cause of the phantom `tod=5` bgCabins1 state; the
+  earlier "call screen lacks a `Return()` action" theory was disproved by
+  the state's recorded trail.
+- **Call return sites are unwrapped.** `call x from _call_*` stores a
+  synthetic LABEL as the continuation, so the boundary rule must not apply
+  there. `_ce_resume_site` enters the return-site label's block; the first
+  cut of the boundary rule treated it as another boundary, ended every
+  called label's continuation, and was caught by the full-run state
+  comparison before it could land.
+- **`default` declarations are not script-produced branch values.** They
+  remain the judge's fallback for variables a path never assigned, but they
+  no longer justify re-opening a provably-false branch (`introStage == 0`)
+  on a later pass through the same label.
+- **An unassigned dim's default becomes a guess only on evidence.** When a
+  site's grounded value selects no layer in its whole condition family,
+  every other dimension of that missing branch is ungrounded, and a
+  concrete non-default value for one of those dimensions is observed
+  elsewhere, the state is recorded `unresolved` with `assumption_evidence`.
+  Values the site grounds, `<unknown>` observations, and branches suppressed
+  by another grounded dimension never trigger the rule.
+- **Nested image references are collected statically per definition**
+  (`nested_images`), from every layer rather than only layers selected by a
+  grounded state. The merge applies the established screen-part rule:
+  never-shown nested parts get `part_of` + `renderable: false`.
+- **Quoted expression usages are unwrapped** in `map_usages`, so
+  `show expression "name"` attaches to the registry image.
+- **Expected no-ops are not errors.** The clear-run probe's expected skip
+  path is silent; shard errors fall back to the 3 known benign
+  `screen-eval` records.
+
+## 23. Phase 16 — click-carried seeds for click-only labels
+
+Status (Dec 2026): implemented; measured in §19 of the analysis report.
+
+A label reachable only through a screen button is entered in a real
+playthrough with the store the click carried — the show-site's snapshot plus
+the button's own assignments. Seeding such labels fresh fabricated replay
+states: `ghSamReplay` never resets `ghXS1Body`, so the body the originating
+scene set was missing from every replay composite.
+
+- `_ce_collect_jump` records `(label, click-assignments)` per screen
+  (deduped). The label comes from the action's `.label` attribute — the AST
+  node's `.target` is a different thing and reads as None on actions.
+- `_ce_click_only` = screen jump targets present in the label map and never
+  script-jumped/called. Computed after the screen-action scan fills the map.
+- Phase 1 skips their fresh seeds; phase 1.5 seeds them carried, iterating
+  to a fixed point (transitive replay chains); phase 1.6 falls back to fresh
+  seeds for labels whose jumping screen never appeared on a walked path.
+- Carried seeds keep their own claim namespace through the path — one click
+  context is one playthrough, and sharing the 4-slot per-node cap evicted all
+  but the first four seeds at the next statement.
+- Caps are explicit and reported: 12 show-site snapshots per (screen, target,
+  assignment set), 4000 carried seeds total
+  (`walk_carried_site_cap_hits` / `walk_carried_total_cap_exceeded`).
+
+## 24. Phase 17 — carried store diversity (v10.9+)
+
+Status (Dec 2026): implemented; measured in §20 of the analysis report.
+
+A click-only label's faithful entry store is the show-site snapshot of the
+screen the click happened on. But a screen can hold hundreds of distinct
+stores (every replay label ends at the photo album), and the site list was
+deduplicated by the screen's RENDERING variables — which kept 2 of the
+album's 446 stores and let the photo viewer resolve its states from store
+defaults. The result was bodies without faces on every photo-album screen.
+
+- `screen_carry_sites` records the same sites deduplicated by the FULL
+  store, and the carried seeding reads it. The screen phase keeps the cheap
+  rendering-variable dedupe — it does not care what a click would carry.
+- Per (screen, target, assignment set), the candidate stores are projected
+  onto the variables the click's branch reads: the rendering variables of
+  the screens the target showed on paths whose snapshot matches the click's
+  own assignments BY VALUE. Candidate stores that bind none of them are
+  indistinguishable for this click and share one seed; the rest spend the
+  site cap one per distinct binding.
+- Seeding is coverage-first: phase A seeds every pair once, phase B seeds
+  the informative variants. Without it, the global seed budget ran out
+  before all click-only labels were seeded (195 of 233) and they silently
+  fell back to fresh stores.
+- The seed is the candidate's FULL store; the projection only selects it.
+  The carried tag includes the projection, so each distinct carried store
+  walks in its own claim namespace — sharing one namespace across a pair's
+  seeds let the 4-slot per-node cap evict all but the first four stores.
+- A dim the path never assigned keeps the store default, and that default
+  is a fact only if the store holds it. When every sibling site of the
+  screen grounds the dim to a layer-rendering value, the default suppresses
+  a layer the game always shows, so the state is recorded `unresolved` and
+  never rendered. Requires at least two sibling sites; a screen with one
+  site has no sibling evidence and keeps its default-resolved state.
