@@ -32,6 +32,20 @@ from .models import ComponentRef
 RENDERABLE_KINDS = ("file", "image")
 _COMPONENT_KINDS = ("file", "image", "displayable", "expression", "color", "unknown")
 
+# Store values that count as "off" for truthy/falsy guard atoms (the shard
+# stringifies overrides, so booleans arrive as "True"/"False").
+_ART_GAP_FALSY = ("", "False", "None", "0", "0.0")
+
+_ART_GAP_EXPLANATION = (
+    "The screen has art for this dimension value - it renders in other "
+    "states of the same composite - but this state's combination of values "
+    "satisfies no guard that draws it, so the layer is missing from the "
+    "render. Typically a game-script combination the art never covered "
+    "(amXS1V1: head=1 + eyes=3 - there is no h1eyes3.png; the amSex1Replay "
+    "label resets amXS1_head but not amXS1_eyes). The render is faithful "
+    "to the game; the fix belongs to the game scripts."
+)
+
 
 @dataclass
 class RuntimeState:
@@ -1003,6 +1017,153 @@ def _shown_directly(usages: list[dict[str, Any]]) -> bool:
     return any(u.get("statement") in ("show", "scene") for u in usages)
 
 
+def _art_gap_atoms(g: dict[str, Any]) -> list[tuple[str, str, str]]:
+    """A guard's atoms, with `== / != True/False` normalized.
+
+    A boolean comparison is a MODE SWITCH, not an enumerated value: the
+    game writes `if zoomActive == False:` for the un-zoomed variant the
+    same way it writes `if head == 2:` for the head-2 art. Only the latter
+    is a gap candidate, so boolean atoms are folded into truthy/falsy on
+    the host side too (the hook already emits them normalized; older
+    shards carry `==`)."""
+    out: list[tuple[str, str, str]] = []
+    for op, var, val in g.get("atoms") or []:
+        var_s, val_s = str(var), str(val)
+        if val_s in ("True", "False") and op in ("==", "!="):
+            if op == "==":
+                out.append(("truthy" if val_s == "True" else "falsy", var_s, ""))
+            else:
+                out.append(("falsy" if val_s == "True" else "truthy", var_s, ""))
+        else:
+            out.append((op, var_s, val_s))
+    return out
+
+
+def _art_gap_findings(idef: dict[str, Any]) -> list[dict[str, Any]]:
+    """Rendered states of one screen whose dim value has no art HERE.
+
+    The hook statically maps every ``add`` to its if/showif guards
+    (``art_guards``). A state has an art gap when it holds a value of a
+    dimension that some guard draws art for (and that art rendered in some
+    observed state of this screen), while the state's own render contains
+    NO art from any guard carrying that value atom - the layer is provably
+    absent from the render (amXS1V1: head=1 + eyes=3 draws no eye layer;
+    h1eyes3.png does not exist).
+
+    The suppression is RENDER-grounded, not store-grounded: a state whose
+    overrides projection omits a variable (head untracked) still contains
+    the art the eval store actually drew for the value, so it is not
+    flagged. Guards the state blocks only through truthy/falsy atoms are
+    excluded: a False flag hiding art (bra off, photo UI closed) is
+    intended mode switching, not a gap. Guards with unjudgeable atoms
+    (>=, or-chains, calls) are skipped entirely - never flag a gap that
+    cannot be justified."""
+    guards = idef.get("art_guards") or []
+    states = [
+        st
+        for st in (idef.get("states") or [])
+        if st.get("renderable") is not False
+    ]
+    if not guards or not states:
+        return []
+    # A guard only counts as "the game has art for this value" when its art
+    # actually rendered in some observed state of this screen: the art is
+    # real and reachable, so a state that holds the value but shows none of
+    # it is a genuine gap, not a missing file.
+    rendered: set[str] = set()
+    for st in states:
+        for c in st.get("components") or []:
+            if isinstance(c, dict):
+                src = c.get("source")
+                if isinstance(src, str):
+                    rendered.add(src)
+    # Value atom -> the guards that draw art for it (boolean comparisons
+    # normalized to truthy/falsy: they are mode switches, not values).
+    guards_by_value: dict[tuple[str, str], list[Any]] = {}
+    for g in guards:
+        for op, var, val in _art_gap_atoms(g):
+            if op == "==":
+                guards_by_value.setdefault((var, val), []).append(g)
+    if not guards_by_value:
+        return []
+    findings: list[dict[str, Any]] = []
+    for st in states:
+        ov = {
+            str(k): str(v)
+            for k, v in (st.get("symbolic_overrides") or {}).items()
+        }
+        own_files = {
+            c.get("source")
+            for c in st.get("components") or []
+            if isinstance(c, dict) and isinstance(c.get("source"), str)
+        }
+        for g in guards:
+            art = str(g.get("file") or "")
+            if not art or art not in rendered:
+                continue
+            matched = [
+                (var, val)
+                for op, var, val in _art_gap_atoms(g)
+                if op == "==" and ov.get(var) == val
+            ]
+            if not matched:
+                continue
+            # The state's render must contain NO art attributed to this
+            # value: any guard carrying the same value atom whose file the
+            # state already draws means the value's layer (or an
+            # equivalent) is present.
+            value_arts = {
+                str(g2.get("file") or "")
+                for pair in matched
+                for g2 in guards_by_value.get(pair, ())
+            }
+            value_arts.discard("")
+            if value_arts & own_files:
+                continue
+            blocked: list[dict[str, Any]] = []
+            justifiable = True
+            for op, var, val in _art_gap_atoms(g):
+                cur = ov.get(var)
+                if op == "==":
+                    ok = cur == val
+                elif op == "!=":
+                    ok = cur != val
+                elif op == "truthy":
+                    ok = cur is not None and cur not in _ART_GAP_FALSY
+                elif op == "falsy":
+                    ok = cur is None or cur in _ART_GAP_FALSY
+                else:
+                    justifiable = False
+                    break
+                if not ok and op in ("==", "!="):
+                    blocked.append({"op": op, "var": var, "value": val})
+            # Truthy/falsy-only blockers: intended mode switching.
+            if not justifiable or not blocked:
+                continue
+            sites: list[str] = []
+            for pb in st.get("produced_by") or []:
+                loc = "{}:{}".format(
+                    pb.get("label") or pb.get("file"), pb.get("line")
+                )
+                if loc not in sites:
+                    sites.append(loc)
+            findings.append(
+                {
+                    "composite": idef.get("name"),
+                    "tag": idef.get("tag") or idef.get("name"),
+                    "art": art,
+                    "guard": g.get("raw"),
+                    "value_dims": [
+                        {"var": var, "value": val} for var, val in matched
+                    ],
+                    "blocked_by": blocked,
+                    "state_tag": st.get("state_tag"),
+                    "sites": sites[:6],
+                }
+            )
+    return findings
+
+
 def build_unresolved_review(
     shard: ShardData, records: list[dict[str, Any]]
 ) -> dict[str, Any]:
@@ -1068,6 +1229,7 @@ def build_unresolved_review(
         }),
     )
     unresolved: list[dict[str, Any]] = []
+    resolved_by_twin = 0
     # Playthrough captures keyed by tag: an engine-resolved stack recorded
     # during actual play is the ground-truth substitute for a static state
     # the walk could not ground.
@@ -1089,8 +1251,20 @@ def build_unresolved_review(
         states = idef.get("states") or []
         if not any(st.get("renderable") is False for st in states):
             continue
+        # A state whose attribute set already has a GROUNDED, renderable
+        # sibling is resolved for downstream purposes: the grounded state
+        # renders for that attribute set. It needs no human attention and
+        # stays out of the review list (counted separately).
+        grounded_attr_sets = {
+            tuple(st.get("attrs") or [])
+            for st in states
+            if st.get("symbolic_overrides") and st.get("renderable", True)
+        }
         for st in states:
             if st.get("renderable") is not False:
+                continue
+            if tuple(st.get("attrs") or []) in grounded_attr_sets:
+                resolved_by_twin += 1
                 continue
             evidence = st.get("assumption_evidence") or []
             cause = "condition-coupled-default" if evidence else "store-value-unknown"
@@ -1126,6 +1300,60 @@ def build_unresolved_review(
             u["playthrough_linked"] = True
             u["playthrough_captures"] = len(caps)
             u["playthrough_examples"] = caps[:3]
+
+    # Art gaps: rendered states whose dim value has art elsewhere in the
+    # same screen but satisfies no guard that draws it. Aggregated per
+    # (tag, art, guard, blocker) so the human sees one row per distinct
+    # problem, not one per state.
+    art_gaps: list[dict[str, Any]] = []
+    art_gap_state_keys: set[tuple[str, str]] = set()
+    for idef in shard.image_defs:
+        rows = _art_gap_findings(idef)
+        if not rows:
+            continue
+        art_gap_state_keys |= {
+            (str(idef.get("name")), str(r.get("state_tag"))) for r in rows
+        }
+        grouped: dict[tuple, dict[str, Any]] = {}
+        for r in rows:
+            key = (
+                str(r.get("tag")),
+                str(r.get("art")),
+                str(r.get("guard")),
+                tuple(
+                    sorted(
+                        (b["var"], b["op"], b["value"])
+                        for b in r["blocked_by"]
+                    )
+                ),
+                tuple((d["var"], d["value"]) for d in r["value_dims"]),
+            )
+            g = grouped.get(key)
+            if g is None:
+                g = {
+                    "composite": r.get("composite"),
+                    "tag": r.get("tag"),
+                    "art": r.get("art"),
+                    "guard": r.get("guard"),
+                    "value_dims": r.get("value_dims"),
+                    "blocked_by": r.get("blocked_by"),
+                    "states": 0,
+                    "example_state_tags": [],
+                    "sites": [],
+                    "explanation": _ART_GAP_EXPLANATION,
+                }
+                grouped[key] = g
+            g["states"] += 1
+            tag_s = str(r.get("state_tag"))
+            if (
+                tag_s not in g["example_state_tags"]
+                and len(g["example_state_tags"]) < 3
+            ):
+                g["example_state_tags"].append(tag_s)
+            for site in r.get("sites") or []:
+                if site not in g["sites"] and len(g["sites"]) < 6:
+                    g["sites"].append(site)
+        art_gaps.extend(grouped.values())
 
     screen_errors: list[dict[str, Any]] = []
     for err in shard.errors:
@@ -1177,12 +1405,15 @@ def build_unresolved_review(
                     skipped_no_layers.append(str(rec.get("name")))
 
     return {
-        "schema": 1,
+        # 2: adds the `art_gaps` section (rendered states whose dim value
+        # has art the state cannot show) and its summary counters.
+        "schema": 2,
         "hook_version": (shard.meta or {}).get("hook_version"),
         "note": (
             "Human-review list of everything the composite export could not "
-            "render, with the diagnosed reason. Unresolved states are kept in "
-            "composites.json but never rendered."
+            "render, with the diagnosed reason, plus rendered states whose "
+            "art is provably absent (art_gaps). Unresolved states are kept "
+            "in composites.json but never rendered."
         ),
         "summary": {
             "unresolved_states": len(unresolved),
@@ -1190,11 +1421,15 @@ def build_unresolved_review(
             "unresolved_playthrough_linked": sum(
                 1 for u in unresolved if u.get("playthrough_linked")
             ),
+            "resolved_by_grounded_twin": resolved_by_twin,
+            "art_gap_states": len(art_gap_state_keys),
+            "art_gap_findings": len(art_gaps),
             "screen_errors": len(screen_errors),
             "missing_component_states": len(missing),
             "skipped_no_visible_layers": len(skipped_no_layers),
         },
         "unresolved_states": unresolved,
+        "art_gaps": art_gaps,
         "screen_errors": screen_errors,
         "missing_component_states": missing,
         "skipped_no_visible_layers": sorted(set(skipped_no_layers)),

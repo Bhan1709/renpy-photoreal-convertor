@@ -1067,11 +1067,62 @@ report.
   not ground. The node-claims loop guard is per namespace.
 - **Budgets**: introspect 1800 s (walk 40%, screens 40%, shared end
   1710 s), walk steps 4M, carried seeds 16000.
-- **The unresolved review file links playthrough captures**: an
-  unresolved state whose tag received an engine-resolved capture is
-  marked `playthrough_linked` with examples.
+- **The unresolved review file lists only what needs human attention**:
+  a state whose attribute set has a grounded, renderable sibling is
+  excluded (counted as `resolved_by_grounded_twin`); the rest link to
+  playthrough captures of their tag (`playthrough_linked`) and carry
+  dims, cause, evidence and sites.
+- **Screen sites dedupe with a grounding marker** (snapshot size vs the
+  seeded start store): the screen fingerprint covers only the screen's
+  rendering variables, which are often identical between a fresh and a
+  grounded snapshot, so the grounded store was hidden from the screen
+  resolver.
+- **UNKNOWN values are never carried**: carried seeds strip
+  clear-the-CG leftovers so the replay chain's own assignments ground
+  the variable.
 
-Validation: clean `--gui-filter all --playthrough` run rendered 7,374
-states across 417 composites with 0 render errors; 59 of 87 layered-image
-unresolved states gained grounded renderable twins; parity 18/18;
-160 tests; ruff and mypy clean.
+The CLI defaults are the validated pipeline: `--mode both`, `--clean`,
+`--gui-filter all`, `--playthrough` on, and `--introspect-timeout`
+tracking `DEFAULT_TIMEOUT_S` (1800 s) so the derived budgets cannot
+drift from the module constants. With them, the walk completes inside
+its budgets and the coverage-truncation warning is gone.
+
+Validation: default run rendered 7,376 states across 417 composites
+with 0 render errors; 113 of 145 unresolved records gained grounded
+renderable twins (excluded from the review file); parity 18/18;
+164 tests; ruff and mypy clean. The review file carries the 32 genuine
+remainders plus the two screen-evaluation errors for human review or
+override.
+
+## 32. Phase 24 — the game-art-gap detector (v11.6)
+
+A rendered state can hold a dimension value whose art the screen has, yet
+render none of it: `amXS1V1` with `head=1, eyes=3` draws no eye layer
+(there is no `h1eyes3.png`; the pool scene leaves `eyes=3` in the store
+and `amSex1Replay` resets `head` but not `eyes`). Resolved states are not
+reviewed, so the class was invisible. Hook v11.6 closes it:
+
+- **`_ce_collect_art_guards`**: walks the screen AST with a condition
+  stack and maps every `add`/`image` to its enclosing `if`/`showif`
+  guards. `_ce_guard_atoms` parses each condition into
+  `==`/`!=`/truthy/falsy atoms with Python's `ast`; complex conditions
+  (or, `>=`, calls) make art under them unattributable, `else` branches
+  carry only ambient conditions, and a guard under an unattributable
+  outer guard stays unattributable. `flag == True/False` normalizes to a
+  truthy/falsy atom: a boolean comparison is a mode switch, not a value.
+  The guard list lands on the screen record as `art_guards`.
+- **`_art_gap_findings`** (merge): a state is a gap when it holds a value
+  some guard draws art for (rendered in another observed state of the
+  screen) while the state's OWN components contain no art from any guard
+  carrying that value atom. Render-grounded suppression (not store-level
+  "satisfied guard" logic) keeps untracked-leftover states quiet, and
+  truthy/falsy-only blockers never flag. Aggregated rows land in the
+  review file's `art_gaps` section (schema 2).
+- **Walk budget** raised to 0.50 of `--introspect-timeout`: a loaded
+  machine pushed the walk to 811 s and the old 0.40 cap (720 s) truncated
+  it; the screens keep their share via the shared deadline.
+
+Validation: default run rendered 7,376 states across 417 composites with
+0 render errors and no truncation warning; parity 18/18; 167 tests; ruff
+and mypy clean. The detector reports 51 findings across 81 states —
+game-art decisions for human review (`unresolved_review.json`).
