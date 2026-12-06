@@ -1552,3 +1552,67 @@ dropped 148 -> **143** across 44 -> **33 tags**; screen errors 3 -> **2**
 (`_image_attributes`, `dndInteractionUI` — both diagnosed in the review
 file). Parity 18/18; 146 tests; ruff and mypy clean. Emma's `emXS1V1`
 keeps its seven states and Samantha's phantom files stay gone.
+
+## 26. Round 23 — the playthrough clicker and Path C cross-label grounding
+
+### The playthrough could not click anything
+
+The user reported the Mode 2 playthrough stalling on the intro bus
+hotspot screen. The shard proved the clickable-screen bypass was DEAD
+CODE: `renpy.current_screen()` is a push/pop global that is only valid
+INSIDE a screen's update, so from the periodic callback it is None or
+stale. The playthrough advanced dialogue, choices and inputs (direct
+`get_screen` lookups) but never clicked a hotspot. Fixes, each found by
+reading the shard the previous run wrote:
+
+- **Enumerate the showing screens** (`get_showing_tags("screens")`) and
+  click the first one with untried candidates.
+- **Semantic action keys**: `repr(action)` embeds the instance address,
+  which changes on every re-render — the tried-set never filled and the
+  bypass re-clicked the same actions forever (922 clicks on one HUD
+  button). Keyed on class + label/target/varname instead.
+- **Retry-after-progress**: each action gets three blind tries, all
+  re-opened whenever a NEW visual state is captured — hotspot screens
+  legitimately repeat, and one-try-only trapped the player on
+  fully-explored screens.
+- **Ambient animations are not progress**: butterfly/lake-FX ATL frames
+  produced a fresh fingerprint every frame (471 captures of one
+  butterfly), perpetually re-opening the tried-set. Per-tag captures are
+  capped at 24 and only a tag's first 8 count as progress.
+- **Quit propagation**: `renpy.quit()` from the callbacks was swallowed
+  by the blanket `except Exception` — the game hung with a closed shard
+  after finishing.
+- A dynamic playthrough tag quoting its source expression produced an
+  illegal Windows filename; the renderer strips quotes.
+
+### Path C — cross-label grounding
+
+The static walk seeds every label FRESH, so the clear-the-CG leftovers
+(`_ce_consume_clear_run`) marked un-cleared dims UNKNOWN: the walk's
+store had no game-start baseline. Fixes, in dependency order:
+
+- **Phase 2 enters with the game-start store**: the engine applies every
+  `default` at init, so a variable the path never assigns HOLDS ITS
+  DEFAULT — a fact, not a guess. The seed enters through its own claim
+  namespace (phase 1's fresh arrivals had filled every per-context slot).
+- **The carried seeding re-runs after phase 2**, deduped by
+  (pair, projection values, GROUNDING MARKER): the projection covers only
+  the click's hub-state variables, which are often IDENTICAL between a
+  fresh phase-1 site and a grounded phase-2 site, so the grounded seed's
+  key equaled the fresh one and was silently skipped. The node-claims
+  loop guard became per-namespace for the same reason.
+- Budgets raised for the doubled walk (introspect 1800 s, walk 40%,
+  carried cap 16000).
+
+### Result
+
+Clean `--gui-filter all --playthrough` run: **7,374 states** rendered
+across 417 composites, 0 render errors, parity **18/18**, **160 tests**,
+ruff and mypy clean. The playthrough navigates bus -> gate -> camp ->
+cabins -> home -> trophies and captures 30+ engine-resolved states with
+clean stop criteria. **59 of the 87 layered-image unresolved states now
+have grounded, renderable twins** (`pe` 18, `bgCenter` 8, `em` 6,
+`kat` 6, `am` 5, ...); the review file links each unresolved state to
+playthrough captures of its tag. The remaining 28 layered-image states
+(later shows inside the same labels) and the two screen-evaluation
+errors are documented in `unresolved_review.json` for human review.

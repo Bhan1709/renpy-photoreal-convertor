@@ -1017,6 +1017,11 @@ def build_unresolved_review(
     - MISSING components: states whose source files do not exist in the
       staged game (rendered without them when possible, skipped when the
       missing file was the only layer).
+
+    Unresolved states whose tag received playthrough captures (Mode 2
+    engine-resolved stacks) are LINKED to those captures: the capture is a
+    real rendering of that tag during actual play, so a downstream consumer
+    can substitute it where the static state stayed unresolved.
     """
     # Human-readable diagnoses for the screen evaluations the export could not
     # complete. Keyed by the screen name from the shard's error records; a name
@@ -1063,6 +1068,23 @@ def build_unresolved_review(
         }),
     )
     unresolved: list[dict[str, Any]] = []
+    # Playthrough captures keyed by tag: an engine-resolved stack recorded
+    # during actual play is the ground-truth substitute for a static state
+    # the walk could not ground.
+    pt_by_tag: dict[str, list[dict[str, Any]]] = {}
+    for rec in records:
+        for st in rec.get("states") or []:
+            meta = st.get("state") or {}
+            if meta.get("coverage") != "playthrough":
+                continue
+            pt_by_tag.setdefault(str(rec.get("tag") or rec.get("name")), []).append(
+                {
+                    "suffix": st.get("suffix"),
+                    "attrs": meta.get("attrs") or [],
+                    "file": meta.get("file"),
+                    "line": meta.get("line"),
+                }
+            )
     for idef in shard.image_defs:
         states = idef.get("states") or []
         if not any(st.get("renderable") is False for st in states):
@@ -1095,8 +1117,15 @@ def build_unresolved_review(
                         for e in evidence[:8]
                     ],
                     "sites": sites[:12],
+                    "playthrough_linked": False,
                 }
             )
+    for u in unresolved:
+        caps = pt_by_tag.get(str(u["composite"])) or []
+        if caps:
+            u["playthrough_linked"] = True
+            u["playthrough_captures"] = len(caps)
+            u["playthrough_examples"] = caps[:3]
 
     screen_errors: list[dict[str, Any]] = []
     for err in shard.errors:
@@ -1158,6 +1187,9 @@ def build_unresolved_review(
         "summary": {
             "unresolved_states": len(unresolved),
             "unresolved_composites": len({u["composite"] for u in unresolved}),
+            "unresolved_playthrough_linked": sum(
+                1 for u in unresolved if u.get("playthrough_linked")
+            ),
             "screen_errors": len(screen_errors),
             "missing_component_states": len(missing),
             "skipped_no_visible_layers": len(skipped_no_layers),

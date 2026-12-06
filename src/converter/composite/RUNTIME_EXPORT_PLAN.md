@@ -1044,3 +1044,34 @@ report.
 Validation: clean run 6,570 states / 417 composites, 0 render errors,
 unresolved 148 -> 143 across 44 -> 33 tags, screen errors 3 -> 2, parity
 18/18, 146 tests, ruff and mypy clean.
+
+## 31. Phase 23 — the playthrough clicker and cross-label grounding (v11.5)
+
+Status (Dec 2026): implemented; investigation is in §26 of the analysis
+report.
+
+- **The clickable-screen bypass enumerates showing screens.**
+  `renpy.current_screen()` is only valid inside a screen update; the
+  bypass now walks `get_showing_tags("screens")` and clicks the first
+  non-GUI screen with an untried candidate.
+- **The click tried-set is semantic and progress-based.** Actions are
+  keyed by class + story fields (never the instance address); each gets
+  three blind tries, all re-opened when a new visual state is captured.
+  Ambient ATL frames are capped per tag and only a tag's first captures
+  count as progress; stall guards (150 interactions / ~90 s frames
+  without progress) end the capture cleanly instead of hanging.
+- **Phase 2 enters with the game-start store** (tracked `default`s only)
+  through its own claim namespace, and the carried seeding re-runs after
+  it, deduped by (pair, projection, grounding marker) so grounded site
+  snapshots seed the click-only chains the fresh phase-1 stores could
+  not ground. The node-claims loop guard is per namespace.
+- **Budgets**: introspect 1800 s (walk 40%, screens 40%, shared end
+  1710 s), walk steps 4M, carried seeds 16000.
+- **The unresolved review file links playthrough captures**: an
+  unresolved state whose tag received an engine-resolved capture is
+  marked `playthrough_linked` with examples.
+
+Validation: clean `--gui-filter all --playthrough` run rendered 7,374
+states across 417 composites with 0 render errors; 59 of 87 layered-image
+unresolved states gained grounded renderable twins; parity 18/18;
+160 tests; ruff and mypy clean.

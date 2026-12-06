@@ -389,7 +389,28 @@ init 999 python hide:
                 attrs = [str(a) for a in (renpy.get_attributes(tag) or [])]
             except Exception:
                 pass
+            _st["tag_counts"][tag] = _st["tag_counts"].get(tag, 0) + 1
+            if _st["tag_counts"][tag] > 24:
+                # Ambient ATL animations (butterflies, lake FX) produce a
+                # new fingerprint EVERY frame: without a cap they flood the
+                # shard (471 captures of one butterfly) and — worse — every
+                # frame counted as progress, which perpetually re-opened
+                # the click tried-set and defeated the stall guards (the
+                # playthrough spent 922 clicks on one HUD tutorial button
+                # while the butterflies "kept progressing").
+                continue
             _st["states"] += 1
+            # A NEW visual state was just captured: the walk is earning its
+            # budget. The interaction counter marks when, so the interact
+            # callback can stop a wander that stops producing anything, and
+            # the click loop re-opens every action for a retry. Only the
+            # FIRST captures of a tag count as progress: an ambient
+            # animation repeating is not the story advancing.
+            if _st["tag_counts"][tag] <= 8:
+                _st["last_new_fp_at"] = _st["n"]
+                _st["stall_ticks"] = 0
+                # Progress re-opens every action for its full try budget.
+                _st["tries"] = {}
             _ce_emit({
                 "type": "state",
                 "tag": str(tag),
@@ -506,6 +527,32 @@ init 999 python hide:
         if c1 is not None:
             _ce_collect_actions(c1, acc, depth + 1)
 
+    def _ce_action_key(act, depth=0):
+        """Semantic identity of an action, WITHOUT the object address.
+
+        `repr(<store.Jump object ...>)` embeds the instance address, which
+        changes on every re-render — the tried-set keyed on it never
+        filled, and the bypass re-clicked the same logical actions forever
+        (the intro/camp loop). Key on the class plus its story-relevant
+        fields instead."""
+        if depth > 3:
+            return "..."
+        if act is None:
+            return "?"
+        if isinstance(act, (_CE_LIST, _CE_TUPLE)):
+            return "(" + ",".join(
+                _ce_action_key(a, depth + 1) for a in act[:6]
+            ) + ")"
+        cls = type(act).__name__
+        for attr in ("label", "target", "name", "screen", "var"):
+            v = getattr(act, attr, None)
+            if isinstance(v, (str, int, float)):
+                return f"{cls}({v})"
+        fn = getattr(act, "func", None)
+        if fn is not None and hasattr(fn, "__name__"):
+            return f"{cls}({fn.__name__})"
+        return cls
+
     # --- Periodic: ~20Hz during the interaction, after rendering ------------
     def _ce_periodic():
         try:
@@ -547,49 +594,103 @@ init 999 python hide:
                             renpy.end_interaction(rv)
                         return
 
-            cs = renpy.current_screen()
-            sname = str(getattr(cs, "screen_name", "") or "") if cs is not None else ""
-            if cs is not None and not _ce_is_gui_screen(sname):
+            # --- Clickable-screen bypass --------------------------------
+            # Snapshot FIRST, every tick: the fingerprint dedupe keeps the
+            # cost flat, and a click-loop that never reaches the no-click
+            # tail still captures what it shows (the camp loop recorded
+            # 2,593 clicks and zero states because snapshots only ran on
+            # no-click ticks).
+            _ce_snapshot_tags()
+            # `renpy.current_screen()` is only valid INSIDE a screen's
+            # update: the module global is pushed/popped around each screen
+            # render, so from this periodic callback it is None or stale.
+            # The branch below was therefore dead — the playthrough advanced
+            # dialogue, choices and inputs (direct get_screen lookups) but
+            # NEVER clicked a hotspot screen, and the intro bus hard-stopped
+            # on its first `call screen interactUI`. Enumerate the SHOWING
+            # screens instead and click on the first one with untried
+            # candidates.
+            cands = []
+            _cs0 = renpy.current_screen()
+            if _cs0 is not None:
+                cands.append(_cs0)
+            try:
+                shown = renpy.get_showing_tags("screens", sort=True) or ()
+            except Exception:
+                shown = ()
+            for _nm in shown:
+                if _ce_is_gui_screen(str(_nm)):
+                    continue
+                _s = renpy.get_screen(_nm)
+                if _s is not None and not any(_s is _c for _c in cands):
+                    cands.append(_s)
+            if len(_st.setdefault("tries", {})) > 4096:
+                # Bounded memory: a long playthrough visits many contexts.
+                _st["tries"] = {}
+            clicked = False
+            stalled_screens = []
+            for cs in cands:
+                _sn = getattr(cs, "screen_name", "")
+                # Ren'Py 8's screen_name is a TUPLE (`('interactUI',)`);
+                # normalizing keeps the GUI-screen check and the events
+                # readable.
+                if isinstance(_sn, (_CE_LIST, _CE_TUPLE)):
+                    _sn = _sn[0] if _sn else ""
+                sname = str(_sn or "")
+                if not sname or _ce_is_gui_screen(sname):
+                    continue
                 widgets = []
                 _ce_collect_actions(cs, widgets)
                 if not widgets:
-                    # Pure HUD/overlay: there is no story action to click.
-                    # Do not count it as a stalled screen; let the periodic
-                    # skip/choice handling continue.
-                    _ce_snapshot_tags()
-                    return
+                    continue
                 # Sort: control-transfer actions (Jump/Call/Return) first.
                 widgets.sort(key=lambda w: _ce_action_priority(getattr(w, "action", None)))
-                ckey = (sname, tuple(repr(getattr(w, "action", None))[:80] for w in widgets))
-                tried = _st.setdefault("tried", {}).setdefault(ckey, set())
                 widget = None
                 for w in widgets:
-                    # Key on the action repr (stable across re-renders; widget
-                    # instances are rebuilt every interaction).
-                    marker = repr(getattr(w, "action", None))[:80]
-                    if marker not in tried:
-                        widget = w
-                        break
+                    # Semantic action identity — never the object address
+                    # (see _ce_action_key). Each action may be tried up to
+                    # three times before a NEW visual state is captured:
+                    # hotspot screens legitimately repeat ("leave the
+                    # room, come back"), and the story advances by
+                    # re-clicking the same backpack. Tags were too coarse a
+                    # progress measure (identical visuals on return trips),
+                    # the object address too unstable (new widgets every
+                    # render), and one-try-only trapped the player on
+                    # fully-explored screens. Any captured state re-opens
+                    # every action.
+                    marker = _ce_action_key(getattr(w, "action", None))
+                    skey = (sname, marker)
+                    if _st["tries"].get(skey, 0) >= 3:
+                        continue
+                    widget = w
+                    break
                 if widget is None:
-                    # Every candidate tried on this screen — salvage and stop.
-                    _ce_emit({"type": "stalled", "screen": sname, "candidates": len(widgets)})
-                    _ce_finish("stalled-screen")
-                    return
-                tried.add(repr(getattr(widget, "action", None))[:80])
+                    stalled_screens.append(sname)
+                    continue
+                _st["tries"][(sname, _ce_action_key(getattr(widget, "action", None)))] = (
+                    _st["tries"].get(
+                        (sname, _ce_action_key(getattr(widget, "action", None))), 0
+                    )
+                    + 1
+                )
                 act = getattr(widget, "action", None)
                 _st["cooldown"] = 3
                 _ce_emit({
                     "type": "screen_action",
                     "screen": sname,
                     "action_class": (type(act).__name__ if act is not None else "MouseArea"),
-                    "candidates": [repr(getattr(w, "action", None))[:70] for w in widgets[:8]],
+                    "candidates": [
+                        _ce_action_key(getattr(w, "action", None))[:70]
+                        for w in widgets[:8]
+                    ],
                     # _ce_collect_actions clamps at 24: a long menu (character
                     # creator, gallery) silently loses branches beyond it.
                     # Recorded so the coverage report can say so.
                     "candidates_truncated": len(widgets) >= 24,
                 })
+                clicked = True
                 if act is None:
-                    return  # MouseArea/custom handler — stall guard handles it
+                    break  # MouseArea/custom handler: nothing to invoke
                 # Hovered actions first: some screens gate the click behind
                 # hover-initialized flags.
                 hovered = getattr(widget, "hovered", None)
@@ -601,6 +702,27 @@ init 999 python hide:
                 rv = renpy.run(act)
                 if rv is not None:
                     renpy.end_interaction(rv)
+                break
+            if clicked:
+                _st["stall_ticks"] = 0
+                return
+            if stalled_screens:
+                # Every candidate action was tried since the last NEW
+                # captured state. Do not finish on the first such tick —
+                # a store-side click can unlock visuals a moment later —
+                # but a screen that stays unproductive for ~15 s of frames
+                # is a dead end for this capture mission.
+                _st["stall_ticks"] = _st.get("stall_ticks", 0) + 1
+                if _st["stall_ticks"] == 1:
+                    _ce_emit({
+                        "type": "stalled",
+                        "screen": ",".join(stalled_screens[:4]),
+                        "candidates": len(stalled_screens),
+                    })
+                if _st["stall_ticks"] >= 1800:
+                    _ce_finish("no-progress")
+                    return
+                _ce_snapshot_tags()
                 return
 
             _ce_snapshot_tags()
@@ -611,6 +733,11 @@ init 999 python hide:
         except renpy.game.JumpException:
             raise
         except renpy.game.CallException:
+            raise
+        except renpy.game.QuitException:
+            # `_ce_finish` calls renpy.quit from this callback; swallowing
+            # the quit left the game running with a closed shard — the
+            # "stuck on the bus/camp" hang.
             raise
         except Exception:
             _st["errors"] += 1
@@ -639,17 +766,20 @@ init 999 python hide:
 
             renpy.config.skipping = "fast"
 
-            # Screen-persistence guard: a non-standard screen that survives
-            # many interactions means our bypasses cannot resolve it.
-            cs = renpy.current_screen()
-            sname = str(getattr(cs, "screen_name", "") or "") if cs is not None else ""
-            if sname and not _ce_is_gui_screen(sname):
-                visits = _st.setdefault("screen_visits", {})
-                visits[sname] = visits.get(sname, 0) + 1
-                if visits[sname] == 60:
-                    _ce_emit({"type": "stalled", "screen": sname, "visits": visits[sname]})
-                    _ce_finish("stalled-screen")
-                    return
+            # Capture-stall guard: a playthrough that stops producing NEW
+            # visual states is wandering (HUD time-skips, map loops) — stop
+            # it and keep what was captured. Interaction-based, so a loop
+            # that keeps clicking but paints nothing new ends here, while a
+            # frozen single interaction is handled by the periodic
+            # no-progress counter.
+            if _st["n"] - _st.get("last_new_fp_at", 0) >= 150:
+                _ce_emit({
+                    "type": "stalled",
+                    "screen": "capture",
+                    "interactions_since_new": 150,
+                })
+                _ce_finish("no-new-states")
+                return
 
             if _st["n"] >= _MAX_INTERACTIONS:
                 _ce_finish("budget")
@@ -658,6 +788,10 @@ init 999 python hide:
         except renpy.game.JumpOutException:
             raise
         except renpy.display.core.EndInteraction:
+            raise
+        except renpy.game.QuitException:
+            # Same reason as in the periodic callback: the finish path
+            # quits from inside this callback.
             raise
         except Exception:
             _st["errors"] += 1

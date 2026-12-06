@@ -1305,7 +1305,10 @@ class CompositeGenerator:
         missing: list[tuple[int, str]] = []
         skipped_components: list[tuple[int, str]] = []
 
-        safe_name = rec.name.replace("/", "__").replace(" ", "_")
+        # Strip quotes too: playthrough dynamic tags carry the raw
+        # expression (`show image "…"`), and a quote in the filename is
+        # an illegal path on Windows (libvips failed to open for write).
+        safe_name = rec.name.replace('"', "").replace("/", "__").replace(" ", "_")
         out_dir = self.config.output_dir / (rec.character or "shared")
         for state_idx, state in enumerate(rec.states):
             # The suffix is used verbatim: an EMPTY suffix must keep naming

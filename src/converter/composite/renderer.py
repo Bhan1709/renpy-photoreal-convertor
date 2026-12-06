@@ -336,7 +336,11 @@ def render_image_def(
     idef: ImageDef, game_folder: Path, output_dir: Path
 ) -> RenderResult:
     ext = getattr(idef, "_output_ext", "webp")
-    safe_name = idef.name.replace("/", "__").replace(" ", "_")
+    # Playthrough captures can name a dynamic tag after the raw expression
+    # (`show image "bgs/intro/introFrame.png"` -> tag `"bgs/intro/…"` WITH
+    # quotes); the quotes make an illegal filename and libvips fails to
+    # open the output. Strip them before path-ifying.
+    safe_name = idef.name.replace('"', "").replace("/", "__").replace(" ", "_")
     comps = [c for c in (idef.components or []) if c.kind in ("file", "image")]
 
     if idef.kind in ("simple", "atl", "composite", "conditionswitch", "layeredimage"):
