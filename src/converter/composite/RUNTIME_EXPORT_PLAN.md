@@ -1015,3 +1015,32 @@ warnings; parity 18/18, 141 tests, ruff and mypy clean. Sam's `sa`
 composite shrank from 33 to 18 states, all three reported four-arm
 phantom files are gone, and Emma's `emXS1V1` still has exactly the seven
 scene-authored states.
+
+## 30. Phase 22 — random candidates and the unresolved review file (v11.4)
+
+Status (Dec 2026): implemented; investigation is in §25 of the analysis
+report.
+
+- **Random assignments resolve to bounded candidates.**
+  `renpy.random.randint(a, b)` with span ≤ 16 and
+  `renpy.random.choice(<literal>)` with ≤ 8 items become candidate sets in
+  the path state; the site pass emits one state per candidate combination,
+  bounded at 8 per site (overflow keeps the first candidate and is counted
+  in `random_candidates_truncated`). Anything else random (floats,
+  shuffles, computed expressions) stays UNKNOWN.
+- **Alias assignments survive trailing comments.** The reset utilities
+  annotate their lines; the un-annotated alias regex fell through to the
+  opaque branch and poisoned the variable with UNKNOWN after every reset.
+  Compound assignments strip a quote-aware comment tail.
+- **The unresolved review file.** Every run writes
+  `reports/unresolved_review.json`: unresolved states (dims, cause,
+  evidence, sites), screen-evaluation errors with diagnoses, and
+  missing-component states (`rendered-without` keeps the remaining
+  layers, `skipped-all-components-missing` had nothing else to draw). The
+  remaining unresolvable class — clear-the-CG leftovers whose store value
+  only a cross-label dataflow could know — is recorded, never rendered,
+  and waits for human review there.
+
+Validation: clean run 6,570 states / 417 composites, 0 render errors,
+unresolved 148 -> 143 across 44 -> 33 tags, screen errors 3 -> 2, parity
+18/18, 146 tests, ruff and mypy clean.

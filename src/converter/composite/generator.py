@@ -34,6 +34,7 @@ from .merge import (
     RuntimeState,
     build_character_records,
     build_scene_records,
+    build_unresolved_review,
     load_shard,
     merge_playthrough_states,
     plan_composites,
@@ -991,6 +992,9 @@ class CompositeGenerator:
         write_json(char_path, char_manifest)
         write_json(comp_path, comp_manifest)
         write_json(scene_path, scene_manifest)
+        review = build_unresolved_review(shard, records)
+        review_path = cfg.report_dir / "unresolved_review.json"
+        write_json(review_path, review)
         write_json(
             usage_path,
             {
@@ -1276,13 +1280,13 @@ class CompositeGenerator:
                 "Unresolved states (real, unrenderable)",
                 f"{unresolved_states_total} across {len(unresolved_tags)} tags: "
                 + ", ".join(unresolved_tags[:8])
-                + " — a dim the walk cannot compute (renpy.random / opaque "
-                "expression); never rendered, recorded in the manifest",
+                + " — diagnosed per state in the unresolved review file",
             )
         kv("Composites with usages", f"{len(records) - empty_usages}/{len(records)}")
         kv("Characters manifest", str(char_path))
         kv("Composites manifest", str(comp_path))
         kv("Scenes manifest", str(scene_path))
+        kv("Unresolved review", str(review_path))
         for stage, secs in timings.items():
             kv(f"Timing {stage}", f"{secs:.2f}s")
         return summary

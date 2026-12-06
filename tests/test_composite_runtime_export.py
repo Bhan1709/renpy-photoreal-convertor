@@ -459,3 +459,43 @@ def test_grounded_cover_must_be_complete() -> None:
     body = _p011_body()
     assert '_st.get("coverage") == "runtime-resolved"' in body
     assert '_st.get("grounding") == "site"' in body
+
+
+def test_alias_regex_accepts_trailing_comments() -> None:
+    """`$ amberBra = amberDefaultBra  # Amber bra` must resolve as an alias;
+    the un-annotated regex fell through to the opaque branch and poisoned
+    the variable with UNKNOWN after every reset label."""
+    assert r'(?:#.*)?$' in HOOK_RPY
+
+
+def test_random_rhs_enumerates_bounded_candidates() -> None:
+    """`renpy.random.randint(1, 3)` is unknowable for one playthrough, but
+    every value in the range is a state a real playthrough reaches."""
+    assert "_ce_random_candidates" in HOOK_RPY
+    assert r"renpy\.random\.randint" in HOOK_RPY
+    assert r"renpy\.random\.choice" in HOOK_RPY
+    body = HOOK_RPY.split("def _ce_random_candidates", 1)[1].split(
+        "ctx_images = renpy.game.context().images", 1
+    )[0]
+    # Bounded: a huge range must stay UNKNOWN, not explode the state space.
+    assert "hi - lo <= 16" in body
+    assert "len(seq) <= 8" in body
+
+
+def test_random_candidates_wire_into_assignments() -> None:
+    body = HOOK_RPY.split("_tgt = _ce_assign_target(line)", 1)[1].split(
+        "new_zero_run = set(zero_run)", 1
+    )[0]
+    assert "_ce_random_candidates(_rhs) if _op == \"=\" else None" in body
+    assert "frozenset(_cands)" in body
+
+
+def test_site_pass_expands_random_candidates() -> None:
+    """One base combo per candidate combination, bounded; overflow keeps the
+    first candidate of every choice dim and is counted."""
+    body = HOOK_RPY.split("per_dim_choices: dict = {}", 1)[1].split(
+        "for _citem in combo_list:", 1
+    )[0]
+    assert "_n > 8" in body
+    assert '"random_candidates_truncated"' in body
+    assert "_ce_max" not in body.lower().split("_n > 8")[0][-200:]

@@ -1494,3 +1494,61 @@ rendered across **417 composites** (6,587 planned; 1,215 phantom states
 fewer than v11.2), 0 render errors, no coverage-truncation warnings,
 parity **18/18**, **141 tests**, ruff and mypy clean. Emma's `emXS1V1`
 still has exactly the seven scene-authored states.
+
+## 25. Round 22 — unresolved-state resolution and review file (hook v11.4)
+
+The user asked for an analysis of the states the export records but never
+renders, a resolution pass over everything resolvable, and a durable
+diagnosis for the rest.
+
+### Root causes (v11.3 shard)
+
+- **Clear-the-CG leftovers (124 states, 33 composites)**: a run of
+  0/False assignments followed by a show makes the walk mark every
+  un-cleared dim of that image UNKNOWN — the store value is a leftover of
+  the previous scene, unknowable from a fresh-seed path. Rendering with
+  defaults or values borrowed from other sites would fabricate a state.
+- **Condition-coupled defaults (19 states)**: an ungrounded dim's declared
+  default provably suppresses a layer the site's own condition family
+  selects (assumption evidence present).
+- **Random dims**: `randomPuzzle = renpy.random.randint(1, 3)` poisoned
+  every tile composite (`tile1`-`tile7`, `tileEnd`) with UNKNOWN.
+- **Comment-suffixed aliases**: `$ amberBra = amberDefaultBra  # Amber
+  bra` fell through the alias regex to the opaque-assignment branch and
+  poisoned the variable after every reset label.
+- **Missing source files**: 33 states reference files absent from the
+  staged game and its extracted archives (defined-but-unused or cut art);
+  14 further states render WITHOUT their missing layers (hazel `boobs1`,
+  isaXS3 `eyesC`, ...) — the renderer already omits-and-annotates, and
+  the manifest records the omission per state.
+- **Screen errors**: `_image_attributes` is Ren'Py's own developer screen
+  (reads a scene layer that does not exist headless — not a game asset);
+  `dndInteractionUI` raises NameError on `dndCurrentAdventure`, defined
+  only after an adventure starts.
+
+### Implemented (hook v11.4)
+
+- **Random candidates**: `renpy.random.randint(a, b)` (span ≤ 16) and
+  `renpy.random.choice(<literal>)` (≤ 8 items) resolve to bounded
+  candidate sets; the site pass emits one state per candidate combination
+  (≤ 8 per site, truncation counted). Every candidate is a state a real
+  playthrough reaches — faithful, unlike a guessed single value.
+- **Alias regex accepts trailing comments**; compound assignments strip a
+  comment-only RHS tail (quote-aware).
+- **`unresolved_review.json`** (reports dir): every unresolved state with
+  its dims, cause (`store-value-unknown` / `condition-coupled-default`),
+  evidence and sites; every screen error with a human diagnosis; every
+  missing-component state (`rendered-without` / `skipped-all-components-
+  missing`); and the condition-only composites whose default state has no
+  visible layers.
+
+### Result
+
+Clean `--gui-filter all` run: **6,570 states** rendered across **417
+composites**, 0 render errors, no coverage-truncation warnings. The tile
+composites resolve into three candidate states each (kept in the manifest
+as GUI-filtered — they are `gui/tilePuzzle` assets); unresolved states
+dropped 148 -> **143** across 44 -> **33 tags**; screen errors 3 -> **2**
+(`_image_attributes`, `dndInteractionUI` — both diagnosed in the review
+file). Parity 18/18; 146 tests; ruff and mypy clean. Emma's `emXS1V1`
+keeps its seven states and Samantha's phantom files stay gone.

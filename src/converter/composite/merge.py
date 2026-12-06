@@ -19,9 +19,12 @@ import hashlib
 import json
 import re
 from collections import Counter, defaultdict
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
+
+from converter.utility.immutability import freeze_mapping
 
 from .gui_filter import GUI_FILTER_MODES, classify_and_filter, is_gui_asset
 from .models import ComponentRef
@@ -59,6 +62,7 @@ class ShardData:
     image_defs: list[dict[str, Any]]
     usages: list[dict[str, Any]]
     characters: list[dict[str, Any]]
+    errors: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _safe(text: str, maxlen: int) -> str:
@@ -75,6 +79,7 @@ def load_shard(path: Path) -> ShardData:
     image_defs: list[dict[str, Any]] = []
     usages: list[dict[str, Any]] = []
     characters: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
     with path.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             line = line.strip()
@@ -93,7 +98,15 @@ def load_shard(path: Path) -> ShardData:
                 usages.append(rec)
             elif rtype == "character":
                 characters.append(rec)
-    return ShardData(meta=meta, image_defs=image_defs, usages=usages, characters=characters)
+            elif rtype == "error":
+                errors.append(rec)
+    return ShardData(
+        meta=meta,
+        image_defs=image_defs,
+        usages=usages,
+        characters=characters,
+        errors=errors,
+    )
 
 
 def to_component_ref(comp: dict[str, Any]) -> ComponentRef:
@@ -988,3 +1001,169 @@ def plan_composites(
 def _shown_directly(usages: list[dict[str, Any]]) -> bool:
     """True when any usage actually displays the image (show/scene)."""
     return any(u.get("statement") in ("show", "scene") for u in usages)
+
+
+def build_unresolved_review(
+    shard: ShardData, records: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """Diagnose everything the pipeline could not render, for human review.
+
+    Three classes land here:
+
+    - unresolved STATES: the walk could not compute a dimension's store
+      value, so the state is real but was never rendered (the hook records
+      them with ``renderable: false`` and the manifest keeps them);
+    - screen-evaluation ERRORS: a screen the export could not evaluate at all;
+    - MISSING components: states whose source files do not exist in the
+      staged game (rendered without them when possible, skipped when the
+      missing file was the only layer).
+    """
+    # Human-readable diagnoses for the screen evaluations the export could not
+    # complete. Keyed by the screen name from the shard's error records; a name
+    # missing from this map falls back to a generic entry in the review file.
+    _SCREEN_ERROR_DIAGNOSES: Mapping[str, str] = cast(
+        Mapping[str, str],
+        freeze_mapping({
+        "_image_attributes": (
+            "Ren'Py's own developer screen (renpy/common/_developer/developer.rpym). "
+            "It reads the scene lists' 'bottom' layer, which does not exist in the "
+            "headless export context. Not a game composite - no action needed."
+        ),
+        "dndInteractionUI": (
+            "A screen condition reads 'dndCurrentAdventure', which the game "
+            "defines only after a D&D adventure starts; at export time the store "
+            "has no value and the evaluation raises NameError. Human review: "
+            "confirm the intended game-start value and add a 'default' statement."
+        ),
+        "tilePuzzle": (
+            "A screen condition reads 'randomPuzzle', which the game defines only "
+            "inside the puzzle label; at export time the evaluation raises "
+            "NameError. The tile composites (tile1-tile7, tileEnd) are resolved "
+            "from the walked label path instead."
+        ),
+        }),
+    )
+
+    _UNRESOLVED_CAUSES: Mapping[str, str] = cast(
+        Mapping[str, str],
+        freeze_mapping({
+        "condition-coupled-default": (
+            "An ungrounded dimension's declared default provably suppresses a "
+            "layer the site's own condition family selects (see evidence). The "
+            "store value is a guess, so the state is recorded but never rendered."
+        ),
+        "store-value-unknown": (
+            "The walked path holds no value for these dimensions - typically "
+            "after a 'clear the CG' run of 0/False assignments, where the "
+            "un-cleared dims are leftovers of the previous scene and a "
+            "fresh-seed path cannot know them without cross-label dataflow. "
+            "Substituting defaults or values observed at other sites would "
+            "fabricate a state, so the state is recorded but never rendered."
+        ),
+        }),
+    )
+    unresolved: list[dict[str, Any]] = []
+    for idef in shard.image_defs:
+        states = idef.get("states") or []
+        if not any(st.get("renderable") is False for st in states):
+            continue
+        for st in states:
+            if st.get("renderable") is not False:
+                continue
+            evidence = st.get("assumption_evidence") or []
+            cause = "condition-coupled-default" if evidence else "store-value-unknown"
+            sites: list[str] = []
+            for pb in st.get("produced_by") or []:
+                loc = "{}:{}".format(pb.get("label") or pb.get("file"), pb.get("line"))
+                if loc not in sites:
+                    sites.append(loc)
+            unresolved.append(
+                {
+                    "composite": idef.get("name"),
+                    "attrs": st.get("attrs") or [],
+                    "state_tag": st.get("state_tag"),
+                    "unresolved_dims": st.get("assumed_dims") or [],
+                    "cause": cause,
+                    "explanation": _UNRESOLVED_CAUSES[cause],
+                    "evidence": [
+                        {
+                            "selected": e.get("selected"),
+                            "ungrounded_dim": e.get("ungrounded_dim"),
+                            "missing_condition": e.get("missing_condition"),
+                            "declared_default": e.get("default"),
+                        }
+                        for e in evidence[:8]
+                    ],
+                    "sites": sites[:12],
+                }
+            )
+
+    screen_errors: list[dict[str, Any]] = []
+    for err in shard.errors:
+        where = str(err.get("where") or "")
+        screen = where.split(":", 1)[1] if ":" in where else where
+        text = str(err.get("error") or "")
+        diagnosis = _SCREEN_ERROR_DIAGNOSES.get(screen)
+        if diagnosis is None:
+            err_type = (
+                "NameError" if "NameError" in text else "evaluation failure"
+            )
+            diagnosis = f"Unhandled screen-evaluation failure ({err_type})."
+        screen_errors.append(
+            {
+                "screen": screen,
+                "diagnosis": diagnosis,
+                "error_tail": text[-1200:],
+            }
+        )
+
+    missing: list[dict[str, Any]] = []
+    skipped_no_layers: list[str] = []
+    for rec in records:
+        for st in rec.get("states") or []:
+            status = st.get("status")
+            err_text = str(st.get("error") or "")
+            if status == "rendered" and (
+                st.get("missing_components") or err_text
+            ):
+                missing.append(
+                    {
+                        "composite": rec.get("name"),
+                        "state": st.get("suffix"),
+                        "action": "rendered-without",
+                        "detail": st.get("missing_components") or err_text,
+                    }
+                )
+            elif status == "skipped":
+                if "missing" in err_text:
+                    missing.append(
+                        {
+                            "composite": rec.get("name"),
+                            "state": st.get("suffix"),
+                            "action": "skipped-all-components-missing",
+                            "detail": err_text,
+                        }
+                    )
+                elif "no visible layers" in err_text:
+                    skipped_no_layers.append(str(rec.get("name")))
+
+    return {
+        "schema": 1,
+        "hook_version": (shard.meta or {}).get("hook_version"),
+        "note": (
+            "Human-review list of everything the composite export could not "
+            "render, with the diagnosed reason. Unresolved states are kept in "
+            "composites.json but never rendered."
+        ),
+        "summary": {
+            "unresolved_states": len(unresolved),
+            "unresolved_composites": len({u["composite"] for u in unresolved}),
+            "screen_errors": len(screen_errors),
+            "missing_component_states": len(missing),
+            "skipped_no_visible_layers": len(skipped_no_layers),
+        },
+        "unresolved_states": unresolved,
+        "screen_errors": screen_errors,
+        "missing_component_states": missing,
+        "skipped_no_visible_layers": sorted(set(skipped_no_layers)),
+    }
