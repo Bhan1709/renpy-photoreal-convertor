@@ -262,7 +262,7 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
             }
             for extra_key in ("symbolic_overrides", "state_tag", "missing_groups",
                               "missing_always_count", "produced_by", "grounded_by",
-                              "progress_gated"):
+                              "progress_gated", "grounding"):
                 if st.get(extra_key):
                     worker_state_meta[extra_key] = st[extra_key]
             states.append(RuntimeState(suffix=suffix, components=comps, state=worker_state_meta))

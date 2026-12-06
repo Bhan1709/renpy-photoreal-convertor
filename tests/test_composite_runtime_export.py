@@ -194,6 +194,103 @@ def test_carried_seed_applies_click_assignments_unconditionally() -> None:
     assert "if _av in _ce_tracked_vars" not in body
 
 
+def test_screen_actions_evaluate_parser_ast_keywords() -> None:
+    """Ren'Py parses screen-language keyword values into PARSER AST nodes.
+
+    The old `isinstance(expr, str)` test skipped every action, so the
+    guard-aware static scan registered NOTHING and every click transition
+    came from the evaluated widget tree — which carries no branch context.
+    The photo UI's cock button (guarded by `emXS1Stage == 4`) was then
+    applied at every stage, rendering Emma with a penis sprite over her
+    clothed stage.
+    """
+    body = HOOK_RPY.split("def _ce_screen_action_value(expr, node=None):", 1)[
+        1
+    ].split("def _ce_scan_screen_actions(", 1)[0]
+    assert "_ccache.ast_eval(expr)" in body
+    assert "_slast.compile_expr(loc, py_node)" in body
+    assert "renpy.python.py_eval_bytecode(code)" in body
+    scan = HOOK_RPY.split("def _ce_scan_screen_actions(", 1)[1].split(
+        "def _ce_action_group(", 1
+    )[0]
+    assert "act = _ce_screen_action_value(pair[1], node)" in scan
+    assert "if not isinstance(expr, str):" not in scan
+
+
+def test_evaluated_actions_inherit_guards_by_exact_signature() -> None:
+    """Two buttons can set the same variables to different values under
+    different conditions (Emma's photo UI: the arm button sets stage 2..5,
+    the cock button sets penis 1/2). Matching only the variable set left
+    every one of them unguarded."""
+    body = HOOK_RPY.split("def _ce_register_action(", 1)[1].split(
+        "def _ce_collect_actions(", 1
+    )[0]
+    assert "== _sig" in body
+    assert "if _cands and all(_c == _cands[0] for _c in _cands):" in body
+
+
+def test_carried_seed_requires_the_button_to_be_on_screen() -> None:
+    """A button that only exists under `if photoUIActive:` cannot be
+    clicked where that condition fails, so the store the click carries
+    must come from a site where the button was actually on screen."""
+    body = HOOK_RPY.split("def _ce_seed_carried():", 1)[1].split(
+        "def _ce_seed_carried_fallback():", 1
+    )[0]
+    assert "if _guards and not _ce_click_guards_hold(_guards, _snap):" in body
+    assert "_ce_collect_jump(act, screen_name, acc, guards)" in HOOK_RPY
+    # A persistent gate is a PROGRESS gate: it opens when the player
+    # reaches the scene that sets it, so it must not veto the carry.
+    assert "def _ce_click_guards_hold(guards, site_vals):" in HOOK_RPY
+    assert "_pvals[_p] = True" in HOOK_RPY
+
+
+def test_carried_seed_drops_scene_owned_residue() -> None:
+    """A fresh replay is not another variant of an earlier viewing.
+
+    emGropeReplay produces emXS1Penis 1/2 in its own script. Carrying those
+    values into its opening stage-2/3 renders therefore adds residual
+    session state, not a new scene-authored composite. Values the target
+    never produces must remain carried, and the click's own assignments
+    always win.
+    """
+    body = HOOK_RPY.split("def _ce_seed_carried():", 1)[1].split(
+        "def _ce_seed_carried_fallback():", 1
+    )[0]
+    assert "_owned = _ce_label_assigns(_tgt)" in body
+    assert "if (_rv, repr(_rval)) not in _owned:" in body
+    assert "del _vm[_rv]" in body
+    assert "if _rv in (_acc or {}):" in body
+    assert "_vm[_av] = frozenset([_avv])" in body
+    assigns = HOOK_RPY.split("def _ce_label_assigns(lname):", 1)[1].split(
+        "def _ce_seed_carried():", 1
+    )[0]
+    assert "out.add((m.group(1), repr(val)))" in assigns
+    assert 'if cls == "Label":' in assigns
+
+
+def test_click_into_the_branch_must_keep_the_button_on_screen() -> None:
+    """A click that ENABLES a button must leave the player where that
+    button is still on screen.
+
+    Emma's photo UI: the cock button needs `emXS1Stage == 4` AND
+    `emXS1Penis == 0`. At stage 4 with penis 1 the cock button shows the
+    "penis = 2" action instead. The resolver used the arm button (stage
+    4 -> 5, penis 0) to satisfy `emXS1Penis == 0` — but that click moves
+    the player OUT of the cock button's branch, so the resulting state
+    (stage 5 with a penis sprite) is unreachable.
+    """
+    body = HOOK_RPY.split("def _ce_guards_resolve(", 1)[1].split(
+        "def _ce_candidate_value(", 1
+    )[0]
+    assert "_ce_guard_chain_holds(guards, _cand_env)" in body
+    assert "_cand_env.update(_pv)" in body
+    chain = HOOK_RPY.split("def _ce_guard_chain_holds(", 1)[1].split(
+        "def _ce_click_guards_hold(", 1
+    )[0]
+    assert "for cond in guards or ():" in chain
+    assert "return False" in chain
+
+
 def test_write_and_remove_hook(tmp_path: Path) -> None:
     game = tmp_path / "game"
     game.mkdir()
@@ -308,3 +405,57 @@ def test_read_shard_summary_missing_file(tmp_path: Path) -> None:
     assert sum(counts.values()) == 0
     assert meta is None
     assert errors == []
+
+
+def test_defaults_states_carry_grounding_field() -> None:
+    """Downstream must be able to refuse a defaults-resolved state: the
+    four-arm Samantha phantoms were published under plain attribute names
+    because nothing distinguished them from site-grounded states."""
+    assert 'grounding="defaults"' in HOOK_RPY
+    assert '"grounding": grounding,' in HOOK_RPY
+
+
+def test_site_states_are_marked_grounded() -> None:
+    assert 'grounding="site",' in HOOK_RPY
+
+
+def _p011_body() -> str:
+    return HOOK_RPY.split("Phase P0.11", 1)[1].split(
+        "states, _pg_dropped = progress_gate_filter(states)", 1
+    )[0]
+
+
+def test_defaults_superseded_by_grounded_superset() -> None:
+    """A defaults-resolved state whose attribute set is covered by a
+    site-grounded state is a phantom and is dropped."""
+    body = _p011_body()
+    assert 'issuperset(_attrs)' in body
+    assert '"defaults_states_suppressed"' in body
+    assert '"suppressed_defaults_samples"' in body
+    assert 'reason": "grounded-superset"' in body
+
+
+def test_suppression_keeps_base_and_unresolved_states() -> None:
+    """Only non-empty attribute sets are suppressed (the game-start base
+    state is the completeness gate's baseline), and unresolved records
+    (renderable=False) are never dropped."""
+    body = _p011_body()
+    assert "and _attrs" in body
+    assert '_st.get("renderable", True)' in body
+
+
+def test_same_visual_stack_phantoms_are_dropped() -> None:
+    """Two attribute sets can resolve to the identical wrong image (different
+    group layers, same sources/order); if one is proven phantom, the other
+    must not keep the file alive."""
+    body = _p011_body()
+    assert "_ce_visual_fp" in body
+    assert 'reason": "same-visual-stack"' in body
+
+
+def test_grounded_cover_must_be_complete() -> None:
+    """A partial or unresolved grounded state cannot vouch for a defaults
+    state's attribute set."""
+    body = _p011_body()
+    assert '_st.get("coverage") == "runtime-resolved"' in body
+    assert '_st.get("grounding") == "site"' in body

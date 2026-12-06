@@ -636,11 +636,13 @@ and the parity gate.
   click pool is built per screen and resolved once per site, with cached
   guard evaluations — the phase must not run out of budget, because a
   screen that is skipped is emitted with zero states.
-- **The per-screen state cap is 256** (`RENPY_EXPORT_SCREEN_STATE_CAP`).
-  The mid-scene capture made the screens legitimately stateful (`giXS1` has
-  ~200 distinct renderings) and the old cap of 64 silently dropped the
-  rest. Every screen that reaches the cap is named in the summary
-  (`screens_state_capped`) and warned about.
+- **The per-screen state cap is 1024** (`RENPY_EXPORT_SCREEN_STATE_CAP`;
+  256 until round 20, when the faithful album carries pushed the photo-UI
+  screens past it; `scXS1` needs 535 states). The mid-scene capture made
+  the screens legitimately stateful (`giXS1` has ~200 distinct renderings)
+  and the old cap of 64 silently dropped the rest. Every screen that
+  reaches the cap is named in the summary (`screens_state_capped`) and
+  warned about.
 
 
 
@@ -927,3 +929,89 @@ Status (Dec 2026): implemented; measured in §22 of the analysis report.
 - Carried forward: `runtime_probe.py` (second bootstrap, opt-in path),
   static-pipeline classification parity (labelled in its manifest), and a
   py2 hook port (out of scope now that the floor is explicit).
+
+## 28. Phase 20 — guarded actions and scene-entry stores (v11.2)
+
+Status (Dec 2026): implemented; investigation and measurements are in §23
+of the analysis report.
+
+- **Evaluate screen-language keyword expressions as the engine does.**
+  `action`, `alternate`, and `clicked` values are parser AST nodes, not
+  necessarily strings. `_ce_screen_action_value` uses `ccache.ast_eval`,
+  `slast.compile_expr`, and `renpy.python.py_eval_bytecode`; construction
+  of the action is side-effect-free. This restores the static scan's
+  branch guards instead of relying solely on the already-filtered widget
+  tree.
+- **Inherit guards by exact transition signature.** The evaluated tree's
+  action first matches the static transition's complete `(variables,
+  values)` signature. A variable-set match is only a fallback when all
+  candidates agree on the guard chain.
+- **A branch-enabling click must preserve the whole guard chain.** When
+  `_ce_guards_resolve` borrows a pool click to satisfy a failing guard,
+  `_ce_guard_chain_holds` evaluates the resulting state against every
+  guard of the button being applied. A click that leaves the button's
+  branch cannot enable that button.
+- **Carry sites must be able to show the clicked button.** Jump actions
+  retain their guard chain. A site vetoes the carry only when its known
+  values contradict a guard; unknown variables and pure-persistent
+  progress gates do not veto. Rejected sites are counted in
+  `walk_carried_sites_guard_rejected`.
+- **A fresh replay does not inherit scene-owned residue.** Ren'Py ordinary
+  variables can survive `Jump`, so a replay button may carry values from
+  an earlier viewing into the target's opening render. Those are not
+  independent scene-authored variants for this export. The seed drops a
+  carried value when `_ce_label_assigns` proves the target label produces
+  that exact value itself. Values the target never produces remain carried
+  (caller-established bodies/outfits), the declared default is retained,
+  and the click's own assignments always override the store. Drops are
+  counted in `walk_carried_residue_dropped`.
+- **The per-screen cap is 1024.** Album carries produce 278
+  `arXS2` states and 535 `scXS1` states; 512 still truncated `scXS1`.
+  Reaching the cap remains a loud coverage warning.
+- **Opt-in diagnostics**: `RENPY_EXPORT_DEBUG_ACTIONS=<screens>` writes
+  the registered transitions/guards and the named screens' per-site guard
+  verdicts beside the shard. It is off by default and its output is a
+  temporary diagnostic, not a manifest input.
+
+Validation: a clean `--gui-filter all` run rendered 7,766 states across
+417 composites with zero render errors and no coverage-truncation warnings;
+parity 18/18, 134 tests, ruff and mypy clean. Emma's `emXS1V1` contains
+exactly the seven
+scene-authored states, and all four reported residue composites are gone.
+
+## 29. Phase 21 — grounding verdicts and phantom suppression (v11.3)
+
+Status (Dec 2026): implemented; investigation and measurements are in §24
+of the analysis report.
+
+- **Every state carries a grounding verdict.** `grounding: "site"` when
+  the state's variable values include at least one dimension grounded
+  from a walked site's store snapshot; `grounding: "defaults"` when the
+  stack was resolved from the declared store defaults (the game-start
+  base state and the observed-attribute-set pass). The merge copies the
+  field into `composites.json states[].state`, so a consumer can refuse
+  a defaults state in favor of a grounded one.
+- **A defaults state covered by a grounded state is a phantom.** When a
+  show/say site grounds only some dimensions, the observed attribute set
+  is still resolved with the declared defaults for the rest. Those
+  defaults can contradict the script's own discipline (bare-arm layers
+  under a sleeved hoodie). The hook drops a defaults-resolved state when
+  a complete site-grounded state's attribute set is a superset, then
+  drops any other defaults state with the same rendered pixel stack
+  (same sources, order and transforms; zorder values and group metadata
+  are ignored, since different group members land at different layer
+  indexes but render identically).
+- **The base state is never suppressed.** The attribute-less game-start
+  state is the completeness gate's baseline; only non-empty attribute
+  sets are dropped. Unresolved records (`renderable: false`) are never
+  dropped either.
+- **Suppression is measured, not silent.** Each affected image reports
+  `defaults_states_suppressed` and up to 16 `suppressed_defaults_samples`
+  (attribute set + reason) in its `state_budget`.
+
+Validation: a clean `--gui-filter all` run rendered 6,551 states across
+417 composites with zero render errors and no coverage-truncation
+warnings; parity 18/18, 141 tests, ruff and mypy clean. Sam's `sa`
+composite shrank from 33 to 18 states, all three reported four-arm
+phantom files are gone, and Emma's `emXS1V1` still has exactly the seven
+scene-authored states.

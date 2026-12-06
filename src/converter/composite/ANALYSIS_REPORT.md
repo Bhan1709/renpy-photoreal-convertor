@@ -660,11 +660,13 @@ capture the screens legitimately became stateful — `giXS1` alone has ~200
 distinct renderings — so **14 screens hit the cap** and the states beyond
 it were silently dropped (the truncation was visible only as a count).
 
-The cap is now **256** (`RENPY_EXPORT_SCREEN_STATE_CAP`), the screens that
-reach it are named in the run summary (`screens_state_capped`), and a run
-that hits it prints a loud warning. The cap stays as a bound on the render
-work; the global per-image state budget (`RENPY_EXPORT_STATE_BUDGET`)
-bounds the total.
+The cap is now **1024** (`RENPY_EXPORT_SCREEN_STATE_CAP`; it was 256
+until round 20, when the faithful album carries pushed the photo-UI
+screens past it — `arXS2` 86 -> 278, `scXS1` 96 -> 535; a 512-cap run
+still truncated `scXS1`), the screens that reach it are named in the run
+summary (`screens_state_capped`), and a run that hits it prints a loud
+warning. The cap stays as a bound on the render work; the global per-image
+state budget (`RENPY_EXPORT_STATE_BUDGET`) bounds the total.
 
 ### 13.6 Budget rebalance (the screen phase was silently truncating)
 
@@ -1273,3 +1275,222 @@ Deliberately not taken: `runtime_probe.py` (a second, engine-uninitialised
 bootstrap feeding an opt-in static path — fix-or-delete is a separate
 decision), the static pipeline's classification parity (now labelled
 `gui_evidence: static`), and a py2 port of the hooks (the floor is 8.x).
+
+## 23. Round 20 — guarded screen actions, scene-entry stores
+
+The user spot-checked four Emma composites and reported them wrong:
+
+- `emXS1V1__v_emXS1Penis_1_emXS1Stage_2_photoUIActive_False.webp`
+- `emXS1V1__v_emXS1Penis_1_emXS1Stage_3_photoUIActive_False.webp`
+- `emXS1V1__v_emXS1Penis_2_emXS1Stage_2_photoUIActive_False.webp`
+- `emXS1V1__v_emXS1Penis_2_emXS1Stage_3_photoUIActive_False.webp`
+
+All four show a penis sprite over Emma's clothed stage (`inPants.png` /
+`inPanties.png`). The investigation found two real guard-resolver defects
+and a separate replay-entry policy issue: values left over from an earlier
+viewing were being treated as independent variants of a fresh replay.
+
+### Ground truth
+
+`screen emXS1V1` (`game/xxx.rpy:166`) draws the stage and penis layers
+independently:
+
+```
+if emXS1Stage == 1: add inPockets.png     # ... 2 inPants, 3 inPanties,
+if emXS1Stage == 4: add naked.png          #     5 onPanties
+if emXS1Penis == 1: add penis1.png
+elif emXS1Penis == 2: add penis2.png
+if photoUIActive:
+    imagebutton:                          # the ARM button
+        if   emXS1Stage == 1: action SetVariable("emXS1Stage", 2)
+        elif emXS1Stage == 2: action SetVariable("emXS1Stage", 3)
+        elif emXS1Stage == 3: action SetVariable("emXS1Stage", 4)
+        elif emXS1Stage == 4: action SetVariable("emXS1Stage", 5), SetVariable("emXS1Penis", 0)
+        else:                   action SetVariable("emXS1Stage", 1)
+    if emXS1Stage == 4:                    # the COCK button
+        imagebutton:
+            if   emXS1Penis == 0: action SetVariable("emXS1Penis", 1)
+            elif emXS1Penis == 1: action SetVariable("emXS1Penis", 2)
+            else:                   action SetVariable("emXS1Penis", 0)
+```
+
+The cock button exists only at stage 4, and the arm button resets the
+penis when it leaves stage 4. Those constraints make the old stage-5 /
+penis-1 photo-UI state a real chimera. The stage-2/3 states have a
+different source: the replay label's carried entry store.
+
+### Defect 1 — the guard-aware static scan was dead
+
+`_ce_scan_screen_actions` walked each screen's AST and collected actions
+with their enclosing branch conditions, but required the keyword value to
+be a string:
+
+```python
+expr = pair[1]
+if not isinstance(expr, str):
+    continue
+```
+
+Ren'Py parses screen-language keyword values into parser AST nodes
+(`renpy.ast.PyExpr` for a simple expression), not plain strings. The engine
+compiles them with `ccache.ast_eval` and `slast.compile_expr`. The string
+test therefore skipped every action and the guard-aware scan registered
+nothing.
+
+After the fix, the same screen produces the transitions with their guards:
+
+```
+{'emXS1Penis': '1'}  GUARDS: ['photoUIActive', 'emXS1Stage == 4', 'emXS1Penis == 0']
+{'emXS1Stage': '5', 'emXS1Penis': '0'}  GUARDS: ['photoUIActive', 'emXS1Stage == 4']
+{'photoUIActive': 'False'}  GUARDS: ['photoUIActive']
+```
+
+With the scan dead, every click transition came from the evaluated widget
+tree, which has no branch context: the tree had already been filtered by
+the branch conditions, so the transition was recorded unguarded and could
+be applied at every state of the screen.
+
+A second defect hid behind it: `_ce_register_action` inherited static
+guards by matching only the variable set and requiring unanimity. Emma's
+photo UI has two buttons over the same variables with different values
+(arm: stage 2..5, cock: penis 1/2), so no candidate set was unanimous and
+no guard was inherited. Inheritance now matches the exact
+`(variables, values)` signature first, with the unanimous variable-set
+match retained as fallback.
+
+### Defect 2 — a branch-enabling click could leave the branch
+
+When a guard failed, `_ce_guards_resolve` searched the click pool for a
+click that could establish the missing value. For the cock button's
+`emXS1Penis == 0` guard it accepted the arm button (`emXS1Stage = 5`,
+`emXS1Penis = 0`) even though that click leaves the cock button's
+`emXS1Stage == 4` branch. The resulting stage-5 / penis-1 state is not
+reachable.
+
+`_ce_guard_chain_holds` now evaluates the candidate against ALL guards of
+the button being applied. As before, an unjudgeable guard is not treated
+as a veto.
+
+### Source 3 — a fresh replay inherited the previous viewing's residue
+
+The four stage-2/3 x penis-1/2 states from `emGropeReplay` were not
+click-derived (`grounded_by` was null). They came from the store carried
+by the replay button:
+
+1. `emGropeReplay` sets `emXS1Stage = 2` and shows `emXS1V1` at
+   `eventReplays.rpy:581-582`; it sets `emXS1Stage = 3` at line 590.
+2. It assigns `emXS1Penis` only later, at lines 635/645/650.
+3. The label finishes with `emXS1Penis = 1` and jumps to `endReplay`,
+   which opens the photo album (line 8356).
+4. A later replay click can therefore carry the earlier viewing's penis
+   value back into the opening stages.
+
+Ren'Py can retain those ordinary store values in a live session, but that
+does not make them independent scene-authored variants for this export.
+The user confirmed that these residual states are unwanted. The seed now
+drops a carried value when the target label's own script produces that
+exact value: the scene establishes it itself, so the earlier viewing must
+not add another opening-state variant. The click's own assignments always
+win, and values the target never produces (a caller-established body or
+outfit, for example) remain carried. The regression test is
+`test_carried_seed_drops_scene_owned_residue`.
+
+### Implemented (hook v11.2)
+
+- **Screen-language keyword evaluation**: parser AST nodes are compiled
+  the way the engine compiles them (`ccache.ast_eval` ->
+  `slast.compile_expr` -> `renpy.python.py_eval_bytecode`), so the static
+  scan registers the screen's real guarded transitions.
+- **Exact-signature guard inheritance** for evaluated widget actions.
+- **Whole-chain guard validation** for branch-enabling clicks.
+- **Guard-aware carried seeding**: a carry site is rejected only when the
+  site's known values contradict the button's guards. Unknown variables
+  and pure-persistent progress gates do not veto.
+- **Scene-entry carry stores**: scene-owned residue is removed from a fresh
+  replay's seed; caller-established values the scene never produces remain
+  carried, and the click's own assignments are never dropped.
+- **Per-screen cap measurement**: the album carries moved the
+  photo-UI screens past the old 256-state cap (`arXS2` 86 -> 278; `scXS1`
+  96 -> 535). The cap is now **1024** by default; any remaining truncation
+  is reported loudly.
+
+Full run (`--clean --mode both --gui-filter all`): **7,766 states** across
+**417 composites**, 0 render errors, no coverage-truncation warnings,
+parity **18/18**, **134 tests**, ruff and mypy clean. The final Emma
+composite has exactly
+the seven scene-authored states: stages 1-5, plus stage 4 with penis 1
+and 2. All four reported stage-2/3 files and the unreachable stage-5 /
+penis / photo-UI file are gone.
+
+## 24. Round 21 — defaults-only phantom states (hook v11.3)
+
+The user spot-checked three Samantha composites and reported them wrong:
+
+- `sa__sb3.webp`
+- `sa__se0.webp`
+- `sa__se3_sm3.webp`
+
+All three render four arm shapes: the two bare-arm layers plus the two
+sleeves painted into `hoodieL.png`. The compositor is faithful — every
+layer and z-order matches `characters.rpy:7113-7489` — but the STATE is
+one no playthrough displays.
+
+### Ground truth
+
+`layeredimage sa` draws the arm layers from store variables:
+
+- `samaArmL/R` 1-11 select bare-arm images; 100 (the reset default)
+  selects none — the hoodie's painted sleeves are the arms.
+- `hoodieL.png` is a full hoodie with both sleeves; `sleeve3.png` adds
+  an extra short sleeve.
+
+The script's own discipline never produces bare arms under the hoodie:
+`samaResetDefault` sets `samaArmL/R = 100` with `samaHoodie = True`
+(`characters.rpy:7491-7510`), `undressSama` sets `samaHoodie = False`
+with arms 1 (`7522-7524`), and the shop scene sets arms to 100
+(`quests.rpy:5942-5944`) immediately before the only `show sa se3 sm3`
+(`5951`). The DECLARED class defaults, however, are `samaArmL/R = 1`
+with `samaHoodie = True` (`7096-7107`) — exactly the invalid
+combination.
+
+### Mechanism
+
+The observed-attribute-set pass resolves each attribute set the walk
+recorded with the store's declared defaults for every dimension the set
+does not mention. `sa se3 sm3` (grounded at arms=100 by the shop site)
+also existed as a defaults-resolved twin with bare arms; both were
+published. Worse, different attribute sets resolved to the SAME wrong
+pixels: `sa__sb3.webp` was the shared output of the `(sb3, sm2)`,
+`(se9, sb3)` and `(sb3)` defaults states.
+
+A per-label walk cannot see across labels (q6's store is shaped by the
+earlier shop scene, gated by `q1Stage >= 30`), so those site snapshots
+cannot ground the arm dimensions — which is why the phantom was
+attached to the q6/q12 say-sites' attribute sets too.
+
+### Implemented (hook v11.3)
+
+- **Grounding verdict on every state**: `grounding: "site"` when at
+  least one dimension was grounded from a walked site snapshot,
+  `grounding: "defaults"` otherwise. The field survives the merge into
+  `composites.json`, so a consumer can refuse a defaults state in favor
+  of a grounded one.
+- **Phantom suppression (P0.11)**: a defaults-resolved state whose
+  attribute set is a subset of a complete site-grounded state's set is
+  dropped, and any other defaults state rendering the same pixel stack
+  (same sources, order and transforms, ignoring group metadata) is
+  dropped with it. The game-start base state is always kept (it is the
+  completeness gate's baseline), unresolved records are never dropped,
+  and every suppression is counted in
+  `state_budget.defaults_states_suppressed` with samples.
+
+For `sa` this removed 15 of 19 defaults states (13 superseded, 2
+same-visual), leaving the base state, three uncovered attribute sets
+now explicitly marked `grounding: "defaults"`, and the 14 grounded
+states. All three reported files are gone.
+
+Full run (`--clean --mode both --gui-filter all`): **6,551 states**
+rendered across **417 composites** (6,587 planned; 1,215 phantom states
+fewer than v11.2), 0 render errors, no coverage-truncation warnings,
+parity **18/18**, **141 tests**, ruff and mypy clean. Emma's `emXS1V1`
+still has exactly the seven scene-authored states.
