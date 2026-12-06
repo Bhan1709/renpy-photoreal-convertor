@@ -477,3 +477,105 @@ def test_plan_states_preserves_grounding_verdict() -> None:
     assert len(states) == 2
     assert states[0].state["grounding"] == "defaults"
     assert states[1].state["grounding"] == "site"
+
+
+def test_build_unresolved_review_classifies_all_classes() -> None:
+    """The review file must separate the three unrenderable classes with a
+    diagnosis each: unknown store values, screen errors, missing files."""
+    from converter.composite.merge import build_unresolved_review, load_shard
+
+    shard_path = _write_shard(
+        Path("shard_review.ndjson"),
+        [
+            _meta(),
+            {
+                "type": "error",
+                "where": "screen-eval:tilePuzzle",
+                "error": "NameError: name 'randomPuzzle' is not defined",
+            },
+            {
+                "type": "image_def",
+                "name": "tile1",
+                "tag": "tile1",
+                "kind": "layeredimage",
+                "components": [],
+                "states": [
+                    {
+                        "attrs": [],
+                        "components": [],
+                        "assumptions": 0,
+                        "coverage": "unresolved",
+                        "renderable": False,
+                        "assumed_dims": ["randomPuzzle"],
+                        "produced_by": [
+                            {"file": "game/script.rpyc", "line": 10, "label": "puzzleStart"}
+                        ],
+                    }
+                ],
+            },
+            {
+                "type": "image_def",
+                "name": "kat",
+                "tag": "kat",
+                "kind": "layeredimage",
+                "components": [],
+                "states": [
+                    {
+                        "attrs": ["km3"],
+                        "components": [],
+                        "assumptions": 0,
+                        "coverage": "unresolved",
+                        "renderable": False,
+                        "assumed_dims": ["kateyTop"],
+                        "assumption_evidence": [
+                            {
+                                "selected": "kateyBra=0",
+                                "ungrounded_dim": "kateyTop",
+                                "missing_condition": "kateyBra == 0 and kateyTop == 0",
+                                "default": "1",
+                            }
+                        ],
+                    }
+                ],
+            },
+        ],
+    )
+    shard = load_shard(shard_path)
+    records = [
+        {
+            "name": "bgEntrance",
+            "tag": "bgEntrance",
+            "states": [
+                {
+                    "suffix": "__base",
+                    "status": "skipped",
+                    "error": "no renderable placements; missing: bgs/bgEntrance.jpg",
+                }
+            ],
+        },
+        {
+            "name": "bgForest2",
+            "tag": "bgForest2",
+            "states": [
+                {
+                    "suffix": "__base",
+                    "status": "rendered",
+                    "error": "missing components: bgs/forest/bgForest2Morning.jpg",
+                    "missing_components": "missing components: bgs/forest/bgForest2Morning.jpg",
+                }
+            ],
+        },
+    ]
+    review = build_unresolved_review(shard, records)
+    assert review["summary"]["unresolved_states"] == 2
+    assert review["summary"]["screen_errors"] == 1
+    assert review["summary"]["missing_component_states"] == 2
+    causes = {u["composite"]: u["cause"] for u in review["unresolved_states"]}
+    assert causes == {"tile1": "store-value-unknown", "kat": "condition-coupled-default"}
+    assert "randomPuzzle" in review["screen_errors"][0]["diagnosis"]
+    actions = {m["composite"]: m["action"] for m in review["missing_component_states"]}
+    assert actions == {
+        "bgEntrance": "skipped-all-components-missing",
+        "bgForest2": "rendered-without",
+    }
+    shard_path.unlink()

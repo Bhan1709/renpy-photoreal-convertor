@@ -50,6 +50,9 @@ _ALLOWED_MODULE_CALL_NAMES = frozenset(
         "from_dict",
         "frozenset",
         "getLogger",
+        # converter.utility.immutability.freeze_mapping returns a recursively
+        # immutable Mapping (reviewed: every nested container is frozen).
+        "freeze_mapping",
         "object",
         "rstrip",
         "tuple",
