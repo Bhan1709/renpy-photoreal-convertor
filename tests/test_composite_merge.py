@@ -251,7 +251,11 @@ def test_map_usages_unwraps_quoted_expression_name(tmp_path: Path) -> None:
     assert any(u["line"] == 42 for u in mapped["bgRoom"])
 
 
-def test_nested_image_part_is_not_rendered_standalone(tmp_path: Path) -> None:
+def test_nested_image_part_with_states_renders_standalone(tmp_path: Path) -> None:
+    """A nested part with planned states of its own still ships standalone:
+    the registry references the tag, so runtime substitution needs the file
+    even where a parent also bakes the pixels in. The part_of metadata keeps
+    documenting the parents."""
     records = [
         _meta(),
         {
@@ -283,7 +287,10 @@ def test_nested_image_part_is_not_rendered_standalone(tmp_path: Path) -> None:
     by_name = {c.name: c for c in composites}
     part = by_name["homeFurniture"]
     assert part.metadata["part_of"] == ["bgHome"]
-    assert part.metadata["renderable"] is False
+    # With planned states of its own the part renders standalone (the game
+    # registry references the tag), while still documented as a part.
+    assert part.metadata["renderable"] is not False
+    assert part.states
     assert by_name["bgHome"].metadata["renderable"] is not False
 
 
@@ -958,3 +965,190 @@ def test_unresolved_review_omits_art_gaps_when_shard_lacks_them() -> None:
     assert review["summary"]["art_gap_findings"] == 0
     assert review["art_gaps"] == []
     shard_path.unlink()
+
+
+def _part_of_shard_records() -> list[dict]:
+    """A screen consuming one layered image plus one image with no states."""
+    return [
+        _meta(),
+        {
+            "type": "image_def",
+            "name": "drag_sample",
+            "tag": "drag_sample",
+            "kind": "screen",
+            "components": [],
+            "uses_images": ["acorn1Graphic", "butterfly1Purp"],
+            "states": [
+                {
+                    "attrs": [],
+                    "state_tag": "v_tod_4",
+                    "symbolic_overrides": {"itemAcorn1": "0"},
+                    "components": [
+                        {"source": "bgs/home/bg.png", "kind": "file", "zorder": 0}
+                    ],
+                }
+            ],
+        },
+        {
+            "type": "image_def",
+            "name": "acorn1Graphic",
+            "tag": "acorn1Graphic",
+            "kind": "layeredimage",
+            "components": [{"source": "bgs/home/alchemy/acorn1.png", "kind": "file"}],
+            "states": [
+                {
+                    "attrs": [],
+                    "components": [
+                        {"source": "bgs/home/alchemy/acorn1.png", "kind": "file", "zorder": 0}
+                    ],
+                    "assumptions": 0,
+                    "coverage": "runtime-resolved",
+                }
+            ],
+        },
+        {
+            "type": "image_def",
+            "name": "butterfly1Purp",
+            "tag": "butterfly1Purp",
+            "kind": "layeredimage",
+            # No worker states AND no components: nothing to plan, so the
+            # part is consumed by its parent.
+            "components": [],
+            "states": [],
+        },
+    ]
+
+
+def test_part_of_with_states_still_renders_standalone(tmp_path: Path) -> None:
+    """A part with planned states of its own still ships as a standalone
+    sprite: the game's registry references the tag (imagebutton idle, drag
+    child), so runtime substitution needs the file even where a parent also
+    bakes the pixels in - and the parents only render OBSERVED variable
+    combinations, so the conditional part had NO parent pixels at all."""
+    from converter.composite.merge import load_shard, plan_composites
+
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", _part_of_shard_records()))
+    composites, _summaries = plan_composites(shard)
+    acorn = next(c for c in composites if c.name == "acorn1Graphic")
+    assert acorn.metadata["part_of"] == ["drag_sample"]
+    # The planned state is kept and the composite is NOT suppressed.
+    assert len(acorn.states) == 1
+    assert not acorn.metadata.get("renderable") is False
+    assert acorn.states[0].components[0].source == "bgs/home/alchemy/acorn1.png"
+
+
+def test_part_of_without_states_is_skipped_as_part(tmp_path: Path) -> None:
+    """Only a part with no planned state of its own is consumed by its
+    parents; the metadata documents the parents for the skip reason."""
+    from converter.composite.merge import load_shard, plan_composites
+
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", _part_of_shard_records()))
+    composites, _summaries = plan_composites(shard)
+    butterfly = next(c for c in composites if c.name == "butterfly1Purp")
+    assert butterfly.metadata["part_of"] == ["drag_sample"]
+    assert butterfly.metadata["renderable"] is False
+    assert butterfly.states == []
+
+
+def test_zero_state_reasons_are_distinguished(tmp_path: Path) -> None:
+    """A screen whose compiled function raised, a composite whose every
+    state is unresolved, and a genuinely empty composite are three different
+    skip reasons - the generator and review report them separately."""
+    from converter.composite.merge import load_shard, plan_composites
+
+    shard = load_shard(
+        _write_shard(
+            tmp_path / "s.ndjson",
+            [
+                _meta(),
+                {
+                    "type": "image_def",
+                    "name": "dndInteractionUI",
+                    "tag": "dndInteractionUI",
+                    "kind": "screen",
+                    "components": [],
+                    "states": [],
+                },
+                {
+                    "type": "image_def",
+                    "name": "pe",
+                    "tag": "pe",
+                    "kind": "layeredimage",
+                    "components": [],
+                    "states": [
+                        {
+                            "attrs": ["pb5"],
+                            "components": [],
+                            "renderable": False,
+                            "coverage": "unresolved",
+                        }
+                    ],
+                },
+                {
+                    "type": "image_def",
+                    "name": "tile5",
+                    "tag": "tile5",
+                    "kind": "screen",
+                    "components": [],
+                    "states": [],
+                },
+                {
+                    "type": "error",
+                    "where": "screen-eval:dndInteractionUI",
+                    "error": "Traceback (most recent call last):\n"
+                    "  File ...\nNameError: name 'dndCurrentAdventure' is not defined",
+                },
+            ],
+        )
+    )
+    composites, _summaries = plan_composites(shard)
+    by = {c.name: c for c in composites}
+    assert by["dndInteractionUI"].metadata["screen_eval_failed"].endswith(
+        "NameError: name 'dndCurrentAdventure' is not defined"
+    )
+    assert by["pe"].metadata["all_states_unresolved"] is True
+    assert "screen_eval_failed" not in by["tile5"].metadata
+    assert "all_states_unresolved" not in by["tile5"].metadata
+
+
+def test_review_part_of_bucket(tmp_path: Path) -> None:
+    """The review's skipped_no_visible_layers bucket collects only genuine
+    no-layers composites; a part consumed by its parents is listed with its
+    parents under part_of_skipped."""
+    from converter.composite.merge import build_unresolved_review, load_shard
+
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", [_meta()]))
+    records = [
+        {
+            "name": "butterfly1Purp",
+            "tag": "butterfly1Purp",
+            "metadata": {"part_of": ["edgeScroll"]},
+            "states": [
+                {
+                    "suffix": "__base",
+                    "status": "skipped",
+                    "error": "part of edgeScroll - the part has no renderable "
+                    "default state of its own and no parent state renders it",
+                }
+            ],
+        },
+        {
+            "name": "tile5",
+            "tag": "tile5",
+            "metadata": {},
+            "states": [
+                {
+                    "suffix": "__base",
+                    "status": "skipped",
+                    "error": "default state resolves to no visible layers "
+                    "(all conditions false under game defaults)",
+                }
+            ],
+        },
+    ]
+    review = build_unresolved_review(shard, records)
+    assert review["skipped_no_visible_layers"] == ["tile5"]
+    assert review["summary"]["skipped_no_visible_layers"] == 1
+    assert review["summary"]["part_of_skipped"] == 1
+    assert review["part_of_skipped"][0]["composite"] == "butterfly1Purp"
+    assert review["part_of_skipped"][0]["parents"] == ["edgeScroll"]

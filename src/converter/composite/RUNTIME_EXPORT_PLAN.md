@@ -1126,3 +1126,29 @@ Validation: default run rendered 7,376 states across 417 composites with
 0 render errors and no truncation warning; parity 18/18; 167 tests; ruff
 and mypy clean. The detector reports 51 findings across 81 states —
 game-art decisions for human review (`unresolved_review.json`).
+
+## 33. Phase 25 — part_of recovery and honest skip reasons (v11.7)
+
+The verified audit: `part_of` suppression never checked whether a parent
+actually renders the part (parents only render OBSERVED variable
+combinations), so 67 parts had no pixels anywhere, and the generator
+collapsed five skip decisions into one "no visible layers" message.
+
+- **merge.py `plan_composites`**: `part_of` only sets
+  `renderable: false` when the part has NO planned states of its own;
+  otherwise the part ships standalone (the registry references the tag -
+  runtime substitution needs the file). Zero-state composites are marked
+  `screen_eval_failed` (exception line from the shard) or
+  `all_states_unresolved` instead of falling into one bucket.
+- **generator.py `_skip_reason`**: five distinct reasons - gui-emptied,
+  screen-eval-failed, all-states-unresolved, part-of, genuine
+  no-visible-layers.
+- **Review file**: new `part_of_skipped` section (composite + parents);
+  `skipped_no_visible_layers` collects only genuine no-layers composites.
+
+Validation: default run rendered 7,457 states across 518 composites
+(+101/+81) with 0 render errors and no truncation warning; 44 previously
+lost parts rendered + 3 dedupe aliases; 20 haXS2 parts reference assets
+the game never shipped (Cor-only art), reported honestly as
+missing_component_states (47 -> 67); 15 genuine no-layers, 1 part_of skip
+(teXS1Eyes); parity 18/18; 172 tests; ruff and mypy clean.

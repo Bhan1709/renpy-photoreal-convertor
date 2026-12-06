@@ -104,3 +104,27 @@ label start:
     assert eileen["status"] == "rendered"
     assert eileen["character"] == "Eileen"
     assert any(u["statement"] == "show" for u in eileen["usages"])
+
+
+def test_skip_reason_distinguishes_all_five_decisions() -> None:
+    """Five different decisions must not collapse into one 'no visible
+    layers' message (the part_of mislabel hid 102 parts as 'empty')."""
+    from converter.composite.generator import _skip_reason
+
+    gui_emptied = _skip_reason({"gui_emptied": True, "gui": {"mode": "all"}})
+    assert "stripped by the components half" in gui_emptied
+
+    eval_failed = _skip_reason(
+        {"screen_eval_failed": "NameError: name 'dndCurrentAdventure' is not defined"}
+    )
+    assert "screen evaluation failed" in eval_failed
+    assert "dndCurrentAdventure" in eval_failed
+
+    unresolved = _skip_reason({"all_states_unresolved": True})
+    assert "every planned state is unresolved" in unresolved
+
+    part = _skip_reason({"part_of": ["drag_sample", "interactUI"]})
+    assert part.startswith("part of drag_sample, interactUI")
+
+    empty = _skip_reason({})
+    assert "no visible layers" in empty
