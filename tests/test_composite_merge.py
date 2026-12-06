@@ -579,3 +579,60 @@ def test_build_unresolved_review_classifies_all_classes() -> None:
         "bgForest2": "rendered-without",
     }
     shard_path.unlink()
+
+
+def test_unresolved_review_links_playthrough_captures() -> None:
+    """Path A bridge: an unresolved state whose tag received an engine-
+    resolved playthrough capture must be linked to it in the review file."""
+    from converter.composite.merge import build_unresolved_review, load_shard
+
+    shard_path = _write_shard(
+        Path("shard_review_pt.ndjson"),
+        [
+            _meta(),
+            {
+                "type": "image_def",
+                "name": "pe",
+                "tag": "pe",
+                "kind": "layeredimage",
+                "components": [],
+                "states": [
+                    {
+                        "attrs": ["pm3"],
+                        "components": [],
+                        "assumptions": 0,
+                        "coverage": "unresolved",
+                        "renderable": False,
+                        "assumed_dims": ["penelopeBoobs"],
+                    }
+                ],
+            },
+        ],
+    )
+    shard = load_shard(shard_path)
+    records = [
+        {
+            "name": "pe",
+            "tag": "pe",
+            "states": [
+                {
+                    "suffix": "__pt_abc123",
+                    "state": {
+                        "coverage": "playthrough",
+                        "fingerprint": "abc123",
+                        "attrs": ["pm3"],
+                        "file": "game/social.rpyc",
+                        "line": 9614,
+                    },
+                }
+            ],
+        },
+        {"name": "ha", "tag": "ha", "states": []},
+    ]
+    review = build_unresolved_review(shard, records)
+    u = review["unresolved_states"][0]
+    assert u["playthrough_linked"] is True
+    assert u["playthrough_captures"] == 1
+    assert u["playthrough_examples"][0]["file"] == "game/social.rpyc"
+    assert review["summary"]["unresolved_playthrough_linked"] == 1
+    shard_path.unlink()

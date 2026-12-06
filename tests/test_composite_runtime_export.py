@@ -123,7 +123,9 @@ def test_carried_seed_dedupes_per_click_assignment_set() -> None:
     body = HOOK_RPY.split("def _ce_seed_carried():", 1)[1].split(
         "def _ce_seed_carried_fallback():", 1
     )[0]
-    assert "_pair = (" in body
+    assert "_pair_key = (" in body
+    assert "_ce_carried_pairs.add(_pair_key)" in body
+    assert "len(_snap) >= _ce_start_vm_size[0]" in body
     assert "sorted((k, repr(v)) for k, v in (_acc or {}).items())" in body
 
 
@@ -499,3 +501,162 @@ def test_site_pass_expands_random_candidates() -> None:
     assert "_n > 8" in body
     assert '"random_candidates_truncated"' in body
     assert "_ce_max" not in body.lower().split("_n > 8")[0][-200:]
+
+
+def _pt_click_body() -> str:
+    from converter.composite.playthrough import PLAYTHROUGH_HOOK_RPY
+
+    return PLAYTHROUGH_HOOK_RPY.split("cands = []", 1)[1].split(
+        "except renpy.game.JumpOutException:", 1
+    )[0]
+
+
+def test_playthrough_bypass_enumerates_showing_screens() -> None:
+    """`renpy.current_screen()` is only valid inside a screen's update; from
+    the periodic callback it is None or stale, which made the whole
+    clickable-screen bypass dead code (the intro bus stalled forever)."""
+    body = _pt_click_body()
+    assert 'renpy.get_showing_tags("screens", sort=True)' in body
+    assert "renpy.get_screen(_nm)" in body
+    assert "_cs0 = renpy.current_screen()" in body
+
+
+def test_playthrough_retry_after_new_state() -> None:
+    """Each action gets three blind tries (all re-opened whenever a new
+    visual state is captured): the story advances by re-clicking the same
+    hotspot, and one-try-only trapped the player on fully-explored
+    screens."""
+    body = _pt_click_body()
+    assert 'skey = (sname, marker)' in body
+    assert '_st["tries"].get(skey, 0) >= 3' in body
+    assert '_st["tries"] = {}' in body
+
+
+def test_playthrough_stall_needs_grace_window() -> None:
+    """A full rotation without new states must not finish immediately — a
+    store-side click can unlock visuals a moment later — but ~15 s of
+    unproductive frames is a dead end."""
+    body = _pt_click_body()
+    assert "stalled_screens.append(sname)" in body
+    assert '"no-progress"' in body
+    assert "stall_ticks" in body
+    assert ">= 1800" in body
+
+
+def test_playthrough_persistence_guard_removed() -> None:
+    """The 60-visit guard killed productive camp exploration (interactUI
+    legitimately persists across hotspot clicks); the capture-stall guard
+    and the no-progress grace window are the stop criteria."""
+    body = _pt_full_body()
+    assert "screen_visits" not in body
+
+
+def test_playthrough_hook_still_compiles() -> None:
+    from converter.composite.playthrough import PLAYTHROUGH_HOOK_RPY
+
+    lines = PLAYTHROUGH_HOOK_RPY.replace(
+        "@@GUI_SCREEN_NAMES@@", "('sub', 'stituted')"
+    ).split("\n")
+    start = next(i for i, line in enumerate(lines) if line and line[0] in " \t")
+    body = "\n".join(line.removeprefix("    ") for line in lines[start:])
+    compile(body, "playthrough_hook", "exec")
+
+
+def _pt_full_body() -> str:
+    from converter.composite.playthrough import PLAYTHROUGH_HOOK_RPY
+
+    return PLAYTHROUGH_HOOK_RPY
+
+
+def test_playthrough_action_key_is_semantic_not_address() -> None:
+    """`repr(<store.Jump object at 0x...>)` embeds the instance address,
+    which changes on every re-render; a tried-set keyed on it never filled
+    and the bypass re-clicked the same actions forever."""
+    body = _pt_full_body()
+    assert "def _ce_action_key" in body
+    click = _pt_click_body()
+    assert "repr(getattr(w" not in click
+    assert "_ce_action_key(getattr(w" in click
+    key = body.split("def _ce_action_key", 1)[1].split("def _ce_collect_actions", 1)[0]
+    assert '"label", "target", "name", "screen", "var"' in key
+    assert "0x" not in key
+
+
+def test_playthrough_snapshots_every_tick() -> None:
+    """The camp loop recorded 2,593 clicks and zero states because
+    snapshots only ran on no-click ticks; snapshot first, every tick."""
+    body = _pt_full_body()
+    section = body.split("# --- Clickable-screen bypass", 1)[1]
+    head = section[:400]
+    assert "_ce_snapshot_tags()" in head
+
+
+def test_playthrough_capture_stall_guard() -> None:
+    """A wander that stops producing new visual states must end by budget,
+    not run to the wall clock."""
+    body = _pt_full_body()
+    assert '"no-new-states"' in body
+    assert '_st["last_new_fp_at"] = _st["n"]' in body
+    assert '>= 150' in body
+
+
+
+def test_phase2_start_walk_seeds_game_start_store() -> None:
+    """The engine applies every `default` at init, so a variable the walked
+    path never assigns HOLDS ITS DEFAULT at every later program point. The
+    empty phase-2 seed made the clear-the-CG leftovers mark exactly these
+    dims UNKNOWN (124 never-rendered states)."""
+    body = HOOK_RPY.split("start0 = _ce_start_node", 1)[1].split(
+        "_ce_budget[0] += _ce_walk_budget", 1
+    )[0]
+    assert "defaults_seeded" in body
+    assert "if _vn3 in _ce_tracked_vars" in body
+    assert "_ce_snapshot(_ce_start_vm" in body
+
+
+def test_phase1_label_seeds_stay_fresh() -> None:
+    """Only the `start` walk may enter with the default store. A fresh
+    phase-1 label seed holding defaults would fabricate stacks for labels
+    whose real entry store differs (the q1cg3 leftover class)."""
+    body = HOOK_RPY.split("def _ce_seed_all_labels():", 1)[1].split(
+        "def _ce_seed_carried():", 1
+    )[0]
+    assert "_ce_empty_state()" in body
+    assert "_default_vals" not in body
+
+
+def test_carried_seeding_reruns_after_phase2() -> None:
+    """Click-only labels were seeded from FRESH phase-1 screen stores, so
+    their jump chains inherited stores without the game-start defaults; the
+    carried seeding must re-run after phase 2 grounds the camp sites — with
+    its OWN pass id, because the pair key without it made the second pass
+    return zero seeds."""
+    body = HOOK_RPY.split("Phase 1.5 (carried)", 1)[1].split(
+        "_ce_walk_stats[\"elapsed_s\"]", 1
+    )[0]
+    assert body.count("_ce_seed_carried()") >= 2
+    assert "_CE_CARRIED_TOTAL_CAP = 16000" in HOOK_RPY
+    assert 'len(_snap) >= _ce_start_vm_size[0]' in HOOK_RPY
+    assert "_pair_key = (" in HOOK_RPY
+    assert "len(_snap) >= _ce_start_vm_size[0]" in HOOK_RPY
+
+
+def test_phase2_seed_enters_carried_claim_namespace() -> None:
+    """The per-context claim cap is 4 and phase 1's fresh arrivals had
+    filled every slot; a plain enqueue let the first phase-2 node reject
+    the whole seeded walk. The seed must carry its own claim namespace."""
+    body = HOOK_RPY.split("start0 = _ce_start_node", 1)[1].split(
+        "_ce_budget[0] += _ce_walk_budget", 1
+    )[0]
+    assert '("start-store",)' in body
+
+
+def test_ambient_animation_frames_do_not_count_as_progress() -> None:
+    """Butterfly/lake-FX ATL frames produced 471 'new' states, which
+    perpetually re-opened the click tried-set and defeated the stall
+    guards (922 clicks on one HUD button). Per-tag captures are capped and
+    only a tag's first captures count as progress."""
+    body = _pt_full_body()
+    assert '"tag_counts"' in body
+    assert "> 24:" in body
+    assert "<= 8:" in body
