@@ -443,3 +443,37 @@ def test_plan_states_preserves_worker_state_metadata() -> None:
     assert first["symbolic_overrides"] == {"amberArmR": "1"}
     assert first["state_tag"] == "v_amberArmR_1"
     assert states[1].state["coverage"] == "unobserved-constructible"
+
+
+def test_plan_states_preserves_grounding_verdict() -> None:
+    """P0.11: the worker's grounding field must reach the manifest so a
+    consumer can refuse a defaults-resolved state in favor of a grounded one."""
+    comps = [{"source": "body.png", "kind": "file", "zorder": 0}]
+    grounded_comps = [{"source": "hoodie.png", "kind": "file", "zorder": 0}]
+    image_def = {
+        "name": "sa",
+        "tag": "sa",
+        "kind": "layeredimage",
+        "states": [
+            {
+                "attrs": ["se3", "sm3"],
+                "components": comps,
+                "assumptions": 0,
+                "coverage": "runtime-resolved",
+                "grounding": "defaults",
+            },
+            {
+                "attrs": ["se3", "sm3"],
+                "components": grounded_comps,
+                "assumptions": 0,
+                "coverage": "runtime-resolved",
+                "grounding": "site",
+                "symbolic_overrides": {"samaArmL": "100"},
+                "state_tag": "v_samaArmL_100",
+            },
+        ],
+    }
+    states = plan_states(image_def)
+    assert len(states) == 2
+    assert states[0].state["grounding"] == "defaults"
+    assert states[1].state["grounding"] == "site"
