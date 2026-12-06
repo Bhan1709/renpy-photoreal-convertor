@@ -795,6 +795,18 @@ def plan_composites(
     usages_by_name = map_usages(shard.image_defs, shard.usages)
     tags = character_by_tag(shard.characters)
     gui_screen_names = tuple(shard.meta.get("gui_screen_names") or ())
+    # Screen-name -> eval-error tail: a screen whose compiled function
+    # raised (missing store default) produces zero states, and the honest
+    # skip reason is the exception - not "no visible layers under game
+    # defaults", which is a different decision entirely.
+    screen_eval_errors: dict[str, str] = {}
+    for _err in shard.errors:
+        _where = str(_err.get("where") or "")
+        if _where.startswith("screen-eval:"):
+            _lines = str(_err.get("error") or "").strip().splitlines()
+            screen_eval_errors[_where.split(":", 1)[1]] = (
+                _lines[-1][:200] if _lines else "evaluation failed"
+            )
     # Image name -> that image's own component paths: what lets a screen's
     # STATIC references be judged as assets instead of dead names.
     registry_sources: dict[str, list[str]] = {}
@@ -833,13 +845,30 @@ def plan_composites(
     for image_def in shard.image_defs:
         states = plan_states(image_def)
         if not states:
-            # Nothing renderable (e.g. ParameterizedText) — still manifest it.
+            # Nothing renderable (e.g. ParameterizedText) — still manifest
+            # it, with the honest reason: a screen whose evaluation raised,
+            # a composite whose every state is unresolved, and a composite
+            # whose components are all hidden under game defaults are three
+            # different decisions (the generator reports them separately).
             raw_sources = [
                 str(c.get("source"))
                 for c in image_def.get("components") or []
                 if isinstance(c, dict) and c.get("source")
             ]
             verdict = _classify(image_def, raw_sources)
+            _meta: dict[str, Any] = {
+                "renderable": False,
+                "gui": dict(verdict.as_dict(), mode=gui_filter),
+                **({"gui_filtered": True} if verdict.filtered else {}),
+            }
+            _name = str(image_def.get("name", ""))
+            if _name in screen_eval_errors:
+                _meta["screen_eval_failed"] = screen_eval_errors[_name]
+            elif image_def.get("states") and all(
+                st.get("renderable") is False
+                for st in image_def.get("states") or []
+            ):
+                _meta["all_states_unresolved"] = True
             composites.append(
                 RuntimeComposite(
                     name=image_def["name"],
@@ -849,11 +878,7 @@ def plan_composites(
                     states=[],
                     usages=usages_by_name.get(image_def["name"], []),
                     components=image_def.get("components", []),
-                    metadata={
-                        "renderable": False,
-                        "gui": dict(verdict.as_dict(), mode=gui_filter),
-                        **({"gui_filtered": True} if verdict.filtered else {}),
-                    },
+                    metadata=_meta,
                 )
             )
             continue
@@ -1008,7 +1033,18 @@ def plan_composites(
         for rec in composites:
             if rec.name in part_of and not _shown_directly(rec.usages):
                 rec.metadata["part_of"] = sorted(set(part_of[rec.name]))
-                rec.metadata["renderable"] = False
+                # A part with planned states of its own still ships as a
+                # standalone sprite. The game's registry references the tag
+                # (imagebutton idle, drag child, nested layer), so runtime
+                # substitution needs the file even where a parent also bakes
+                # the pixels in — and parents only render OBSERVED variable
+                # combinations, so a conditional part (acorn1Graphic behind
+                # `itemAcorn1 >= 1`, the closed-drawer idles) previously had
+                # NO parent pixels anywhere. The content dedupe collapses
+                # any true duplicates. Only a part with no planned state of
+                # its own is consumed by its parents.
+                if not rec.states:
+                    rec.metadata["renderable"] = False
     return composites, summaries
 
 
@@ -1376,6 +1412,7 @@ def build_unresolved_review(
 
     missing: list[dict[str, Any]] = []
     skipped_no_layers: list[str] = []
+    part_of_skipped: list[dict[str, Any]] = []
     for rec in records:
         for st in rec.get("states") or []:
             status = st.get("status")
@@ -1398,6 +1435,17 @@ def build_unresolved_review(
                             "composite": rec.get("name"),
                             "state": st.get("suffix"),
                             "action": "skipped-all-components-missing",
+                            "detail": err_text,
+                        }
+                    )
+                elif "part of " in err_text:
+                    # A part consumed by its parents: NOT "no visible
+                    # layers". The parents and the message tell the human
+                    # where the art should have come from.
+                    part_of_skipped.append(
+                        {
+                            "composite": rec.get("name"),
+                            "parents": (rec.get("metadata") or {}).get("part_of") or [],
                             "detail": err_text,
                         }
                     )
@@ -1427,10 +1475,12 @@ def build_unresolved_review(
             "screen_errors": len(screen_errors),
             "missing_component_states": len(missing),
             "skipped_no_visible_layers": len(skipped_no_layers),
+            "part_of_skipped": len(part_of_skipped),
         },
         "unresolved_states": unresolved,
         "art_gaps": art_gaps,
         "screen_errors": screen_errors,
         "missing_component_states": missing,
         "skipped_no_visible_layers": sorted(set(skipped_no_layers)),
+        "part_of_skipped": part_of_skipped,
     }

@@ -1689,3 +1689,47 @@ honest shape — e.g. `amXS1V1 h2eyes3.png for eyes==3 blocked by head==2
 `scXS1 cumOutside.png for cum==1 blocked by penis==1 (x15)`. Each row is
 a game-art decision for a human: the renders are faithful, and the fix
 belongs to the game scripts (or is accepted as-is).
+
+## 28. Round 25 — part_of recovery and honest skip reasons (v11.7)
+
+The user-supplied audit of `unresolved_review.json` was verified line by
+line and found accurate: 102 of the 118 `skipped_no_visible_layers` entries
+were `part_of` composites, and 67 of those had NO rendered pixels anywhere
+(alchemy drag items, interior props/NPC idles, the non-Cor haXS2 set, all
+makeup variants, the closed-drawer idles). Two independent causes were
+confirmed: `part_of` suppression never checked whether a parent actually
+renders the part, and the generator collapsed five different skip
+decisions into one "no visible layers" message (including
+`dndInteractionUI`, whose real cause is the `dndCurrentAdventure`
+NameError in `screen_errors`).
+
+Implemented:
+
+- **`part_of` only suppresses parts with NO planned states of their own**
+  (merge.py `plan_composites`). A part with planned states ships
+  standalone: the game's registry references the tag (imagebutton idle,
+  drag child, nested layer), so runtime substitution needs the file even
+  where a parent also bakes the pixels in. The content dedupe collapses
+  true duplicates (butterfly2Purp, haXS2MissStage2/3 became aliases).
+- **The zero-state reason is recorded at plan time**: `screen_eval_failed`
+  (carries the exception line) vs `all_states_unresolved` vs genuine
+  no-visible-layers.
+- **`_skip_reason` (generator) reports all five decisions**:
+  gui-emptied / screen-eval-failed / all-states-unresolved / part-of /
+  genuine no-visible-layers.
+- **The review file gains `part_of_skipped`** (composite + parents +
+  reason); `skipped_no_visible_layers` now means exactly what it says.
+
+### Result
+
+Default run: **518 renderable composites** (+101), **7,457 rendered
+states** (+81), 0 render errors, no truncation warning, parity **18/18**,
+**172 tests**, ruff and mypy clean. Of the 101 previously-uncovered parts:
+**44 rendered directly + 3 content-dedupe aliases**, 33 stay gui-filtered
+(by design), 20 haXS2 parts reference files the game never shipped (only
+the Cor variants exist - e.g. `brow2.png` missing while `brow2Cor.png`
+exists), and `teXS1Eyes` has no default sources. The review file now lists
+15 genuine no-layers composites, 1 part_of skip (teXS1Eyes), and the 20
+haXS2 gaps as honest `missing_component_states` (47 -> 67). The +101
+composite delta reconciles exactly: 47 newly rendered + 34 covered parts
+now standalone + 20 missing-file parts planned but skipped.

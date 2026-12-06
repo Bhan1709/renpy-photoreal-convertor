@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import os
 import time
+from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import asdict
 from pathlib import Path
@@ -54,6 +55,46 @@ from .renderer import (
 )
 from .runtime_export import DEFAULT_TIMEOUT_S, run_introspection
 from .runtime_probe import probe_runtime
+
+
+def _skip_reason(metadata: Mapping[str, Any]) -> str:
+    """The honest skip reason for a non-renderable composite.
+
+    Five DIFFERENT decisions used to collapse into one message ("default
+    state resolves to no visible layers"): an emptied-by-strip composite, a
+    screen whose compiled function raised, a composite whose every state is
+    unresolved, a part consumed by its parents, and a composite that really
+    has no visible layers under game defaults. The review file collects
+    each bucket by its own marker text.
+    """
+    if metadata.get("gui_emptied"):
+        return (
+            "every component is a gui/ asset: stripped by the "
+            "components half of the gui filter "
+            f"(mode={metadata.get('gui', {}).get('mode')}, "
+            f"{metadata.get('gui_components_stripped', 0)} components)"
+        )
+    if metadata.get("screen_eval_failed"):
+        return (
+            "screen evaluation failed under the walked stores: "
+            + str(metadata.get("screen_eval_failed"))
+        )
+    if metadata.get("all_states_unresolved"):
+        return (
+            "every planned state is unresolved (store values the walk "
+            "could not compute) - listed in the unresolved review, never "
+            "rendered"
+        )
+    if metadata.get("part_of"):
+        parents = ", ".join(str(p) for p in metadata.get("part_of") or ())
+        return (
+            f"part of {parents} - the part has no renderable default "
+            "state of its own and no parent state renders it"
+        )
+    return (
+        "default state resolves to no visible layers "
+        "(all conditions false under game defaults)"
+    )
 
 
 class CompositeGenerator:
@@ -844,18 +885,7 @@ class CompositeGenerator:
             if rec.metadata.get("renderable") or rec.metadata.get("gui_filtered"):
                 continue
             skipped += 1
-            if rec.metadata.get("gui_emptied"):
-                _skip_error = (
-                    "every component is a gui/ asset: stripped by the "
-                    "components half of the gui filter "
-                    f"(mode={rec.metadata.get('gui', {}).get('mode')}, "
-                    f"{rec.metadata.get('gui_components_stripped', 0)} components)"
-                )
-            else:
-                _skip_error = (
-                    "default state resolves to no visible layers "
-                    "(all conditions false under game defaults)"
-                )
+            _skip_error = _skip_reason(rec.metadata)
             records.append(
                 {
                     "name": rec.name,
