@@ -13,6 +13,7 @@ from converter.composite.runtime_export import (
     COMMAND_NAME,
     HOOK_FILENAME,
     HOOK_RPY,
+    HOOK_VERSION,
     ISOLATION_MARKER,
     isolate_archives,
     read_shard_summary,
@@ -660,3 +661,65 @@ def test_ambient_animation_frames_do_not_count_as_progress() -> None:
     assert '"tag_counts"' in body
     assert "> 24:" in body
     assert "<= 8:" in body
+
+
+def test_screen_sites_dedupe_includes_grounding_marker() -> None:
+    """The screen fingerprint covers only the screen's rendering variables,
+    which are often identical between a fresh phase-1 snapshot and a
+    game-start-seeded phase-2 snapshot; deduping on it alone hid the
+    grounded store from the screen resolver (the XXX-scene screens stayed
+    unresolved)."""
+    body = HOOK_RPY.split("_skey = (", 1)[1].split(
+        "_cke = (", 1
+    )[0]
+    assert "_ce_screen_fp(_sp[0], _snap)" in body
+    assert "len(_snap) >= _ce_start_vm_size[0]" in body
+
+
+def test_carried_seeds_strip_unknown_values() -> None:
+    """A clear-the-CG leftover marked UNKNOWN in the original scene's store
+    poisons every site snapshot it flows through (scene -> photo album ->
+    replay carries). UNKNOWN is not information: the carried store must
+    drop it so the replay's own assignments can ground the variable."""
+    body = HOOK_RPY.split("def _ce_seed_carried():", 1)[1].split(
+        "def _ce_seed_carried_fallback():", 1
+    )[0]
+    assert "any(v is _CE_UNKNOWN for v in _rvals)" in body
+    assert '"carried_unknown_dropped"' in body
+
+
+def test_cli_defaults_match_the_runtime_pipeline() -> None:
+    """The validated configuration is the default: runtime render + clean +
+    GUI filter all + playthrough capture, and the introspect timeout tracks
+    runtime_export.DEFAULT_TIMEOUT_S so the budgets cannot drift."""
+    import inspect
+
+    from typer.models import OptionInfo
+
+    from converter.composite.__main__ import main
+    from converter.composite.runtime_export import DEFAULT_TIMEOUT_S
+
+    sig = inspect.signature(main)
+
+    def _default(name: str) -> object:
+        d = sig.parameters[name].default
+        return d.default if isinstance(d, OptionInfo) else d
+
+    assert _default("mode") == "both"
+    assert _default("clean") is True
+    assert _default("gui_filter") == "all"
+    assert _default("playthrough") is True
+    assert _default("introspect_timeout") == DEFAULT_TIMEOUT_S
+
+
+def test_hook_collects_art_guards_for_the_review() -> None:
+    """The art-gap detector needs each screen's condition structure: the
+    hook statically maps every `add`'s art file to its if/showif guards,
+    parsed into simple atoms, and the host review consumes the result."""
+    assert "def _ce_art_literal(expr, out):" in HOOK_RPY
+    assert "def _ce_guard_atoms(cond):" in HOOK_RPY
+    assert "def _ce_collect_art_guards(root):" in HOOK_RPY
+    assert 'getattr(node, "name", "") in ("add", "image")' in HOOK_RPY
+    assert 'rec["art_guards"] = _art_guards' in HOOK_RPY
+    # A new hook capability ships with a new hook version marker.
+    assert HOOK_VERSION == "v11.6-art-gaps"

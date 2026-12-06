@@ -10,6 +10,7 @@ from cli import console, error, kv, loading, rule, success, warning
 
 from .generator import CompositeGenerator
 from .gui_filter import GUI_FILTER_MODES
+from .runtime_export import DEFAULT_TIMEOUT_S
 
 app = typer.Typer(add_completion=False, help="Generate composites/sprites from staged Ren'Py game scripts.")
 
@@ -19,11 +20,11 @@ def main(
     config: Path | None = typer.Option(None, "--config", "-c", help="Path to src/converter/config.json"),  # noqa: B008
     runtime_probe: bool = typer.Option(False, "--runtime-probe", help="Run optional Ren'Py runtime probe for image introspection."),
     output_format: str = typer.Option("webp", "--format", help="Output image format: webp (default) or png."),
-    clean: bool = typer.Option(False, "--clean", help="Remove previous composite output/report directories before generating."),
+    clean: bool = typer.Option(True, "--clean/--no-clean", help="Remove previous composite output/report directories before generating (default on)."),
     mode: str = typer.Option(
-        "static",
+        "both",
         "--mode",
-        help="Generation mode: static (default), introspect (runtime shard), both (runtime render + manifests).",
+        help="Generation mode: both (runtime render + manifests, default), introspect (runtime shard), static (parser fallback).",
     ),
     workers: int = typer.Option(
         16,
@@ -33,9 +34,9 @@ def main(
         "16 -> 97 (memory-bandwidth capped; 16 is the measured best).",
     ),
     playthrough: bool = typer.Option(
-        False,
+        True,
         "--playthrough/--no-playthrough",
-        help="Opt-in interactive playthrough capture (default: init-time resolution only).",
+        help="Interactive playthrough capture alongside init-time resolution (default on).",
     ),
     max_interactions: int = typer.Option(20000, "--max-interactions", help="Playthrough interaction budget."),
     playtime: float = typer.Option(1500, "--playtime", help="Playthrough wall-clock budget in seconds."),
@@ -59,13 +60,13 @@ def main(
         ),
     ),
     gui_filter: str = typer.Option(
-        "off",
+        "all",
         "--gui-filter",
         help=(
-            "GUI/UI filtering mode: off (classify only, default), engine "
-            "(Ren'Py common screens), standard (engine + canonical Ren'Py "
-            "GUI names), assets (standard + GUI-only screens with no story "
-            "actions), all (assets + GUI-only image composites). Filtered "
+            "GUI/UI filtering mode: all (assets + GUI-only image composites, "
+            "default), assets (standard + GUI-only screens with no story "
+            "actions), standard (engine + canonical Ren'Py GUI names), "
+            "engine (Ren'Py common screens), off (classify only). Filtered "
             "composites stay in the manifest with status 'filtered'."
         ),
     ),
@@ -75,11 +76,11 @@ def main(
         help="Render only the N heaviest sprites with per-stage timing (measurement harness).",
     ),
     introspect_timeout: float = typer.Option(
-        1200.0,
+        DEFAULT_TIMEOUT_S,
         "--introspect-timeout",
         help="Subprocess timeout for one introspection run in seconds. Must exceed the "
         "hook's internal budgets (walk + state resolution + screens), which are derived "
-        "from this value.",
+        "from this value. Defaults to runtime_export.DEFAULT_TIMEOUT_S.",
     ),
     allow_static_fallback: bool = typer.Option(
         False,

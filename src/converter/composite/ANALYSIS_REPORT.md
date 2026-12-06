@@ -1606,13 +1606,86 @@ store had no game-start baseline. Fixes, in dependency order:
 
 ### Result
 
-Clean `--gui-filter all --playthrough` run: **7,374 states** rendered
-across 417 composites, 0 render errors, parity **18/18**, **160 tests**,
+Clean `--gui-filter all --playthrough` run: **7,376 states** rendered
+across 417 composites, 0 render errors, parity **18/18**, **162 tests**,
 ruff and mypy clean. The playthrough navigates bus -> gate -> camp ->
 cabins -> home -> trophies and captures 30+ engine-resolved states with
-clean stop criteria. **59 of the 87 layered-image unresolved states now
-have grounded, renderable twins** (`pe` 18, `bgCenter` 8, `em` 6,
-`kat` 6, `am` 5, ...); the review file links each unresolved state to
-playthrough captures of its tag. The remaining 28 layered-image states
-(later shows inside the same labels) and the two screen-evaluation
-errors are documented in `unresolved_review.json` for human review.
+clean stop criteria.
+
+Three further mechanisms completed the grounding after the first
+seeded run:
+
+- **Screen-site dedupe includes the grounding marker** — the screen
+  fingerprint covers only the screen's rendering variables, which are
+  often identical between a fresh and a game-start-seeded snapshot; the
+  grounded store was deduped away before the screen resolver saw it.
+- **UNKNOWN is never carried**: a clear-the-CG leftover marked UNKNOWN in
+  the original scene's store poisons every site snapshot it flows
+  through (scene -> photo album -> replay carries); carried seeds strip
+  it so the replay's own assignments ground the variable.
+- The carried-seed grounding marker (snapshot size vs the seeded start
+  store) distinguishes fresh from grounded projections, which the
+  click's hub-state projection alone cannot.
+
+**113 of the 145 unresolved records now have grounded, renderable
+twins**. The review file lists only what still needs human attention:
+twinned states are excluded (counted as
+`resolved_by_grounded_twin`), so it now carries the 32 genuine
+remainders (pe 20, amB 4, teBlowjobReplay 4, em 2, kat 1,
+miningMinigame 1 — later shows inside the same labels whose branch
+paths the budgets did not reach) plus the two screen-evaluation errors
+and the missing-component states, for human review or override.
+
+## 27. Round 24 — the game-art-gap detector (hook v11.6)
+
+The user reported `amXS1V1__..._eyes_3_..._head_1_...webp` as "seems to be
+incorrect": Amber's face has no eyes. Investigation proved the composite
+FAITHFUL — an independent recomposition of the manifest component list
+matched the rendered webp at RMS 3.08 (webp q75 noise), the component list
+is engine-derived (`_ce_eval_screen_tree` runs the screen's compiled
+function), and the screen has NO branch for `(head=1, eyes=3)`: there is
+no `h1eyes3.png`. The state is engine-resolved and player-reachable: the
+pool scene leaves `amXS1_eyes = 3` in the store, the journal photo album
+carries it, the album's Replay button jumps to `amSex1Replay`, and that
+label resets `amXS1_head` but NOT `amXS1_eyes` — so frames 0-3 render the
+blank-eyed face. The game author knew about the hazard (the photo UI's
+body button resets eyes when switching head 2->1); the replay label forgot.
+
+That class — a rendered state whose dim value has art elsewhere in the
+same screen but satisfies no guard that draws it — was previously
+invisible (resolved states are not reviewed). Hook v11.6 adds the
+detector:
+
+- **`_ce_collect_art_guards`** statically maps every `add`/`image` to its
+  enclosing `if`/`showif` guards, parsed into simple atoms
+  (`==`/`!=`/truthy/falsy) via Python's `ast`. Conditions too complex to
+  attribute (or-chains, `>=`, calls) make the art under them
+  unattributable, and `else` branches carry only the outer conditions —
+  never flag a gap that cannot be justified. `flag == True/False` is
+  normalized to a truthy/falsy MODE atom, not an enumerated value.
+- **`_art_gap_findings`** (host) flags a state when it holds a value of a
+  dimension that some guard draws art for (that art rendered in another
+  observed state of the screen) while the state's OWN component list
+  contains no art from any guard carrying that value atom. Suppression is
+  RENDER-grounded: a state whose overrides projection omits a variable
+  still contains the art the eval store drew, so untracked leftovers do
+  not fire. Guards blocked only by truthy/falsy atoms are excluded (bra
+  off, zoom off — intended mode switching).
+- The review file (schema 2) gains the `art_gaps` section: one aggregated
+  row per (tag, art, guard, blocker) with value dims, blockers, state
+  count, example tags and produced_by sites.
+
+### Result
+
+Validated run (defaults: `--mode both --clean --gui-filter all
+--playthrough`): **7,376 states / 417 composites, 0 render errors**, no
+walk-truncation warning (walk budget raised to 0.50 of
+`--introspect-timeout` after a loaded machine hit the 0.40 cap at 811 s),
+parity **18/18**, **167 tests**, ruff and mypy clean.
+
+The detector reports **51 findings across 81 states**, all of the same
+honest shape — e.g. `amXS1V1 h2eyes3.png for eyes==3 blocked by head==2
+(x16 states)`, `q1cg5Cor penisHard.png for penis==2 blocked by head==1`,
+`scXS1 cumOutside.png for cum==1 blocked by penis==1 (x15)`. Each row is
+a game-art decision for a human: the renders are faithful, and the fix
+belongs to the game scripts (or is accepted as-is).

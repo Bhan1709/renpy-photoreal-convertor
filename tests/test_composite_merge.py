@@ -636,3 +636,325 @@ def test_unresolved_review_links_playthrough_captures() -> None:
     assert u["playthrough_examples"][0]["file"] == "game/social.rpyc"
     assert review["summary"]["unresolved_playthrough_linked"] == 1
     shard_path.unlink()
+
+
+def test_unresolved_review_excludes_states_with_grounded_twin() -> None:
+    """The review file is the human-attention list: a state whose attribute
+    set already has a grounded, renderable sibling is resolved for
+    downstream purposes and is counted, not listed."""
+    from converter.composite.merge import build_unresolved_review, load_shard
+
+    shard_path = _write_shard(
+        Path("shard_review_twin.ndjson"),
+        [
+            _meta(),
+            {
+                "type": "image_def",
+                "name": "pe",
+                "tag": "pe",
+                "kind": "layeredimage",
+                "components": [],
+                "states": [
+                    {
+                        "attrs": ["pm3", "pe7"],
+                        "components": [],
+                        "assumptions": 0,
+                        "coverage": "unresolved",
+                        "renderable": False,
+                        "assumed_dims": ["penelopeBoobs"],
+                    },
+                    {
+                        "attrs": ["pm3", "pe7"],
+                        "components": [{"source": "a.png", "kind": "file"}],
+                        "assumptions": 0,
+                        "coverage": "runtime-resolved",
+                        "symbolic_overrides": {"samaArmL": "100"},
+                    },
+                    {
+                        "attrs": ["pb5"],
+                        "components": [],
+                        "assumptions": 0,
+                        "coverage": "unresolved",
+                        "renderable": False,
+                        "assumed_dims": ["penelopeBoobs"],
+                    },
+                ],
+            },
+        ],
+    )
+    shard = load_shard(shard_path)
+    review = build_unresolved_review(shard, [])
+    # (pm3, pe7) has a grounded twin: excluded and counted. (pb5) has none:
+    # listed for human review.
+    assert review["summary"]["unresolved_states"] == 1
+    assert review["summary"]["resolved_by_grounded_twin"] == 1
+    assert [u["attrs"] for u in review["unresolved_states"]] == [["pb5"]]
+    shard_path.unlink()
+
+
+def test_unresolved_review_flags_art_gap_states() -> None:
+    """A rendered state whose dim value has art elsewhere in the same
+    screen but satisfies no guard that draws it is a game-art gap
+    (amXS1V1: head=1 + eyes=3 - there is no h1eyes3.png; the amSex1Replay
+    label resets amXS1_head but not amXS1_eyes)."""
+    from converter.composite.merge import build_unresolved_review, load_shard
+
+    shard_path = _write_shard(
+        Path("shard_review_artgap.ndjson"),
+        [
+            _meta(),
+            {
+                "type": "image_def",
+                "name": "amXS1V1",
+                "tag": "amXS1V1",
+                "kind": "screen",
+                "components": [],
+                "art_guards": [
+                    {
+                        "file": "xxx/am/h1eyes1.png",
+                        "raw": "amXS1_head == 1 and amXS1_eyes == 1",
+                        "atoms": [
+                            ["==", "amXS1_head", "1"],
+                            ["==", "amXS1_eyes", "1"],
+                        ],
+                    },
+                    {
+                        "file": "xxx/am/h1eyes2.png",
+                        "raw": "amXS1_head == 1 and amXS1_eyes == 2",
+                        "atoms": [
+                            ["==", "amXS1_head", "1"],
+                            ["==", "amXS1_eyes", "2"],
+                        ],
+                    },
+                    {
+                        # head=1 also draws brows/mouth art independent of
+                        # the eyes value (as in the real screen): a state
+                        # that satisfies one of those guards HAS art for
+                        # its head value, so only the eyes value is gapped.
+                        "file": "xxx/am/h1brows1.png",
+                        "raw": "amXS1_head == 1 and amXS1_brows == 1",
+                        "atoms": [
+                            ["==", "amXS1_head", "1"],
+                            ["==", "amXS1_brows", "1"],
+                        ],
+                    },
+                    {
+                        "file": "xxx/am/h2eyes3.png",
+                        "raw": "amXS1_head == 2 and amXS1_eyes == 3",
+                        "atoms": [
+                            ["==", "amXS1_head", "2"],
+                            ["==", "amXS1_eyes", "3"],
+                        ],
+                    },
+                    {
+                        # A False flag hiding art is intended mode
+                        # switching, never a gap.
+                        "file": "xxx/am/bra.png",
+                        "raw": "amXS1_bra and amXS1_female",
+                        "atoms": [
+                            ["truthy", "amXS1_bra", ""],
+                            ["truthy", "amXS1_female", ""],
+                        ],
+                    },
+                    {
+                        "file": "xxx/am/h1mouth2.png",
+                        "raw": "amXS1_head == 1 and amXS1_mouth == 2",
+                        "atoms": [
+                            ["==", "amXS1_head", "1"],
+                            ["==", "amXS1_mouth", "2"],
+                        ],
+                    },
+                    {
+                        "file": "xxx/am/h2mouth2.png",
+                        "raw": "amXS1_head == 2 and amXS1_mouth == 2",
+                        "atoms": [
+                            ["==", "amXS1_head", "2"],
+                            ["==", "amXS1_mouth", "2"],
+                        ],
+                    },
+                    {
+                        # `== False` is a MODE SWITCH (zoom off), not an
+                        # enumerated value: a state in the other mode is
+                        # not a gap even though it holds frame==2.
+                        "file": "xxx/am/zoomFrame2.png",
+                        "raw": "gibblyZoom == False and amFrame3 == 2",
+                        "atoms": [
+                            ["==", "gibblyZoom", "False"],
+                            ["==", "amFrame3", "2"],
+                        ],
+                    },
+                    {
+                        # `== True` on the matched side is likewise a mode
+                        # flag, never a "value with art".
+                        "file": "xxx/am/monster.png",
+                        "raw": "hazMon == True and amPose == 1",
+                        "atoms": [
+                            ["==", "hazMon", "True"],
+                            ["==", "amPose", "1"],
+                        ],
+                    },
+                    {
+                        # Unjudgeable atom: the guard is skipped entirely.
+                        "file": "xxx/am/cum.png",
+                        "raw": "amXS1_cum >= 1 and amXS1_cum != 9",
+                        "atoms": [
+                            [">=", "amXS1_cum", "1"],
+                            ["!=", "amXS1_cum", "9"],
+                        ],
+                    },
+                ],
+                "states": [
+                    {
+                        # GAP: eyes=3 has art (h2eyes3.png) but head=1
+                        # blocks every guard that draws it.
+                        "state_tag": "v_amXS1_head_1_amXS1_eyes_3",
+                        "symbolic_overrides": {
+                            "amXS1_head": "1",
+                            "amXS1_eyes": "3",
+                            "amXS1_brows": "1",
+                        },
+                        "components": [
+                            {"source": "xxx/am/bg.jpg", "kind": "file"},
+                            {"source": "xxx/am/h1brows1.png", "kind": "file"},
+                        ],
+                        "produced_by": [
+                            {
+                                "file": "game/eventReplays.rpyc",
+                                "label": "amSex1Replay",
+                                "line": 1614,
+                            }
+                        ],
+                    },
+                    {
+                        # fine: h2eyes3's guard is satisfied here.
+                        "state_tag": "v_amXS1_head_2_amXS1_eyes_3",
+                        "symbolic_overrides": {
+                            "amXS1_head": "2",
+                            "amXS1_eyes": "3",
+                        },
+                        "components": [
+                            {"source": "xxx/am/h2eyes3.png", "kind": "file"}
+                        ],
+                    },
+                    {
+                        # fine: h1eyes2's guard is satisfied here.
+                        "state_tag": "v_amXS1_head_1_amXS1_eyes_2",
+                        "symbolic_overrides": {
+                            "amXS1_head": "1",
+                            "amXS1_eyes": "2",
+                            "amXS1_brows": "1",
+                        },
+                        "components": [
+                            {"source": "xxx/am/h1eyes2.png", "kind": "file"},
+                            {"source": "xxx/am/h1brows1.png", "kind": "file"},
+                        ],
+                    },
+                    {
+                        # fine: bra=False hiding bra.png is intended.
+                        "state_tag": "v_amXS1_bra_False",
+                        "symbolic_overrides": {
+                            "amXS1_bra": "False",
+                            "amXS1_female": "True",
+                        },
+                        "components": [],
+                    },
+                    {
+                        # The overrides projection omits head (untracked):
+                        # the eval store drew h1mouth2 under the default
+                        # head=1, so the render CONTAINS the mouth-2 art.
+                        # The old store-level rule flagged this (no guard
+                        # for mouth==2 was "satisfied" - head is absent);
+                        # the render-grounded rule must not.
+                        "state_tag": "v_amXS1_mouth_2",
+                        "symbolic_overrides": {"amXS1_mouth": "2"},
+                        "components": [
+                            {"source": "xxx/am/bg.jpg", "kind": "file"},
+                            {"source": "xxx/am/h1mouth2.png", "kind": "file"},
+                        ],
+                    },
+                    {
+                        # Zoom mode ON with frame==2: the zoomed art needs
+                        # zoom OFF; the boolean blocker is intended mode
+                        # switching, never a gap.
+                        "state_tag": "v_zoom_off_frame2",
+                        "symbolic_overrides": {
+                            "gibblyZoom": "True",
+                            "amFrame3": "2",
+                        },
+                        "components": [
+                            {"source": "xxx/am/frame2.png", "kind": "file"}
+                        ],
+                    },
+                    {
+                        # Monster flag ON but pose 2: the monster art is
+                        # for pose 1; the flag itself is not a "value with
+                        # art" and must not be the matched dim.
+                        "state_tag": "v_mon_pose2",
+                        "symbolic_overrides": {"hazMon": "True", "amPose": "2"},
+                        "components": [
+                            {"source": "xxx/am/pose2.png", "kind": "file"}
+                        ],
+                    },
+                    {
+                        # Unresolved states are reviewed separately and are
+                        # never art-gap candidates.
+                        "state_tag": "v_unresolved",
+                        "symbolic_overrides": {
+                            "amXS1_head": "1",
+                            "amXS1_eyes": "3",
+                        },
+                        "components": [],
+                        "renderable": False,
+                    },
+                ],
+            },
+        ],
+    )
+    shard = load_shard(shard_path)
+    review = build_unresolved_review(shard, [])
+    assert review["summary"]["art_gap_states"] == 1
+    assert review["summary"]["art_gap_findings"] == 1
+    gap = review["art_gaps"][0]
+    assert gap["composite"] == "amXS1V1"
+    assert gap["art"] == "xxx/am/h2eyes3.png"
+    assert gap["value_dims"] == [{"var": "amXS1_eyes", "value": "3"}]
+    assert gap["blocked_by"] == [{"op": "==", "var": "amXS1_head", "value": "2"}]
+    assert gap["states"] == 1
+    assert gap["example_state_tags"] == ["v_amXS1_head_1_amXS1_eyes_3"]
+    assert gap["sites"] == ["amSex1Replay:1614"]
+    shard_path.unlink()
+
+
+def test_unresolved_review_omits_art_gaps_when_shard_lacks_them() -> None:
+    """Shards written before the art-guard scan carry no `art_guards`: the
+    review must treat that as "no gap data", not as a failure."""
+    from converter.composite.merge import build_unresolved_review, load_shard
+
+    shard_path = _write_shard(
+        Path("shard_review_no_guards.ndjson"),
+        [
+            _meta(),
+            {
+                "type": "image_def",
+                "name": "pe",
+                "tag": "pe",
+                "kind": "screen",
+                "components": [],
+                "states": [
+                    {
+                        "state_tag": "v_pe_1",
+                        "symbolic_overrides": {"peEyes": "3"},
+                        "components": [
+                            {"source": "xxx/pe/bg.jpg", "kind": "file"}
+                        ],
+                    }
+                ],
+            },
+        ],
+    )
+    shard = load_shard(shard_path)
+    review = build_unresolved_review(shard, [])
+    assert review["summary"]["art_gap_states"] == 0
+    assert review["summary"]["art_gap_findings"] == 0
+    assert review["art_gaps"] == []
+    shard_path.unlink()
