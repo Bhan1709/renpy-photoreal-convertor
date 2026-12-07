@@ -387,6 +387,61 @@ init 999 python hide:
     # check of every site; the regex walk is pure, so cache it. A tuple: no
     # caller mutates the result, and an immutable one is safe to share.
     _ce_cond_vars_cache: dict = {}
+    # Guard-evaluation time accumulator (read once for the final meta):
+    # the single hottest judgment in the walk, made self-benchmarking.
+    _ce_guard_eval_time = [0.0]
+
+    def _ce_peak_rss_mb():
+        """The process peak working set in MB (best effort, None otherwise).
+
+        The OS maintains the peak for the process lifetime, so one late
+        sample is the true peak — the walk's retained queue showed up here
+        before the prefix release."""
+        try:
+            if os.name == "nt":
+                import ctypes
+                from ctypes import wintypes
+
+                class _PMC(ctypes.Structure):
+                    _fields_ = [
+                        ("cb", wintypes.DWORD),
+                        ("PageFaultCount", wintypes.DWORD),
+                        ("PeakWorkingSetSize", ctypes.c_size_t),
+                        ("WorkingSetSize", ctypes.c_size_t),
+                        ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+                        ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                        ("PagefileUsage", ctypes.c_size_t),
+                        ("PeakPagefileUsage", ctypes.c_size_t),
+                    ]
+
+                pmc = _PMC()
+                pmc.cb = ctypes.sizeof(_PMC)
+                # Explicit restype/argtypes: the default c_int restype
+                # truncates the process handle and GetProcessMemoryInfo
+                # fails with ERROR_INVALID_HANDLE (6).
+                _k32 = ctypes.windll.kernel32
+                _k32.GetCurrentProcess.restype = ctypes.c_void_p
+                _handle = _k32.GetCurrentProcess()
+                _psapi = ctypes.windll.psapi
+                _psapi.GetProcessMemoryInfo.argtypes = [
+                    ctypes.c_void_p,
+                    ctypes.POINTER(_PMC),
+                    wintypes.DWORD,
+                ]
+                if _psapi.GetProcessMemoryInfo(
+                    _handle, ctypes.byref(pmc), pmc.cb
+                ):
+                    return round(pmc.PeakWorkingSetSize / (1024.0 * 1024.0), 1)
+                return None
+            import resource
+
+            return round(
+                resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1
+            )
+        except Exception:
+            return None
 
     def _ce_cond_vars_all(cond):
         """Every variable a condition reads — comparisons (`amberBoobs == 3
@@ -511,15 +566,28 @@ init 999 python hide:
         judge is None too — a judgeability bug must degrade to the old
         walk-every-branch behaviour, never break the walk."""
         try:
-            _vals_map = {
-                _v: _CE_TUPLE(sorted(s, key=repr))
-                for _v, s in (vm or {}).items()
-                if s
-            }
+            # Project ONLY the variables this condition reads: the old code
+            # canonicalized (sorted) the ENTIRE path store per evaluation —
+            # hundreds of variables, millions of evaluations. _ce_guard_env
+            # reads the map through _ce_cond_vars_all(cond) AND the
+            # `persistent.X` keys (which the identifier scan never yields —
+            # omitting them replaced path-persistent truth with declared
+            # defaults and pruned live branches: 91k sites collapsed to
+            # 24k). Both projections together are semantics-preserving.
+            _store = vm or {}
+            _vals_map = {}
             for _v in _ce_cond_vars_all(cond):
-                _vals = _vals_map.get(_v)
-                if _vals and any(v is _CE_UNKNOWN for v in _vals):
-                    return None
+                _vals = _store.get(_v)
+                if _vals:
+                    if any(v is _CE_UNKNOWN for v in _vals):
+                        return None
+                    _vals_map[_v] = _CE_TUPLE(sorted(_vals, key=repr))
+            for _p in _ce_persistent_refs(cond):
+                _pvals = _store.get("persistent." + _p)
+                if _pvals:
+                    _vals_map["persistent." + _p] = _CE_TUPLE(
+                        sorted(_pvals, key=repr)
+                    )
             return _ce_guard_eval(cond, _ce_guard_env(cond, _vals_map))
         except Exception:
             return None
@@ -584,19 +652,22 @@ init 999 python hide:
 
     def _ce_guard_eval(cond, env):
         """Evaluate a guard expression; None when it cannot be evaluated."""
-        code = _ce_guard_codes.get(cond)
-        if code is None:
-            try:
-                code = compile(cond, "<ce-guard>", "eval")
-            except Exception:
-                code = False
-            _ce_guard_codes[cond] = code
-        if code is False:
-            return None
+        _t0 = time.perf_counter()
         try:
+            code = _ce_guard_codes.get(cond)
+            if code is None:
+                try:
+                    code = compile(cond, "<ce-guard>", "eval")
+                except Exception:
+                    code = False
+                _ce_guard_codes[cond] = code
+            if code is False:
+                return None
             return bool(eval(code, {"__builtins__": {}}, env))
         except Exception:
             return None
+        finally:
+            _ce_guard_eval_time[0] += time.perf_counter() - _t0
 
     def _ce_guards_hold(guards, site_vals, required=None):
         """True when every guard condition holds outright at the site."""
@@ -3250,6 +3321,11 @@ init 999 python hide:
         _ce_walk_deadline = time.time() + _ce_walk_seconds
         _ce_budget = [_ce_walk_budget]
         _ce_walk_stats = {"steps": 0, "enqueued": 0, "sites": 0}
+        # Hot-path instrumentation holders (list boxes: cheap writes from
+        # the walk loop, read once for the final meta).
+        _ce_max_trail = [0]
+        _ce_max_queue = [0]
+        _ce_state_fp_time = [0.0]
 
         # --- condition-variable pre-pass over the registry -----------------
         # `if <cond>:` inside a layeredimage compiles to a Condition /
@@ -3636,14 +3712,18 @@ init 999 python hide:
             return out or None
 
         def _ce_state_fp(st):
-            attrs, shown, vm, screens, zero = st
-            return (
-                tuple(sorted(attrs.items())),
-                tuple(sorted(shown)),
-                tuple(sorted((v, tuple(sorted(s, key=repr))) for v, s in vm.items() if s)),
-                tuple(sorted(screens)),
-                tuple(sorted(zero)),
-            )
+            _t0 = time.perf_counter()
+            try:
+                attrs, shown, vm, screens, zero = st
+                return (
+                    tuple(sorted(attrs.items())),
+                    tuple(sorted(shown)),
+                    tuple(sorted((v, tuple(sorted(s, key=repr))) for v, s in vm.items() if s)),
+                    tuple(sorted(screens)),
+                    tuple(sorted(zero)),
+                )
+            finally:
+                _ce_state_fp_time[0] += time.perf_counter() - _t0
 
         def _ce_install(st):
             d = ctx_images.attributes
@@ -4051,6 +4131,9 @@ init 999 python hide:
             # the same click-only label do not starve each other.
             _ce_queue.append((node, st, rstack, trail, carried))
             _ce_walk_stats["enqueued"] += 1
+            _l = len(_ce_queue)
+            if _l > _ce_max_queue[0]:
+                _ce_max_queue[0] = _l
 
         def _ce_try_claim(node, st, rstack, carried=None):
             nid = id(node)
@@ -4355,8 +4438,10 @@ init 999 python hide:
                         # then walked under those values as assumptions (see
                         # _ce_branch_assumptions).
                         _assume = None
+                        _res_own = None
                         if cond_s and cond_s != "True":
-                            if _ce_walk_cond(cond_s, st[2]) is False:
+                            _res_own = _ce_walk_cond(cond_s, st[2])
+                            if _res_own is False:
                                 _assume = _ce_branch_assumptions(cond_s, st[2])
                         _st_use = st
                         if _assume:
@@ -4364,6 +4449,9 @@ init 999 python hide:
                             for _av, _aval in _assume.items():
                                 _vm2[_av] = frozenset([_aval])
                             _st_use = (st[0], st[1], _vm2, st[3], st[4])
+                            # The assumption-augmented store is a different
+                            # playthrough: re-judge against it.
+                            _res_own = _ce_walk_cond(cond_s, _st_use[2])
                         if _prev_conds:
                             _neg = "not (" + " or ".join(
                                 "(" + c + ")" for c in _prev_conds
@@ -4380,9 +4468,11 @@ init 999 python hide:
                                     succ.append((block[0], _st_use, rstack, trail))
                             continue
                         if _reach is not False and block and block[0] is not None:
-                            _res = (
-                                _ce_walk_cond(cond_s, _st_use[2]) if cond_s else None
-                            )
+                            # _res_own is already judged against _st_use[2]
+                            # in both cases (plain store, or the
+                            # assumption-augmented re-judge above) — the old
+                            # code re-evaluated the identical pair here.
+                            _res = _res_own if cond_s else None
                             if _res is not False:
                                 succ.append((block[0], _st_use, rstack, trail))
                                 if (
@@ -4973,6 +5063,17 @@ init 999 python hide:
                     break
                 item = _ce_queue[_ce_qi_holder[0]]
                 _ce_qi_holder[0] += 1
+                if _ce_qi_holder[0] >= 262144:
+                    # Release the processed prefix: the queue is append-only,
+                    # so 3.3M processed items (each holding a state, a call
+                    # stack and a trail) stayed referenced until the walk
+                    # ended. FIFO order and every index are preserved.
+                    del _ce_queue[: _ce_qi_holder[0]]
+                    _ce_walk_stats["queue_released"] = (
+                        _ce_walk_stats.get("queue_released", 0)
+                        + _ce_qi_holder[0]
+                    )
+                    _ce_qi_holder[0] = 0
                 node, st0, r0 = item[0], item[1], item[2]
                 trail0 = item[3] if len(item) > 3 else ()
                 _carried0 = item[4] if len(item) > 4 else None
@@ -4980,13 +5081,20 @@ init 999 python hide:
                     continue
                 _ce_budget[0] -= 1
                 _ce_walk_stats["steps"] += 1
-                node_trail = trail0 + (
+                # The trail is bounded to its last 14 entries: the ONLY
+                # consumers slice trail[-14:] (provenance emission), so a
+                # longer history is dead weight — and appending to an
+                # unbounded tuple copied the whole trail on every step of
+                # every path (quadratic over long labels).
+                node_trail = trail0[-13:] + (
                     (
                         str(getattr(node, "filename", "")).split("/")[-1].split("\\")[-1],
                         int(getattr(node, "linenumber", 0) or 0),
                         node.__class__.__name__,
                     ),
                 )
+                if len(node_trail) > _ce_max_trail[0]:
+                    _ce_max_trail[0] = len(node_trail)
                 for succ in _ce_step(node, st0, r0, node_trail):
                     # A carried path stays in its own claim namespace for its
                     # whole life: it IS a distinct playthrough (the click's
@@ -5107,13 +5215,26 @@ init 999 python hide:
             # may itself live inside a click-only label, so its sites only
             # appear after that label's carried seeds have been walked.
             for _ in range(8):
-                if _ce_seed_carried() == 0:
+                _cs_t0 = time.perf_counter()
+                _seeded_n = _ce_seed_carried()
+                _ce_walk_stats["carried_seed_s"] = (
+                    _ce_walk_stats.get("carried_seed_s", 0.0)
+                    + time.perf_counter()
+                    - _cs_t0
+                )
+                if _seeded_n == 0:
                     break
                 _ce_drain()
             # Phase 1.6 (fallback): click-only labels whose jumping screen
             # was never shown on a walked path have no carried store; the
             # fresh seed stays their honest fallback.
+            _cs_t0 = time.perf_counter()
             _ce_seed_carried_fallback()
+            _ce_walk_stats["carried_seed_s"] = (
+                _ce_walk_stats.get("carried_seed_s", 0.0)
+                + time.perf_counter()
+                - _cs_t0
+            )
             _ce_drain()
             start0 = _ce_start_node("start")
             if start0 is not None:
@@ -5161,7 +5282,14 @@ init 999 python hide:
             # projections, which the pair dedupe admits as fresh seeds.
             _ce_budget[0] += _ce_walk_budget
             for _ in range(8):
-                if _ce_seed_carried() == 0:
+                _cs_t0 = time.perf_counter()
+                _seeded_n = _ce_seed_carried()
+                _ce_walk_stats["carried_seed_s"] = (
+                    _ce_walk_stats.get("carried_seed_s", 0.0)
+                    + time.perf_counter()
+                    - _cs_t0
+                )
+                if _seeded_n == 0:
                     break
                 _ce_drain()
             _ce_walk_stats["elapsed_s"] = time.time() - _walk_t0
@@ -6101,6 +6229,18 @@ init 999 python hide:
             # Supersedes the bootstrap record above; load_shard keeps the last.
             "partial": _partial,
             "coverage": _coverage,
+            # Self-benchmarking counters: the walk's hot paths measured on
+            # every run, so optimization comparisons never need extra
+            # tooling. Times are seconds; RSS is the OS-maintained peak.
+            "walk_guard_eval_s": round(_ce_guard_eval_time[0], 2),
+            "walk_state_fp_s": round(_ce_state_fp_time[0], 2),
+            "walk_carried_seed_s": round(
+                _ce_walk_stats.get("carried_seed_s", 0.0), 2
+            ),
+            "walk_max_trail_len": _ce_max_trail[0],
+            "walk_max_queue_len": _ce_max_queue[0],
+            "walk_queue_released": _ce_walk_stats.get("queue_released", 0),
+            "peak_rss_mb": _ce_peak_rss_mb(),
             "renpy_version": getattr(renpy, "version", "")
             or getattr(renpy, "version_only", ""),
             "config_name": getattr(renpy.config, "name", ""),
@@ -6231,11 +6371,36 @@ init 999 python hide:
             "partial": True,
             "started_at": t0,
         })
+        _ce_profile = os.environ.get("RENPY_EXPORT_PROFILE", "")
+        _prof = None
+        if _ce_profile:
+            try:
+                import cProfile
+
+                _prof = cProfile.Profile()
+                _prof.enable()
+            except Exception:
+                _prof = None
         try:
             _ce_export(out, t0)
         except Exception:
             out.error("fatal", traceback.format_exc())
         finally:
+            if _prof is not None:
+                try:
+                    import io as _io
+                    import pstats
+
+                    _prof.disable()
+                    _buf = _io.StringIO()
+                    pstats.Stats(_prof, stream=_buf).sort_stats(
+                        "cumulative"
+                    ).print_stats(40)
+                    _pf_path = os.path.splitext(args.out)[0] + ".profile.txt"
+                    with open(_pf_path, "w", encoding="utf-8") as _pf:
+                        _pf.write(_buf.getvalue())
+                except Exception:
+                    pass
             out.close()
         return False
 
