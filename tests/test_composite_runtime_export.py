@@ -663,6 +663,33 @@ def test_ambient_animation_frames_do_not_count_as_progress() -> None:
     assert "<= 8:" in body
 
 
+def test_playthrough_state_schema_is_completely_initialized() -> None:
+    """Every ``_st[...]`` key the playthrough hook touches must be
+    initialized in the ``_st`` literal: ``tag_counts`` was missing and the
+    FIRST new showing tag raised KeyError — 0 states captured, three runs
+    in a row (~110 s each capturing nothing)."""
+    import re
+
+    body = _pt_full_body()
+    accessed = set(re.findall(r'_st\["([a-z_]+)"\]', body))
+    accessed |= set(re.findall(r'_st\.get\("([a-z_]+)"', body))
+    # Brace-counted extraction: the literal contains a nested dict.
+    start = body.index("_st = {")
+    depth = 0
+    end = len(body)
+    for i in range(start, len(body)):
+        if body[i] == "{":
+            depth += 1
+        elif body[i] == "}":
+            depth -= 1
+            if depth == 0:
+                end = i + 1
+                break
+    initialized = set(re.findall(r'"([a-z_]+)":', body[start:end]))
+    missing = sorted(accessed - initialized)
+    assert missing == [], f"uninitialized _st keys: {missing}"
+
+
 def test_screen_sites_dedupe_includes_grounding_marker() -> None:
     """The screen fingerprint covers only the screen's rendering variables,
     which are often identical between a fresh phase-1 snapshot and a
@@ -723,3 +750,43 @@ def test_hook_collects_art_guards_for_the_review() -> None:
     assert 'rec["art_guards"] = _art_guards' in HOOK_RPY
     # A new hook capability ships with a new hook version marker.
     assert HOOK_VERSION == "v11.6-art-gaps"
+
+
+def test_say_branch_installs_path_state_before_attribute_mutation() -> None:
+    """The worklist interleaves paths: apply_attributes merges against the
+    SHARED container, so a Say that does not install its own path state
+    computes cumulative attributes from the previously processed path's
+    shows (a chimera source across ~24k dialogue nodes)."""
+    body = HOOK_RPY.split('elif cls in ("Say", "TranslateSay"):', 1)[1].split(
+        'elif cls == "ShowLayer":', 1
+    )[0]
+    assert body.index("_ce_install(st)") < body.index("_ce_record_say(")
+
+
+def test_follow_jump_reads_action_label_not_only_ast_target() -> None:
+    """Screen-action Jump/Call objects carry `.label` (00action_control);
+    only the AST nodes carry `.target`. The transition collector passes
+    ACTION objects, so reading only `.target` made the fold silently
+    no-op for every widget jump."""
+    body = HOOK_RPY.split("def _ce_follow_jump(act, acc, depth=0):", 1)[
+        1
+    ].split("hops = 0", 1)[0]
+    assert 'getattr(act, "label", None)' in body
+    assert 'or getattr(act, "target", None)' in body
+
+
+def test_final_meta_partial_is_derived_from_a_coverage_block() -> None:
+    """`partial: False` was hardcoded: a run with 16k capped carried seeds
+    and 1,217 per-site cap hits reported complete coverage. The final meta
+    must derive `partial` from an enumerated coverage block."""
+    body = HOOK_RPY.split('"partial": _partial,', 1)[0]
+    for flag in (
+        '"walk_step_budget_exceeded"',
+        '"walk_time_budget_exceeded"',
+        '"carried_total_cap_exceeded"',
+        '"carried_site_cap_hits"',
+        '"state_budget_combos_truncated"',
+    ):
+        assert flag in body, f"coverage block missing {flag}"
+    tail = HOOK_RPY.split('"partial": _partial,', 1)[1][:2000]
+    assert '"coverage": _coverage' in tail

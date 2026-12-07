@@ -81,11 +81,19 @@ init 999 python hide:
         "started": False,
         "f": None,
         "last_fp": {},
+        # EVERY key any _st["..."] access reads must be initialized HERE:
+        # the walk interleaves paths, so "written before read on the happy
+        # path" is not a guarantee. tag_counts was missing and the FIRST new
+        # showing tag raised KeyError — 0 states captured, ~110 s of
+        # playthrough spent capturing nothing, three runs in a row.
+        "tag_counts": {},
+        "tries": {},
+        "stall_ticks": 0,
+        "last_new_fp_at": 0,
         "t0": time.time(),
         "errors": 0,
         "states": 0,
         "cooldown": 0,
-        "tried": {},
         "speaker": {"who": None, "file": None, "line": 0, "what": ""},
     }
 

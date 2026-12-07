@@ -317,6 +317,7 @@ class CompositeGenerator:
         introspect_timeout: float = DEFAULT_TIMEOUT_S,
         workers: int = 8,
         playthrough: bool = False,
+        playthrough_strict: bool = False,
         max_interactions: int = DEFAULT_MAX_INTERACTIONS,
         playthrough_timeout: float = DEFAULT_PLAYTHROUGH_TIMEOUT_S,
         quality: int = renderer.webp_profile()[0],
@@ -377,6 +378,7 @@ class CompositeGenerator:
                 introspect_timeout=introspect_timeout,
                 workers=workers,
                 playthrough=playthrough,
+                playthrough_strict=playthrough_strict,
                 max_interactions=max_interactions,
                 playthrough_timeout=playthrough_timeout,
                 quality=quality,
@@ -429,6 +431,7 @@ class CompositeGenerator:
         introspect_timeout: float = DEFAULT_TIMEOUT_S,
         workers: int = 8,
         playthrough: bool = False,
+        playthrough_strict: bool = False,
         max_interactions: int = DEFAULT_MAX_INTERACTIONS,
         playthrough_timeout: float = DEFAULT_PLAYTHROUGH_TIMEOUT_S,
         quality: int = renderer.webp_profile()[0],
@@ -514,6 +517,7 @@ class CompositeGenerator:
         timings["merge_s"] = round(time.monotonic() - merge_t0, 2)
 
         playthrough_info: dict[str, Any] = {"enabled": bool(playthrough)}
+        _pt_strict_failed = False
         if playthrough:
             pt_t0 = time.monotonic()
             with loading("Running playthrough capture (headless, fast-skip)"):
@@ -534,8 +538,16 @@ class CompositeGenerator:
                     "interactions": pt.interactions,
                     "states": pt.states,
                     "added": added,
+                    # Capture errors (e.g. hook exceptions): a green run that
+                    # swallowed 10 capture errors is not a clean capture.
+                    "errors": pt.errors,
                 }
                 kv("Playthrough states added", str(added))
+                if pt.errors:
+                    warning(
+                        f"Playthrough captured {pt.states} states with "
+                        f"{pt.errors} capture errors (see the playthrough shard)."
+                    )
             else:
                 playthrough_info.update(
                     {
@@ -543,12 +555,22 @@ class CompositeGenerator:
                         "done_reason": pt.done_reason,
                         "timed_out": pt.timed_out,
                         "returncode": pt.returncode,
+                        "errors": pt.errors,
+                        "states": pt.states,
                     }
                 )
                 warning(
                     f"Playthrough capture did not complete ({pt.done_reason or 'no states'}); "
                     "continuing with static states."
                 )
+            if playthrough_strict and not playthrough_info.get("ok"):
+                error(
+                    "Playthrough capture failed (strict mode): "
+                    f"{playthrough_info.get('done_reason') or 'no states'} "
+                    f"with {playthrough_info.get('errors', 0)} capture errors — "
+                    "the run is not complete."
+                )
+                _pt_strict_failed = True
 
         gui_filtered_recs = [
             c for c in composites if c.metadata.get("gui_filtered")
@@ -886,6 +908,21 @@ class CompositeGenerator:
                 continue
             skipped += 1
             _skip_error = _skip_reason(rec.metadata)
+            # Keep the REAL planned states (dims, provenance, unresolved
+            # coverage) instead of an empty synthetic __base: for an
+            # all-unresolved composite the unresolved records ARE the
+            # manifest content a human needs.
+            _real_states: list[dict[str, Any]] = [
+                {
+                    "suffix": st.suffix or "__base",
+                    "state": st.state,
+                    "status": "skipped",
+                    "error": _skip_error,
+                    "output_path": None,
+                    "rendered_components": [],
+                }
+                for st in rec.states
+            ]
             records.append(
                 {
                     "name": rec.name,
@@ -895,7 +932,8 @@ class CompositeGenerator:
                     "output_path": None,
                     "components": rec.components,
                     "usages": rec.usages,
-                    "states": [
+                    "states": _real_states
+                    or [
                         {
                             "suffix": "__base",
                             "state": {"kind": rec.kind, "coverage": "runtime-resolved"},
@@ -1123,13 +1161,19 @@ class CompositeGenerator:
             for d in shard.image_defs
             if (d.get("screen_state_budget") or {}).get("budget_exceeded")
         )
-        # The walk itself may have been truncated (step or time budget): the
-        # program points after the cut-off were never reached, so the screens
-        # beyond it are under-covered. A silent truncation is exactly what
-        # produced empty composites in the first place — name it.
+        # The walk itself may have been truncated (step or time budget), and
+        # the carried-seed discovery has its own caps: the unified coverage
+        # block (hook v11.7+) enumerates every bounded search that hit a
+        # limit. A silent truncation is exactly what produced empty
+        # composites in the first place — name it.
+        _coverage = (shard.meta or {}).get("coverage") or {}
         walk_truncated = bool(
             (shard.meta or {}).get("walk_step_budget_exceeded")
             or (shard.meta or {}).get("walk_time_budget_exceeded")
+            or _coverage.get("walk_step_budget_exceeded")
+            or _coverage.get("walk_time_budget_exceeded")
+            or _coverage.get("carried_total_cap_exceeded")
+            or int(_coverage.get("carried_site_cap_hits", 0) or 0) > 0
         )
         # States dropped because a persistent-gated click re-showed a screen
         # whose variables the path never scene-grounded (the headless photo
@@ -1188,6 +1232,10 @@ class CompositeGenerator:
             # The program walk stopped early (step/time budget): the points
             # after the cut-off were never reached.
             "walk_truncated": walk_truncated,
+            # The hook's unified coverage block, verbatim: every bounded
+            # search that hit a limit, plus informational rejection counts.
+            "coverage": _coverage,
+            "coverage_partial": bool((shard.meta or {}).get("partial")),
             "walk_steps": (shard.meta or {}).get("walk_steps"),
             "walk_sites": (shard.meta or {}).get("walk_sites"),
             "progress_gated_dropped": progress_gated_dropped,
@@ -1205,6 +1253,9 @@ class CompositeGenerator:
             },
             "gui_classification": dict(sorted(gui_class_counts.items())),
             "playthrough": playthrough_info,
+            # Strict mode: a requested-but-failed playthrough means the run
+            # is NOT a successful complete capture (CLI exits 1).
+            "playthrough_strict_failed": _pt_strict_failed,
             "game_folder": str(cfg.game_folder),
             "output_dir": str(cfg.output_dir),
             "report_dir": str(cfg.report_dir),
@@ -1288,12 +1339,23 @@ class CompositeGenerator:
                 + ". Raise --introspect-timeout."
             )
         if walk_truncated:
+            # Name the ACTUAL limits that fired: the carried-seed caps
+            # (16k total, per-pair site caps) are the ones this game hits
+            # on every run — the old message blamed "step or time" and the
+            # summary reported zero truncation while the caps silently
+            # bounded seed diversity.
+            _cov_bits = [
+                f"{k}={v}"
+                for k, v in (_coverage or {}).items()
+                if (isinstance(v, bool) and v) or (isinstance(v, int) and v > 0 and "cap" in k)
+            ]
             warning(
-                "Coverage INCOMPLETE: the program walk was truncated by its "
-                "budget (step or time); the program points after the cut-off "
-                "were never reached, so the screens beyond it are "
-                "under-covered. Raise --introspect-timeout (and "
-                "RENPY_EXPORT_WALK_BUDGET for the step budget)."
+                "Coverage INCOMPLETE: bounded search limits were hit ("
+                + "; ".join(_cov_bits[:6])
+                + "). The program points or seed paths beyond them were "
+                "never explored, so some screens are under-covered. "
+                "Raise --introspect-timeout (and RENPY_EXPORT_WALK_BUDGET "
+                "for the step budget)."
             )
         if progress_gated_dropped:
             # Not a truncation: these states are FICTIONS (a persistent-gated
@@ -1329,7 +1391,7 @@ class CompositeGenerator:
 
         layers: list[str] = []
         layer_index: dict[str, int] = {}
-        states: list[tuple[str, list[tuple[int, int, int, int, bool, bool, float | None, float | None, tuple[int, int, int, int] | None, float | None, float | None]]]] = []
+        states: list[tuple[str, list[tuple[int, int, int, int, bool, bool, float | None, float | None, tuple[int, int, int, int] | None, float | None, float | None, float | None]]]] = []
         fingerprints: list[tuple | None] = []
         suffixes: list[str] = []
         missing: list[tuple[int, str]] = []
@@ -1352,7 +1414,7 @@ class CompositeGenerator:
                 head = (state.suffix or "")[: 220 - len(safe_name) - len(fmt) - 12]
                 out_path = out_dir / f"{safe_name}{head}__s{state_idx}.{fmt}"
             ordered = sorted(state.components, key=lambda c: c.zorder)
-            placements: list[tuple[int, int, int, int, bool, bool, float | None, float | None, tuple[int, int, int, int] | None, float | None, float | None]] = []
+            placements: list[tuple[int, int, int, int, bool, bool, float | None, float | None, tuple[int, int, int, int] | None, float | None, float | None, float | None]] = []
             for comp in ordered:
                 if comp.kind not in ("file", "image") or not _is_image_file(comp.source):
                     # Non-renderable component (Solid/Text/Frame/colour or an
@@ -1381,6 +1443,11 @@ class CompositeGenerator:
                         comp.crop,
                         comp.xanchor,
                         comp.yanchor,
+                        # zoom_y reached ComponentRef and the renderer's
+                        # prep/composite path, but was dropped HERE: a
+                        # component with zoom_y != zoom rendered with
+                        # square zoom.
+                        comp.zoom_y,
                     )
                 )
             # Drop duplicate placements (same file, position and transforms).

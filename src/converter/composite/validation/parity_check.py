@@ -3,11 +3,25 @@ floor.
 
 For each engine PNG the script computes:
 - the Q-noise floor (engine PNG encoded to WebP at the output profile and
-  diffed against itself — the irreducible encode error), and
-- the parity RMS (engine vs our composite) over visible pixels,
-plus the alpha RMS over fully-opaque interior pixels (lossless on both
-sides). A sprite PASSES when parity <= floor + margin and the alpha channel
-matches.
+  diffed against itself — the irreducible encode error),
+- the interior parity RMS (engine vs our composite) over the eroded
+  fully-opaque interior,
+- FULL-FRAME structural gates that the interior metrics cannot provide:
+  exact dimensions, a silhouette-difference pixel count (added/missing
+  layers), and a minimum comparison-coverage requirement.
+
+A sprite PASSES only when the dimensions match exactly, no material
+silhouette difference exists, the comparison coverage is sufficient, and
+the interior parity is within the noise floor + margin. The old checker
+cropped different-sized images to their common rectangle, compared only
+pixels opaque in BOTH images, and returned RMS 0.0 on an empty mask — a
+missing or added layer could pass once some common interior existed.
+
+NOTE on the noise floor: it round-trips through Pillow (method=6) while
+production encodes with libvips (effort=0) — the floor is a proxy for
+WebP-q75 noise, not the production encoder. The structural gates are
+encoder-independent. Lossless PNG-vs-PNG structural parity needs the
+renderer to emit PNG copies of the sampled sprites (scheduled).
 
 Run:  uv run python -m converter.composite.validation.parity_check \
         --engine-dir <dir with <tag>.png> --composites-dir <output dir> \
@@ -22,6 +36,16 @@ from pathlib import Path
 
 import numpy as np
 from PIL import Image
+
+# A silhouette difference (missing/added/shifted layer) shows as discrete
+# pixels whose alpha changes materially; engine-side smoothscale blur only
+# nudges edge alphas by small amounts.
+SILHOUETTE_DELTA = 64
+# At most this fraction of the frame may carry a material alpha difference.
+SILHOUETTE_MAX_FRACTION = 0.005
+# The interior comparison needs at least this fraction of the frame to be
+# meaningful; below it the gate fails instead of silently passing.
+MIN_COVERAGE_FRACTION = 0.01
 
 
 def q_encode(img: Image.Image, quality: int) -> Image.Image:
@@ -57,21 +81,33 @@ def interior_mask(a: np.ndarray, b: np.ndarray, erosion: int = 3) -> np.ndarray:
 
 
 def interior_rms(a: np.ndarray, b: np.ndarray, erosion: int = 3) -> float:
-    h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
-    e, m = a[:h, :w], b[:h, :w]
-    mk = interior_mask(e, m, erosion)
+    if a.shape != b.shape:
+        raise ValueError(
+            f"dimension mismatch: {a.shape[:2]} vs {b.shape[:2]}"
+        )
+    mk = interior_mask(a, b, erosion)
     if not mk.any():
         return 0.0
-    return float(np.sqrt(np.mean((e[:, :, :3][mk] - m[:, :, :3][mk]) ** 2)))
+    return float(np.sqrt(np.mean((a[:, :, :3][mk] - b[:, :, :3][mk]) ** 2)))
 
 
 def alpha_rms(a: np.ndarray, b: np.ndarray) -> float:
-    h, w = min(a.shape[0], b.shape[0]), min(a.shape[1], b.shape[1])
-    e, m = a[:h, :w], b[:h, :w]
-    mk = interior_mask(e, m)
+    if a.shape != b.shape:
+        raise ValueError(
+            f"dimension mismatch: {a.shape[:2]} vs {b.shape[:2]}"
+        )
+    mk = interior_mask(a, b)
     if not mk.any():
-        return float(np.sqrt(np.mean((e[:, :, 3] - m[:, :, 3]) ** 2)))
-    return float(np.sqrt(np.mean((e[:, :, 3][mk] - m[:, :, 3][mk]) ** 2)))
+        return float(np.sqrt(np.mean((a[:, :, 3] - b[:, :, 3]) ** 2)))
+    return float(np.sqrt(np.mean((a[:, :, 3][mk] - b[:, :, 3][mk]) ** 2)))
+
+
+def silhouette_diff_fraction(a: np.ndarray, b: np.ndarray) -> float:
+    """Fraction of pixels whose alpha differs materially (structure)."""
+    if a.shape != b.shape:
+        return 1.0
+    diff = np.abs(a[:, :, 3] - b[:, :, 3]) > SILHOUETTE_DELTA
+    return float(diff.mean())
 
 
 def run_checks(
@@ -84,39 +120,66 @@ def run_checks(
     (~-1.2 per channel bias, up to ~3 RMS on content with layered overlaps),
     and (c) engine-side smoothscale edge blur, which the eroded-interior mask
     excludes from BOTH metrics. margin=3.5 covers (b) on top of (a); the
-    alpha gate (< 6, actual: 1.00 everywhere) is the structural signal.
+    structural gates (exact dims, silhouette fraction, coverage) are what
+    catch added/missing/shifted layers the interior metrics would miss.
     """
     floor_header = f"interior-floor(Q{quality})"
-    print(f"{'tag':<30} {floor_header:>20} {'interior-parity':>15}  sizes (engine/composite)")
+    print(
+        f"{'tag':<30} {floor_header:>20} {'interior-parity':>15}"
+        f" {'silh-fract':>10}  sizes (engine/composite)"
+    )
     passed = failed = 0
     for png in sorted(engine_dir.glob("*.png")):
         tag = png.stem
         eng_img = Image.open(png).convert("RGBA")
         eng = np.asarray(eng_img, dtype=np.float64)
-        mine = next(composites_dir.rglob(f"{tag}.webp"), None)
-        if mine is None:
-            print(f"{tag:<30} {'-':>20} {'-':>15}  NO COMPOSITE")
+        # Deterministic match: the shallowest same-named composite; if the
+        # name is ambiguous, say so instead of silently picking one.
+        matches = sorted(composites_dir.rglob(f"{tag}.webp"))
+        if not matches:
+            print(f"{tag:<30} {'-':>20} {'-':>15} {'-':>10}  NO COMPOSITE")
             failed += 1
             continue
+        mine = min(matches, key=lambda p: (len(p.parts), str(p)))
+        if len(matches) > 1:
+            print(
+                f"  note: {tag} matched {len(matches)} composites; "
+                f"using the shallowest ({mine.relative_to(composites_dir)})"
+            )
         my_img = Image.open(mine).convert("RGBA")
         me = np.asarray(my_img, dtype=np.float64)
-        h, w = min(eng.shape[0], me.shape[0]), min(eng.shape[1], me.shape[1])
-        e, m = eng[:h, :w], me[:h, :w]
+
+        if eng.shape[:2] != me.shape[:2]:
+            print(
+                f"{tag:<30} {'-':>20} {'-':>15} {'-':>10}  "
+                f"DIMENSION MISMATCH {eng_img.width}x{eng_img.height} "
+                f"vs {my_img.width}x{my_img.height} -> FAIL"
+            )
+            failed += 1
+            continue
 
         # Noise floor: the engine PNG round-tripped through the SAME WebP
         # profile, measured on the same eroded-interior pixels as parity.
         floor_img = np.asarray(q_encode(eng_img, quality), dtype=np.float64)
-        floor = interior_rms(e, floor_img)
-        parity = interior_rms(e, m)
-        arms = alpha_rms(e, m)
+        floor = interior_rms(eng, floor_img)
+        parity = interior_rms(eng, me)
+        arms = alpha_rms(eng, me)
+        silh = silhouette_diff_fraction(eng, me)
+        coverage = float(interior_mask(eng, me).mean())
 
-        ok = (parity <= floor + margin) and arms < 6.0
+        ok = (
+            parity <= floor + margin
+            and arms < 6.0
+            and silh <= SILHOUETTE_MAX_FRACTION
+            and coverage >= MIN_COVERAGE_FRACTION
+        )
         passed += ok
         failed += not ok
+        gate = "" if ok else " -> FAIL"
         print(
-            f"{tag:<30} {floor:20.2f} {parity:15.2f}  "
+            f"{tag:<30} {floor:20.2f} {parity:15.2f} {silh:10.4f}  "
             f"{eng_img.width}x{eng_img.height} / {my_img.width}x{my_img.height}  "
-            f"alpha_rms={arms:5.2f}  {'PASS' if ok else 'FAIL'}"
+            f"alpha_rms={arms:5.2f} coverage={coverage:.3f}{gate}"
         )
     print(f"\nparity: {passed} passed, {failed} failed")
     return 0 if failed == 0 else 1
