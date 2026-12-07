@@ -1192,3 +1192,21 @@ across 519 composites, 0 render errors; 150 unresolved (49 attention +
 101 twins); parity 16/18 — the two failures are the bgLake right-strip
 placement discrepancy the old gate was blind to (scheduled); 185 tests +
 1 gated smoke; ruff and mypy clean.
+
+## 35. Phase 27 — self-benchmarking walk and safe optimizations (v11.8)
+
+- **Instrumentation**: `walk_guard_eval_s`, `walk_state_fp_s`,
+  `walk_carried_seed_s`, `walk_max_trail_len`, `walk_max_queue_len`,
+  `walk_queue_released`, `peak_rss_mb` in the final meta; opt-in
+  cProfile (`RENPY_EXPORT_PROFILE=1`) next to the shard.
+- **Safe optimizations**: 14-entry trails, processed-queue prefix release
+  (262k cadence), condition+persistent projection in `_ce_walk_cond`,
+  duplicate If-evaluation reuse.
+- **New structural test**: called `_ce_*` helpers must be defined (the
+  compile test cannot catch NameErrors).
+
+Validation: two runs at introspect ~376 s with `walk_steps` identical
+(3,321,342) and a +/-220-state cap-eviction noise floor (usages +0/-0);
+the counters fingerprint the Phase 4 targets (`state_fp` 106 s, carried
+seeding 98 s, guard eval 41 s, peak RSS 12 GB); 190 tests + 1 gated
+smoke; ruff and mypy clean.

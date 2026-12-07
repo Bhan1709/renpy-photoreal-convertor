@@ -1797,3 +1797,51 @@ states across 519 composites, 0 render errors**; 150 unresolved records
 transparent: a real placement-fidelity discrepancy the old interior-only
 mask was structurally blind to, scheduled for investigation. 185 tests +
 1 gated smoke; ruff and mypy clean.
+
+## 30. Round 27 — self-benchmarking walk and the first safe optimizations (v11.8)
+
+The audit's sequence: instrument before optimizing. The walk now measures
+itself on every run, and the four semantics-preserving optimizations the
+audit named as safe landed behind a semantic diff.
+
+- **Instrumentation**: the final meta carries `walk_guard_eval_s`,
+  `walk_state_fp_s`, `walk_carried_seed_s`, `walk_max_trail_len`,
+  `walk_max_queue_len`, `walk_queue_released` and `peak_rss_mb` (the
+  OS-maintained peak working set, read via explicitly-typed ctypes after
+  the default c_int restype truncated the process handle). Optional
+  `RENPY_EXPORT_PROFILE=1` writes a cProfile top-40 next to the shard.
+- **Trail bounded to 14 entries** (`trail0[-13:] + entry`): the only
+  consumers slice `trail[-14:]`, and the unbounded concat copied the whole
+  trail per step of every path. `walk_max_trail_len` = 14 confirms the
+  bound.
+- **Processed-queue prefix release**: the append-only queue retained all
+  3.3M processed items (state + call stack + trail each) until the walk
+  ended; the drain releases the prefix every 262k entries
+  (`walk_queue_released` = 3,145,728).
+- **Condition-variable projection**: `_ce_walk_cond` canonicalized the
+  ENTIRE path store per evaluation; it now projects only
+  `_ce_cond_vars_all(cond)` PLUS the `persistent.X` keys
+  (`_ce_guard_env` reads both; the identifier scan never yields
+  persistent keys - omitting them collapsed the walk to 24k sites).
+- **Duplicate If-evaluation removed**: the branch decision re-evaluated
+  the identical (condition, store) pair the falseness check had just
+  judged; `_res_own` is reused (re-judged only when branch assumptions
+  change the store).
+- **A new structural gate**: every `_ce_*` helper the hook calls must be
+  defined. The compile test stayed green while a scoping slip (the timing
+  wrapper consumed the `def _ce_cond_vars_all` line) NameError-ed 224
+  layered-image defs and collapsed the walk to 232 states - the shard
+  meta (defs 642->418, sites 91k->24k) caught it in minutes.
+
+### Result
+
+Two validated runs, both introspect ~376 s (from 859 s and 909 s under
+comparable machine load; the counters make future comparisons exact):
+`walk_state_fp_s` = 106, `walk_carried_seed_s` = 98, `walk_guard_eval_s`
+= 41 - fingerprinting and carried-seed discovery are the two measured
+Phase 4 targets, and `peak_rss_mb` = 12,030 makes memory a first-class
+one. Semantic diff vs the pre-optimization baseline: +220/-222 with
+`walk_steps` IDENTICAL (3,321,342) and usages +0/-0 - the churn is the
+walk's pre-existing hash-order cap-eviction nondeterminism, now
+documented as the noise floor. 7,09x states across 519 composites, 0
+render errors; 190 tests + 1 gated smoke; ruff and mypy clean.

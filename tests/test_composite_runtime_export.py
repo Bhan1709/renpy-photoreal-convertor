@@ -790,3 +790,67 @@ def test_final_meta_partial_is_derived_from_a_coverage_block() -> None:
         assert flag in body, f"coverage block missing {flag}"
     tail = HOOK_RPY.split('"partial": _partial,', 1)[1][:2000]
     assert '"coverage": _coverage' in tail
+
+
+def test_walk_instrumentation_is_self_benchmarking() -> None:
+    """The final meta carries the walk's hot-path counters (guard-eval and
+    fingerprint time, max trail/queue lengths, peak RSS) so optimization
+    comparisons never need extra tooling."""
+    for key in (
+        '"walk_guard_eval_s"',
+        '"walk_state_fp_s"',
+        '"walk_carried_seed_s"',
+        '"walk_max_trail_len"',
+        '"walk_max_queue_len"',
+        '"walk_queue_released"',
+        '"peak_rss_mb"',
+    ):
+        assert key in HOOK_RPY
+    assert "RENPY_EXPORT_PROFILE" in HOOK_RPY
+
+
+def test_walk_trail_is_bounded_to_emitted_provenance() -> None:
+    """Only trail[-14:] is ever read; appending to an unbounded tuple copied
+    the whole trail on every step of every path (quadratic over long
+    labels)."""
+    body = HOOK_RPY.split("node_trail = trail0[-13:]", 1)[1][:400]
+    assert "node.__class__.__name__" in body
+
+
+def test_processed_queue_prefix_is_released() -> None:
+    """3.3M processed items (state + call stack + trail each) stayed
+    referenced until the walk ended; the drain now releases the prefix."""
+    body = HOOK_RPY.split("if _ce_qi_holder[0] >= 262144:", 1)[1][:700]
+    assert "del _ce_queue" in body
+
+
+def test_walk_cond_projects_only_condition_variables() -> None:
+    """The old _ce_walk_cond canonicalized the ENTIRE path store per
+    evaluation; _ce_guard_env reads the map only through
+    _ce_cond_vars_all(cond), so the projection is semantics-preserving."""
+    body = HOOK_RPY.split("def _ce_walk_cond(cond, vm):", 1)[1].split(
+        "def _ce_guard_env", 1
+    )[0]
+    assert "_store.get(_v)" in body
+    assert "for _v, s in (vm or {}).items()" not in body
+    # The projection must include the persistent.X keys: _ce_guard_env reads
+    # them via site_vals.get("persistent." + name), which the identifier
+    # scan never yields - omitting them replaced path-persistent truth with
+    # declared defaults and collapsed the walk (91k sites -> 24k).
+    assert '_ce_persistent_refs(cond)' in body
+    assert '"persistent." + _p' in body
+
+
+def test_hook_helpers_called_are_defined() -> None:
+    """The timing-wrapper edit consumed the `def _ce_cond_vars_all` line:
+    its body became another function's, the name was undefined at every
+    call site, and 224 layered-image defs failed with NameError — while
+    the compile test stayed green (valid syntax, broken semantics). Every
+    _ce_* helper the hook CALLS must be DEFINED."""
+    import re
+
+    body = HOOK_RPY.split("init 999 python hide:", 1)[1]
+    called = set(re.findall(r"\b(_ce_[a-z_]+)\(", body))
+    defined = set(re.findall(r"def (_ce_[a-z_]+)\(", body))
+    missing = sorted(called - defined)
+    assert missing == [], f"hook helpers called but never defined: {missing}"
