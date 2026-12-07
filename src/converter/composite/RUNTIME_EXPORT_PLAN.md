@@ -1236,3 +1236,27 @@ peak RSS 25.5 -> 10.7 GB; +1708/-2139 states from the seed-composition
 change (unresolved 150 -> 94; usages +108/-51); the carried caps remain
 the explicit limit (partial: true). 193 tests + 1 gated smoke; ruff and
 mypy clean.
+
+## 37. Phase 29 — content-keyed caches + playthrough capture reduction (v12.0)
+
+- **Introspection cache**: `_introspect_cache_key` (hook version,
+  enumerate_unobserved, introspect timeout, engine identity, runtime
+  gamedir census minus volatile dirs) -> `composite-cache/introspect/`.
+  Hit = copy into place + skip the engine; the cached meta travels
+  (budget/cap limits stay explicit). Store gate = phase integrity
+  (`_shard_phase_integrity`: no fatal, no walk-driver crash, image defs
+  present) - NOT coverage; cap-limited explorations cache with their
+  limits stated. `--clean` does not touch the cache; a different timeout
+  is a different key and re-runs.
+- **Render cache**: `_render_cache_key` (ordered placements, layer file
+  identities, profile, cache version) -> `composite-cache/render/`. Hit =
+  the state's output is the cached file (no render); miss = render then
+  hardlink (copy on link failure). Survives `--clean`.
+- **Playthrough**: the ambient throttle precedes the displayable
+  flattening; the tick callback snapshots once (the stalled/no-click
+  tails no longer re-snapshot the same tick).
+
+Validation: a warm run measured **20.2 s end-to-end** (introspect 0.30 s
+cache hit, 6,191 render-cache hits) vs ~2,500 s cold; the cached limits
+stay explicit (the meta travels); the phase-integrity gate rejects stale
+shards. 196 tests + 1 gated smoke; ruff and mypy clean.

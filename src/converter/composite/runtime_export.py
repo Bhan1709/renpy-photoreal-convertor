@@ -6672,6 +6672,104 @@ def _failed(reason: str) -> IntrospectionResult:
     )
 
 
+INTROSPECT_CACHE_VERSION = 1
+# Volatile directories inside the runtime gamedir that must NOT enter the
+# content key: Ren'Py's own caches, the playthrough's saves, the converter's
+# outputs (which live inside the gamedir), and the converter's cache store.
+_INTROSPECT_CENSUS_SKIP_DIRS = (
+    "cache",
+    "saves",
+    "composites",
+    "composite-cache",
+    "zzz_parity",
+    "__pycache__",
+)
+
+
+def _introspect_cache_key(
+    config: CompositeConfig, enumerate_unobserved: bool, timeout: float
+) -> str:
+    """The content key for a cached introspection shard.
+
+    Covers the hook version, the semantic option, the engine identity and a
+    (path, size, mtime_ns) census of the runtime gamedir - everything that
+    can change the shard. The introspect TIMEOUT is part of the key at the
+    call site: budget-affecting options change coverage, and a longer
+    budget must be able to re-run. Never hashed: the census is the input,
+    its digest the key."""
+    import hashlib
+
+    gamedir = runtime_gamedir(config)
+    census = []
+    for root, dirs, files in os.walk(gamedir):
+        dirs[:] = sorted(d for d in dirs if d not in _INTROSPECT_CENSUS_SKIP_DIRS)
+        for f in sorted(files):
+            if f.startswith("zzz_"):
+                continue
+            p = Path(root) / f
+            try:
+                st = p.stat()
+            except OSError:
+                continue
+            census.append(
+                [p.relative_to(gamedir).as_posix(), st.st_size, st.st_mtime_ns]
+            )
+    engine = config.runtime_executable
+    engine_id = None
+    if engine is not None and engine.exists():
+        est = engine.stat()
+        engine_id = [str(engine), est.st_size, est.st_mtime_ns]
+    payload = {
+        "cache_version": INTROSPECT_CACHE_VERSION,
+        "hook_version": HOOK_VERSION,
+        "enumerate_unobserved": bool(enumerate_unobserved),
+        "introspect_timeout": float(timeout),
+        "engine": engine_id,
+        "census": sorted(census),
+    }
+    return hashlib.sha256(
+        json.dumps(payload, sort_keys=True).encode("utf-8")
+    ).hexdigest()[:32]
+
+
+def _shard_phase_integrity(path: Path) -> bool:
+    """Phase-integrity gate for a cached shard: every phase ran, no fatal,
+    real content. Budget/cap limits (meta.coverage, meta.partial) are part
+    of the exploration's definition and TRAVEL in the cached meta - the
+    summary stays honest about them; a bigger budget is a different key
+    and re-runs."""
+    meta = None
+    fatal = False
+    driver = False
+    image_defs = 0
+    with path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if not line.startswith("{"):
+                continue
+            try:
+                rec = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            rtype = rec.get("type")
+            if rtype == "meta":
+                meta = rec
+            elif rtype == "error":
+                where = str(rec.get("where") or "")
+                if where == "fatal":
+                    fatal = True
+                elif where == "walk-driver":
+                    driver = True
+            elif rtype == "image_def":
+                image_defs += 1
+    return (
+        meta is not None
+        and image_defs > 0
+        and not fatal
+        and not driver
+        and not bool((meta.get("coverage") or {}).get("walk_driver_error"))
+    )
+
+
 def runtime_gamedir(config: CompositeConfig) -> Path:
     """Return the game directory the Ren'Py runtime actually loads.
 
@@ -6903,6 +7001,31 @@ def run_introspection(
     out_dir.mkdir(parents=True, exist_ok=True)
     shard = out_dir / "introspect.ndjson"
     log_path = out_dir / "introspect.worker.log"
+    # Content-keyed shard cache: a cached shard for IDENTICAL inputs
+    # (hook version, options, engine identity, the runtime gamedir census,
+    # the introspect timeout) skips the engine run entirely. The cached
+    # shard's meta TRAVELS - a budget/cap-limited exploration stays marked
+    # partial in the summary (never passed off as complete coverage); a
+    # different timeout is a different key and re-runs.
+    _cache_root = config.output_dir.parent / "composite-cache" / "introspect"
+    _ck = _introspect_cache_key(config, enumerate_unobserved, timeout)
+    _cached = _cache_root / f"introspect-{_ck}.ndjson"
+    started = time.monotonic()
+    if _cached.exists() and _shard_phase_integrity(_cached):
+        shutil.copyfile(_cached, shard)
+        counts, meta, errors = read_shard_summary(shard)
+        return IntrospectionResult(
+            ok=True,
+            shard_path=shard,
+            record_counts=counts,
+            meta=meta,
+            errors=errors,
+            worker_log_tail="",
+            duration_s=0.0,
+            timed_out=False,
+            returncode=0,
+            isolated_archives=[],
+        )
     saves = out_dir / "saves"
     saves.mkdir(parents=True, exist_ok=True)
     if shard.exists():
@@ -7014,6 +7137,15 @@ def run_introspection(
         and returncode == 0
         and not had_fatal
     )
+    if ok and counts.get("image_def", 0) > 0:
+        # Phase-integrity-clean: cache the shard. Budget/cap limits travel
+        # in the cached meta (the summary stays honest); a different
+        # timeout is a different key and re-runs.
+        try:
+            _cache_root.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(shard, _cached)
+        except OSError:
+            pass
     return IntrospectionResult(
         ok=ok,
         shard_path=shard if counts.get("meta") else None,

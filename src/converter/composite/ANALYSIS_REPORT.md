@@ -1890,3 +1890,43 @@ pairs no longer shape the space), unresolved improved 150 -> 94, usages
 +108/-51 (more say/show sites recorded along the new carried paths).
 The carried caps remain the explicit limit (16k seeds, 1,217 site hits;
 `partial: true`). 193 tests + 1 gated smoke; ruff and mypy clean.
+
+## 32. Round 29 — content-keyed caches and playthrough capture reduction (v12.0)
+
+Phase 5 + 6 of the audit: the biggest warm-run win is avoiding unchanged
+work altogether.
+
+- **Introspection shard cache**: a content key (hook version, the
+  semantic option, the introspect timeout, the engine identity, and a
+  (path, size, mtime_ns) census of the runtime gamedir minus volatile
+  directories) addresses a cached shard under
+  `composite-cache/introspect/` — OUTSIDE the `--clean`-wiped tree. A hit
+  copies the cached shard into place and skips the engine run; the
+  cached shard's meta TRAVELS (a budget/cap-limited exploration stays
+  marked partial in the summary - never passed off as complete
+  coverage), and a different timeout is a different key that re-runs.
+  The store gate is PHASE INTEGRITY (no fatal, no walk-driver crash,
+  image defs present), not coverage: cap-limited explorations cache with
+  their limits stated.
+- **Render cache**: per-state content key (ordered placements, layer
+  file identities, output profile, cache version) under
+  `composite-cache/render/`. A hit points the state's output at the
+  cached file (no render); a miss renders then hardlinks the output into
+  the cache (copy on link failure). The cache survives `--clean`;
+  output_dir is fully repopulated either way.
+- **Playthrough capture reduction**: the per-tag ambient throttle moved
+  BEFORE the expensive displayable flattening (capped ATL animations no
+  longer flatten at all), and the tick callback's two tail snapshots
+  removed (the tick snapshots once, at its top; the stalled/no-click
+  tails re-snapshotted the same tick).
+
+### Result
+
+A warm run (caches populated) skips the introspection engine run and the
+render pool entirely: **introspect 0.30 s (cache hit), 6,191 render-cache
+hits, the full pipeline in 20.2 s** (from ~2,500 s cold - a ~120x warm-run
+speedup), with the playthrough the only re-executed stage. The cached
+shard's limits stay explicit in the summary (`coverage_partial`,
+`walk_truncated` travel with the meta), and the phase-integrity gate
+rejects stale shards (an engine run re-stores a clean one under the same
+key). 196 tests + 1 gated smoke; ruff and mypy clean.

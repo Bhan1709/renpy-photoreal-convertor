@@ -617,7 +617,7 @@ class CompositeGenerator:
         sprite_tasks: list[dict[str, Any]] = []
         sprite_recs: list[Any] = []
         for rec in renderable:
-            sprite_tasks.append(self._build_sprite_task(rec, fmt))
+            sprite_tasks.append(self._build_sprite_task(rec, fmt, quality, effort))
             sprite_recs.append(rec)
 
         # Content dedupe: ~16% of the states rendered byte-identical files
@@ -666,6 +666,34 @@ class CompositeGenerator:
             sprite_tasks[sprite_i]["states"][state_idx] = (dup["output_path"], [])
         if deduped_count:
             kv("Duplicate states (content dedupe)", str(deduped_count))
+
+        # Render cache: a state whose render inputs (ordered placements +
+        # layer file identities + profile) match a cached output is NOT
+        # rendered - the cached file is the state's output. New outputs are
+        # hardlinked into the cache after the render (copy on link
+        # failure). The cache lives outside the --clean-wiped tree.
+        _rc_root = self.config.output_dir.parent / "composite-cache" / "render"
+        _rc_hits: dict[tuple[int, int], str] = {}
+        _rc_pending: dict[tuple[int, int], str] = {}
+        for sprite_i, task in enumerate(sprite_tasks):
+            for state_idx, rck in enumerate(
+                task.get("render_cache_keys") or []
+            ):
+                if not rck:
+                    continue
+                _rc_path = _rc_root / f"{rck}.{fmt}"
+                if _rc_path.exists():
+                    _rc_hits[(sprite_i, state_idx)] = str(_rc_path)
+                    sprite_tasks[sprite_i]["states"][state_idx] = (
+                        _rc_path,
+                        [],
+                    )
+                else:
+                    _rc_pending[(sprite_i, state_idx)] = str(_rc_path)
+        if _rc_hits:
+            kv("Render cache hits", str(len(_rc_hits)))
+        if _rc_pending:
+            kv("Render cache stores pending", str(len(_rc_pending)))
 
         # --bench N (Phase 0 measurement harness): render only the N heaviest
         # sprites and report per-stage timing instead of a full run.
@@ -798,6 +826,27 @@ class CompositeGenerator:
             for s_idx, src in sprite_tasks[sprite_i].get("skipped_components", []):
                 task_skipped.setdefault(int(s_idx), []).append(str(src))
             for state_idx, state in enumerate(rec.states):
+                _rc_hit = _rc_hits.get((sprite_i, state_idx))
+                if _rc_hit is not None:
+                    # Cache hit: the output already exists in the render
+                    # cache store. Route through _record_state (the merge
+                    # helper) - a hand-built record lacks the name/tag
+                    # fields the helper's collision handling reads.
+                    self._record_state(
+                        rec,
+                        state,
+                        RenderResult(
+                            output_path=Path(_rc_hit),
+                            status="rendered",
+                            error=None,
+                            rendered_components=[],
+                            duplicate_of=None,
+                            skipped_components=None,
+                        ),
+                        records,
+                    )
+                    rendered += 1
+                    continue
                 dup_info = dup_outputs.get((sprite_i, state_idx))
                 if dup_info is not None:
                     # Content dedupe: identical pixels already on disk under
@@ -827,6 +876,22 @@ class CompositeGenerator:
                     )
                 if rr.status == "rendered":
                     rendered += 1
+                    _rck_pending = _rc_pending.get((sprite_i, state_idx))
+                    if _rck_pending and rr.output_path is not None:
+                        # Store the fresh output into the render cache
+                        # (hardlink on the same volume, copy otherwise).
+                        try:
+                            import shutil as _shutil
+
+                            _rc_root.mkdir(parents=True, exist_ok=True)
+                            try:
+                                os.link(Path(rr.output_path), Path(_rck_pending))
+                            except OSError:
+                                _shutil.copyfile(
+                                    rr.output_path, _rck_pending
+                                )
+                        except OSError:
+                            pass
                     if rr.duplicate_of:
                         dedup += 1
                     if rr.error:
@@ -1383,8 +1448,44 @@ class CompositeGenerator:
             kv(f"Timing {stage}", f"{secs:.2f}s")
         return summary
 
+    RENDER_CACHE_VERSION = 1
+
+    def _render_cache_key(
+        self,
+        fmt: str,
+        quality: int,
+        effort: int,
+        layer_paths: list[str],
+        placements: tuple,
+    ) -> str | None:
+        """Content key for one rendered state: the ordered placements, the
+        layer FILES' identities (path, size, mtime), the output profile and
+        the cache version. None when any layer file is missing."""
+        import hashlib
+
+        ident = []
+        for lp in layer_paths:
+            try:
+                st = os.stat(lp)
+            except OSError:
+                return None
+            ident.append([lp, st.st_size, st.st_mtime_ns])
+        payload = {
+            "v": self.RENDER_CACHE_VERSION,
+            "fmt": fmt,
+            "q": quality,
+            "e": effort,
+            "layers": sorted(ident),
+            "placements": [list(p) for p in placements],
+        }
+        import json as _json
+
+        return hashlib.sha256(
+            _json.dumps(payload, sort_keys=True).encode("utf-8")
+        ).hexdigest()[:32]
+
     def _build_sprite_task(
-        self, rec: Any, fmt: str,
+        self, rec: Any, fmt: str, quality: int, effort: int,
     ) -> dict[str, Any]:
         """Build a picklable per-sprite render task (unique layers + states)."""
         from .renderer import _is_image_file
@@ -1393,6 +1494,7 @@ class CompositeGenerator:
         layer_index: dict[str, int] = {}
         states: list[tuple[str, list[tuple[int, int, int, int, bool, bool, float | None, float | None, tuple[int, int, int, int] | None, float | None, float | None, float | None]]]] = []
         fingerprints: list[tuple | None] = []
+        render_cache_keys: list[str | None] = []
         suffixes: list[str] = []
         missing: list[tuple[int, str]] = []
         skipped_components: list[tuple[int, str]] = []
@@ -1467,12 +1569,24 @@ class CompositeGenerator:
             fingerprints.append(
                 tuple((layers[p[0]], *p[1:]) for p in deduped) if deduped else None
             )
+            # Render-cache key: only for states that would actually render.
+            _rck = None
+            if deduped:
+                _rck = self._render_cache_key(
+                    fmt,
+                    quality,
+                    effort,
+                    [layers[p[0]] for p in deduped],
+                    tuple(deduped),
+                )
+            render_cache_keys.append(_rck)
             suffixes.append(state.suffix or "__base")
         return {
             "name": rec.name,
             "layers": layers,
             "states": states,
             "fingerprints": fingerprints,
+            "render_cache_keys": render_cache_keys,
             "suffixes": suffixes,
             "missing": missing,
             "skipped_components": skipped_components,
