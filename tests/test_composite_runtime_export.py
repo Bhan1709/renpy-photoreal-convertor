@@ -910,3 +910,106 @@ def test_hook_states_are_built_by_the_constructor() -> None:
         for m in re.finditer(r"(?:st|_st_use) = \((?!_ce_)", body)
     ]
     assert offenders == [], f"hand-built state tuples: {offenders}"
+
+
+def test_introspect_cache_key_is_stable_and_timeout_sensitive() -> None:
+    """The content key covers the hook version, options and the timeout:
+    the same inputs map to one key; a different budget is a different key
+    (a longer budget must be able to re-run)."""
+    from converter.composite.config import load_composite_config
+    from converter.composite.runtime_export import _introspect_cache_key
+
+    cfg = load_composite_config()
+    k1 = _introspect_cache_key(cfg, False, 3600.0)
+    k2 = _introspect_cache_key(cfg, False, 3600.0)
+    assert k1 == k2 and len(k1) == 32
+    assert _introspect_cache_key(cfg, False, 2400.0) != k1
+    assert _introspect_cache_key(cfg, True, 3600.0) != k1
+
+
+def test_shard_integrity_gate_rejects_broken_accepts_capped() -> None:
+    """Phase integrity, not coverage: a fatal or driver-crashed shard is
+    rejected; a budget/cap-limited shard (meta.partial true, coverage
+    flags set) is accepted — its meta TRAVELS so the summary stays honest
+    (never passed off as complete coverage)."""
+    import json
+    import tempfile
+
+    from converter.composite.runtime_export import _shard_phase_integrity
+
+    with tempfile.TemporaryDirectory() as td:
+        p = Path(td) / "s.ndjson"
+        good = [
+            {"type": "meta", "partial": True, "coverage": {"carried_total_cap_exceeded": True}},
+            {"type": "image_def", "name": "a", "tag": "a", "kind": "screen", "components": []},
+        ]
+        p.write_text("\n".join(json.dumps(r) for r in good) + "\n", encoding="utf-8")
+        assert _shard_phase_integrity(p) is True
+
+        fatal = good + [{"type": "error", "where": "fatal", "error": "boom"}]
+        p.write_text("\n".join(json.dumps(r) for r in fatal) + "\n", encoding="utf-8")
+        assert _shard_phase_integrity(p) is False
+
+        driver = good + [{"type": "error", "where": "walk-driver", "error": "boom"}]
+        p.write_text("\n".join(json.dumps(r) for r in driver) + "\n", encoding="utf-8")
+        assert _shard_phase_integrity(p) is False
+
+        empty = [{"type": "meta", "partial": True, "coverage": {}}]
+        p.write_text("\n".join(json.dumps(r) for r in empty) + "\n", encoding="utf-8")
+        assert _shard_phase_integrity(p) is False
+
+
+def test_introspection_cache_hit_skips_the_engine(tmp_path: Path) -> None:
+    """A phase-integrity-clean cached shard for the same content key is
+    reused without launching the engine (the config's runtime executable
+    does not exist, so a miss would fail fast)."""
+    import json
+    from dataclasses import replace
+
+    from converter.composite.config import load_composite_config
+    from converter.composite.runtime_export import (
+        HOOK_VERSION,
+        _introspect_cache_key,
+        run_introspection,
+    )
+
+    cfg = load_composite_config()
+    key = _introspect_cache_key(cfg, False, 3600.0)
+    cache_dir = cfg.output_dir.parent / "composite-cache" / "introspect"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    shard_lines = [
+        json.dumps(
+            {
+                "type": "meta",
+                "hook_version": HOOK_VERSION,
+                "partial": True,
+                "coverage": {"carried_total_cap_exceeded": True},
+            }
+        ),
+        json.dumps(
+            {
+                "type": "image_def",
+                "name": "cachedDef",
+                "tag": "cachedDef",
+                "kind": "screen",
+                "components": [],
+                "states": [],
+            }
+        ),
+    ]
+    (cache_dir / f"introspect-{key}.ndjson").write_text(
+        "\n".join(shard_lines) + "\n", encoding="utf-8"
+    )
+    try:
+        result = run_introspection(cfg, tmp_path, timeout=3600.0)
+        assert result.ok is True
+        assert result.shard_path is not None
+        assert result.duration_s == 0.0
+        body = result.shard_path.read_text(encoding="utf-8")
+        assert "cachedDef" in body
+    finally:
+        (cache_dir / f"introspect-{key}.ndjson").unlink(missing_ok=True)
+    # A cache MISS with no engine fails fast instead of running.
+    broken = replace(cfg, runtime_executable=Path("nonexistent.exe"))
+    miss = run_introspection(broken, tmp_path, timeout=3600.0)
+    assert miss.ok is False

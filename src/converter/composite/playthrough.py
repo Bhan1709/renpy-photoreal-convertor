@@ -368,6 +368,12 @@ init 999 python hide:
             pass
         spk = _st["speaker"]
         for tag in tags:
+            # Throttle already-capped tags BEFORE the expensive flattening:
+            # ambient ATL animations re-render every frame and the cap
+            # check used to run only after _ce_walk_live had flattened the
+            # whole displayable tree.
+            if _st["tag_counts"].get(tag, 0) > 24:
+                continue
             d = sc.get_displayable_by_tag("master", tag)
             if d is None:
                 continue
@@ -398,16 +404,6 @@ init 999 python hide:
             except Exception:
                 pass
             _st["tag_counts"][tag] = _st["tag_counts"].get(tag, 0) + 1
-            if _st["tag_counts"][tag] > 24:
-                # Ambient ATL animations (butterflies, lake FX) produce a
-                # new fingerprint EVERY frame: without a cap they flood the
-                # shard (471 captures of one butterfly) and — worse — every
-                # frame counted as progress, which perpetually re-opened
-                # the click tried-set and defeated the stall guards (the
-                # playthrough spent 922 clicks on one HUD tutorial button
-                # while the butterflies "kept progressing").
-                continue
-            _st["states"] += 1
             # A NEW visual state was just captured: the walk is earning its
             # budget. The interaction counter marks when, so the interact
             # callback can stop a wander that stops producing anything, and
@@ -730,7 +726,7 @@ init 999 python hide:
                 if _st["stall_ticks"] >= 1800:
                     _ce_finish("no-progress")
                     return
-                _ce_snapshot_tags()
+                # Already snapshotted at the top of this tick.
                 return
 
             _ce_snapshot_tags()
