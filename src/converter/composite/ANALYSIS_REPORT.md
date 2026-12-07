@@ -1845,3 +1845,48 @@ one. Semantic diff vs the pre-optimization baseline: +220/-222 with
 walk's pre-existing hash-order cap-eviction nondeterminism, now
 documented as the noise floor. 7,09x states across 519 composites, 0
 render errors; 190 tests + 1 gated smoke; ruff and mypy clean.
+
+## 31. Round 28 — carried-seed restructure and the Zobrist fingerprint (v11.9)
+
+Phase 4 of the audit. The correctness fixes landed and validated; the
+performance frontier they exposed required the audit's "longer-term"
+answer (the incremental fingerprint) to close.
+
+- **`_seen_proj` removed** (the audit's correctness concern): the per-pass
+  projection dedupe was blind to the grounding marker and blocked a
+  GROUNDED site twin behind a fresh one. The grounding-aware pair key
+  subsumes it. **Unresolved states fell 150 -> 94** (43 need human
+  attention, 51 covered by grounded twins) - the replay chains' dims now
+  ground from carried grounded stores.
+- **Pair keys claimed only when enqueued**: a cap-rejected pair was burned
+  (never re-seedable) because the key was added before the cap checks.
+- **Carried-seed discovery indexed**: sites grouped by label (rebuilt on a
+  site-census watermark), the projection cached per (target, assignments,
+  census), and the guard veto cached by the guard plus the site values it
+  reads - preserving the knowledge rule (`_ce_guard_veto`).
+- **A walk-driver exception marks the shard partial** (the first Phase 4
+  run crashed the driver and reported `partial: false` with half the
+  phases never run - the coverage contract now catches it).
+- **MEASURED OUT, with data**: the normalized-store dedupe (its
+  per-candidate canonical key cost more than the twin walks it saved:
+  carried seeding 105 -> 202 s) and budget tuning (the fingerprint cost
+  GREW super-linearly with budget: 781 s at 1800s timeout, 1012 at 2400,
+  2088 at 3600 - more budget explored more big-store carried paths).
+- **The Zobrist rolling fingerprint** (the audit's "longer-term" answer,
+  forced by that data): the state's 6th field is a 128-bit XOR digest of
+  per-item keys (blake2b-derived, cached); mutations compose O(delta)
+  from the parent digest instead of rebuilding an O(vm) canonical tuple
+  per claim. cProfile is impossible in Ren'Py's Python (no `_lsprof`) -
+  the opt-in profiler is a `sys._current_frames` sampling thread.
+
+### Result
+
+Validated run: **`walk_state_fp_s` 2088 -> 50 s (41x)**, the walk
+COMPLETED its queue for the first time since the grounded-twin fixes
+(`walk_time_budget_exceeded: false`), peak RSS 25.5 -> 10.7 GB. Semantic
+diff vs the post-P0 baseline: +1,708/-2,139 - the seed composition
+changed by design (grounded twins seed; fresh-store carries and burned
+pairs no longer shape the space), unresolved improved 150 -> 94, usages
++108/-51 (more say/show sites recorded along the new carried paths).
+The carried caps remain the explicit limit (16k seeds, 1,217 site hits;
+`partial: true`). 193 tests + 1 gated smoke; ruff and mypy clean.

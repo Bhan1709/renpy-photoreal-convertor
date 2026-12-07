@@ -1210,3 +1210,29 @@ Validation: two runs at introspect ~376 s with `walk_steps` identical
 the counters fingerprint the Phase 4 targets (`state_fp` 106 s, carried
 seeding 98 s, guard eval 41 s, peak RSS 12 GB); 190 tests + 1 gated
 smoke; ruff and mypy clean.
+
+## 36. Phase 28 — carried-seed restructure + the Zobrist fingerprint (v11.9)
+
+- **`_seen_proj` removed** (grounding-blind per-pass dedupe that blocked
+  grounded twins); pair keys claimed only when enqueued. Unresolved
+  150 -> 94 (43 attention + 51 grounded twins).
+- **Discovery indexed**: sites by label (census-watermark rebuild),
+  projection cached per (target, assignments, census), guard vetoes
+  cached by (guard, site values) with the knowledge rule preserved
+  (`_ce_guard_veto`).
+- **Walk-driver exceptions mark the shard partial** (coverage contract).
+- **MEASURED OUT**: normalized-store dedupe (per-candidate canonical key
+  cost more than the saved twin walks); budget tuning (the fingerprint
+  cost grew super-linearly with budget: 781 -> 1012 -> 2088 s).
+- **The Zobrist rolling fingerprint**: the state's 6th field is a 128-bit
+  XOR digest of per-item blake2b keys; mutations compose O(delta) from
+  the parent digest (`_ce_apply_assignments` returns the changed vars;
+  the Say/Show/Hide sites diff their components). cProfile replaced by a
+  `sys._current_frames` sampler (Ren'Py's Python has no `_lsprof`).
+
+Validation: `walk_state_fp_s` 2088 -> 50 s (41x); the walk completed its
+queue (no truncation) for the first time since the grounded-twin fixes;
+peak RSS 25.5 -> 10.7 GB; +1708/-2139 states from the seed-composition
+change (unresolved 150 -> 94; usages +108/-51); the carried caps remain
+the explicit limit (partial: true). 193 tests + 1 gated smoke; ruff and
+mypy clean.

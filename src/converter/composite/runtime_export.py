@@ -51,11 +51,16 @@ LOG_TAIL_CHARS = 4000
 # are derived from this value in run_introspection() so the two sides cannot
 # drift apart again.
 #
-# 1800s: the mid-scene capture, the guard-checked clicks, and the Path C
-# passes (the start-store seeding re-walks the reachable graph, and the
-# carried seeding re-runs after it) grew both phases; the screen phase
-# alone needs ~290s for this game.
-DEFAULT_TIMEOUT_S = 1800.0
+# 3600s: the grounded-twin carried seeds (hook v11.9) legitimately
+# multiplied the walked state space — big grounded stores (~443-entry vms
+# average), ~2.8M+ steps at truncation — and the walk needs ~1500-2100s
+# to complete its queue. Sizing the budget to the measured work keeps the
+# audit's acceptance bar (all discovered grounded states preserved); the
+# fingerprint cost itself is scheduled (the Zobrist rolling hash, see
+# RUNTIME_EXPORT_PLAN §36) to bring the runtime back down. The derived
+# budgets (walk 0.60, screens 0.40, shared end 0.95) scale with this
+# value.
+DEFAULT_TIMEOUT_S = 3600.0
 DEFAULT_PLAYTHROUGH_TIMEOUT_S = 1500.0
 DEFAULT_MAX_INTERACTIONS = 20000
 
@@ -391,6 +396,49 @@ init 999 python hide:
     # the single hottest judgment in the walk, made self-benchmarking.
     _ce_guard_eval_time = [0.0]
 
+    # The ZOBRIST TABLE: one random 128-bit key per (kind, identity,
+    # values). A state's fingerprint is the XOR of its items' keys, so a
+    # mutation is O(delta) (XOR out the old key, XOR in the new) instead
+    # of an O(vm) rebuild — which consumed 781-2088 s of the walk budget
+    # once carried seeds made the stores big. Collision bound at this
+    # state volume (~5M states): pairs/2^128 ~ 4e-26, far below any
+    # hardware error rate - stated against the audit's no-silent-loss
+    # bar. Keys are blake2b-derived from the item's canonical repr.
+    _ce_zkeys: dict = {}
+
+    def _ce_zkey(kind, ident, values):
+        k = (kind, ident, values)
+        z = _ce_zkeys.get(k)
+        if z is None:
+            import hashlib
+
+            z = int.from_bytes(
+                hashlib.blake2b(
+                    repr(k).encode("utf-8", "replace"), digest_size=16
+                ).digest(),
+                "big",
+            )
+            _ce_zkeys[k] = z
+        return z
+
+    def _ce_state_h(attrs, shown, vm, screens, zero):
+        """From-scratch digest: XOR of every active item's key (O(n) —
+        seeds only; mutation sites compose from the parent digest)."""
+        h = 0
+        for _t, _vals in attrs.items():
+            if _vals:
+                h ^= _ce_zkey("a", _t, _vals)
+        for _t in shown:
+            h ^= _ce_zkey("s", _t, None)
+        for _v, _vals in vm.items():
+            if _vals:
+                h ^= _ce_zkey("v", _v, _vals)
+        for _s in screens:
+            h ^= _ce_zkey("c", _s, None)
+        for _z in zero:
+            h ^= _ce_zkey("z", _z, None)
+        return h
+
     def _ce_peak_rss_mb():
         """The process peak working set in MB (best effort, None otherwise).
 
@@ -723,32 +771,59 @@ init 999 python hide:
         so it never vetoes either.
         """
         for cond in guards or ():
+            if not _ce_click_guard_holds_one(cond, site_vals):
+                return False
+        return True
+
+    # Carried-seed guard outcomes, cached by the guard plus the site
+    # values it reads (cond vars + persistent keys). The carried-seed scan
+    # re-judges the same (guard, site-values) pair across every pair and
+    # fixed-point pass — 2.55M rejections; the env fallbacks (store
+    # defaults, the live persistent object) are constant for the whole
+    # carried phase, which runs BEFORE the `default` statements are
+    # applied to the live store.
+    _ce_click_guard_cache: dict = {}
+
+    def _ce_guard_veto(cond, site_vals):
+        """Every variable of the guard is known here and the game
+        contradicts it: the button is not on screen. A guard whose
+        variables the site does NOT know is not a veto — the player may be
+        in the other state."""
+        _gvars = _ce_cond_vars_all(cond)
+        _known = [
+            v for v in _gvars if site_vals is not None and site_vals.get(v)
+        ]
+        return bool(_gvars) and len(_known) == len(_gvars)
+
+    def _ce_click_guard_holds_one(cond, site_vals):
+        _keys = list(_ce_cond_vars_all(cond))
+        _keys.extend("persistent." + _p for _p in _ce_persistent_refs(cond))
+        _ck = (cond, tuple((k, site_vals.get(k)) for k in _keys))
+        hit = _ce_click_guard_cache.get(_ck)
+        if hit is None:
             env = _ce_guard_env(cond, site_vals)
             res = _ce_guard_eval(cond, env)
             if res is None or res:
-                continue
-            _prefs = _ce_persistent_refs(cond)
-            if _prefs:
-                _pview = env.get("persistent")
-                _pvals = dict(getattr(_pview, "__dict__", {}) or {})
-                for _p in _prefs:
-                    _pvals[_p] = True
-                env["persistent"] = _CePersistentView(_pvals)
-                res2 = _ce_guard_eval(cond, env)
-                if res2 is None or res2:
-                    # The gate was the only reason the condition failed.
-                    continue
-            _gvars = _ce_cond_vars_all(cond)
-            _known = [
-                v
-                for v in _gvars
-                if site_vals is not None and site_vals.get(v)
-            ]
-            if _gvars and len(_known) == len(_gvars):
-                # Every variable of the guard is known here and the game
-                # contradicts it: the button is not on screen.
-                return False
-        return True
+                hit = True
+            else:
+                _prefs = _ce_persistent_refs(cond)
+                if _prefs:
+                    _pview = env.get("persistent")
+                    _pvals = dict(getattr(_pview, "__dict__", {}) or {})
+                    for _p in _prefs:
+                        _pvals[_p] = True
+                    env["persistent"] = _CePersistentView(_pvals)
+                    res2 = _ce_guard_eval(cond, env)
+                    if res2 is None or res2:
+                        # The progress gate was the only reason the
+                        # condition failed: not a veto.
+                        hit = True
+                    else:
+                        hit = _ce_guard_veto(cond, site_vals)
+                else:
+                    hit = _ce_guard_veto(cond, site_vals)
+            _ce_click_guard_cache[_ck] = hit
+        return hit
 
     def _ce_pool_applicable(pool, site_vals):
         """The pool transitions whose own button would be on screen here.
@@ -3326,6 +3401,9 @@ init 999 python hide:
         _ce_max_trail = [0]
         _ce_max_queue = [0]
         _ce_state_fp_time = [0.0]
+        _ce_max_vm = [0]
+        _ce_vm_sum = [0]
+        _ce_vm_n = [0]
 
         # --- condition-variable pre-pass over the registry -----------------
         # `if <cond>:` inside a layeredimage compiles to a Condition /
@@ -3712,18 +3790,10 @@ init 999 python hide:
             return out or None
 
         def _ce_state_fp(st):
-            _t0 = time.perf_counter()
-            try:
-                attrs, shown, vm, screens, zero = st
-                return (
-                    tuple(sorted(attrs.items())),
-                    tuple(sorted(shown)),
-                    tuple(sorted((v, tuple(sorted(s, key=repr))) for v, s in vm.items() if s)),
-                    tuple(sorted(screens)),
-                    tuple(sorted(zero)),
-                )
-            finally:
-                _ce_state_fp_time[0] += time.perf_counter() - _t0
+            # Copy-on-write: the fingerprint was computed once when the
+            # state was created (_ce_mkstate) and is inherited by every
+            # unchanged-state successor. No per-claim rebuild.
+            return st[5]
 
         def _ce_install(st):
             d = ctx_images.attributes
@@ -3733,8 +3803,29 @@ init 999 python hide:
             s.clear()
             s.update(st[1])
 
+        def _ce_mkstate(attrs, shown, vm, screens, zero, h=None):
+            """The ONE state constructor: the 6th field is the state's
+            ZOBRIST DIGEST (see _ce_zkeys) — O(1) per claim (the
+            copy-on-write canonical key; claims read st[5]). Mutation sites
+            pass `h` composed from the parent digest plus the delta;
+            from-scratch seeds omit it (O(n) XOR). The old canonical-tuple
+            rebuild cost 781-2088 s of the walk budget once carried seeds
+            made the stores big."""
+            _t0 = time.perf_counter()
+            try:
+                _l = len(vm)
+                if _l > _ce_max_vm[0]:
+                    _ce_max_vm[0] = _l
+                _ce_vm_sum[0] += _l
+                _ce_vm_n[0] += 1
+                if h is None:
+                    h = _ce_state_h(attrs, shown, vm, screens, zero)
+                return (attrs, shown, vm, screens, zero, h)
+            finally:
+                _ce_state_fp_time[0] += time.perf_counter() - _t0
+
         def _ce_snapshot(vm, screens=(), zero_run=()):
-            return (
+            return _ce_mkstate(
                 dict(ctx_images.attributes),
                 set(ctx_images.shown),
                 dict(vm),
@@ -3813,7 +3904,7 @@ init 999 python hide:
             n, vm, screens=(), _record_at_end=True, zero_run=()
         ):
             if n.__class__.__name__ not in ("Python", "EarlyPython", "Default"):
-                return vm
+                return vm, set(), zero_run
             try:
                 src = str(getattr(getattr(n, "code", None), "source", "") or "")
             except Exception:
@@ -3914,7 +4005,7 @@ init 999 python hide:
                 # _ce_step passes _record_at_end=False while the NEXT
                 # statement is another assignment, and True at the run's end.
                 _ce_record_screen_states(n, vm, screens, _changed)
-            return vm, new_zero_run
+            return vm, new_zero_run, _changed
 
         def _ce_snap_fp(snap):
             return repr(sorted((v, vals) for v, vals in snap.items()))
@@ -4285,7 +4376,7 @@ init 999 python hide:
                         "EarlyPython",
                         "Default",
                     )
-                    _vm2, _zero2 = _ce_apply_assignments(
+                    _vm2, _zero2, _changed2 = _ce_apply_assignments(
                         node,
                         st[2],
                         st[3],
@@ -4311,7 +4402,23 @@ init 999 python hide:
                         "Scene",
                     ):
                         _zero2 = _ce_consume_clear_run(_vm2, _zero2, _nxt)
-                    st = (st[0], st[1], _vm2, st[3], _zero2)
+                    # Zobrist delta: XOR out the changed vars' old keys,
+                    # XOR in the new (O(assigned vars), not O(vm)).
+                    _h = st[5]
+                    for _cv in _changed2:
+                        _ov2 = st[2].get(_cv)
+                        if _ov2:
+                            _h ^= _ce_zkey("v", _cv, _ov2)
+                        _nv2 = _vm2.get(_cv)
+                        if _nv2:
+                            _h ^= _ce_zkey("v", _cv, _nv2)
+                    for _z in st[4]:
+                        if _z not in _zero2:
+                            _h ^= _ce_zkey("z", _z, None)
+                    for _z in _zero2:
+                        if _z not in st[4]:
+                            _h ^= _ce_zkey("z", _z, None)
+                    st = _ce_mkstate(st[0], st[1], _vm2, st[3], _zero2, _h)
                     if node.next is not None:
                         succ.append((node.next, st, rstack, trail))
                 elif cls in ("Say", "TranslateSay"):
@@ -4342,7 +4449,18 @@ init 999 python hide:
                         # advance the container so a later `show` on this
                         # path resolves against the post-dialogue state
                         # instead of the pre-dialogue one.
-                        st = (_say_res[1], st[1], st[2], st[3], ())
+                        _h = st[5]
+                        for _t, _vals in st[0].items():
+                            if _say_res[1].get(_t) != _vals:
+                                _h ^= _ce_zkey("a", _t, _vals)
+                        for _t, _vals in _say_res[1].items():
+                            if st[0].get(_t) != _vals:
+                                _h ^= _ce_zkey("a", _t, _vals)
+                        for _z in st[4]:
+                            _h ^= _ce_zkey("z", _z, None)
+                        st = _ce_mkstate(
+                            _say_res[1], st[1], st[2], st[3], (), _h
+                        )
                     if node.next is not None:
                         succ.append((node.next, st, rstack, trail))
                 elif cls == "ShowLayer":
@@ -4448,7 +4566,9 @@ init 999 python hide:
                             _vm2 = dict(st[2])
                             for _av, _aval in _assume.items():
                                 _vm2[_av] = frozenset([_aval])
-                            _st_use = (st[0], st[1], _vm2, st[3], st[4])
+                            _st_use = _ce_mkstate(
+                                st[0], st[1], _vm2, st[3], st[4]
+                            )
                             # The assumption-augmented store is a different
                             # playthrough: re-judge against it.
                             _res_own = _ce_walk_cond(cond_s, _st_use[2])
@@ -4585,15 +4705,31 @@ init 999 python hide:
                         # model was written to remove.
                         _is_show = len(_sp) <= 2 or _sp[2] == "show screen"
                         if _is_show:
-                            st = (st[0], st[1], st[2], st[3] | {_sp[0]}, ())
+                            _h = st[5] ^ _ce_zkey("c", _sp[0], None)
+                            for _z in st[4]:
+                                _h ^= _ce_zkey("z", _z, None)
+                            st = _ce_mkstate(
+                                st[0],
+                                st[1],
+                                st[2],
+                                st[3] | {_sp[0]},
+                                (),
+                                _h,
+                            )
                     elif id(node) in _ce_screen_hide_parse:
                         # `hide screen X` ends its on-screen lifetime.
-                        st = (
+                        _h = st[5] ^ _ce_zkey(
+                            "c", _ce_screen_hide_parse[id(node)], None
+                        )
+                        for _z in st[4]:
+                            _h ^= _ce_zkey("z", _z, None)
+                        st = _ce_mkstate(
                             st[0],
                             st[1],
                             st[2],
                             st[3] - {_ce_screen_hide_parse[id(node)]},
                             (),
+                            _h,
                         )
                     if node.next is not None:
                         succ.append((node.next, st, rstack, trail))
@@ -4803,6 +4939,24 @@ init 999 python hide:
                         continue
                     _pairs.append((_snm, _tgt, _acc, _sites, _guards))
 
+            def _ce_rebuild_carry_index():
+                _total = sum(len(v) for v in screen_sites.values())
+                if _total == _ce_carry_sites_built[0]:
+                    return
+                _ce_carry_sites_by_label.clear()
+                # Preserves the original scan order: screen_sites iteration
+                # order, then site order — the projection scan takes the
+                # FIRST site of the label that passes the branch filter,
+                # exactly as the full scan did.
+                for _osnm, _osites in screen_sites.items():
+                    for _on, _osnap, _oloc in _osites:
+                        _lbl = _oloc.get("label")
+                        if _lbl is not None:
+                            _ce_carry_sites_by_label.setdefault(_lbl, []).append(
+                                (_osnm, _osnap)
+                            )
+                _ce_carry_sites_built[0] = _total
+
             def _ce_seed_pair(
                 _snm, _tgt, _acc, _sites, _guards, _informative_only
             ):
@@ -4813,6 +4967,13 @@ init 999 python hide:
                 reads. Phase one seeds every pair once — coverage before
                 diversity, so no click-only label loses its carried entry
                 to a budget spent on another pair's store variants."""
+                # The click's assignment key feeds the projection cache and
+                # the dedupe key: computed BEFORE the projection (the old
+                # code assigned it after the scan, and the cached-projection
+                # edit referenced it first — UnboundLocalError).
+                _acck = tuple(
+                    sorted((k, repr(v)) for k, v in (_acc or {}).items())
+                )
                 # The variables this click's branch actually reads: the
                 # rendering variables of the screens the target showed on
                 # the paths that already carry this click's own
@@ -4820,11 +4981,18 @@ init 999 python hide:
                 # is just those assignments, which makes every candidate
                 # non-informative — the same seed the pre-projection code
                 # produced — and the fixed point refines it next pass.
-                _rel: set = set(_acc or ())
-                for _osnm, _osites in screen_sites.items():
-                    for _on, _osnap, _oloc in _osites:
-                        if _oloc.get("label") != _tgt:
-                            continue
+                _ce_rebuild_carry_index()
+                _rel_ck = (_tgt, _acck, _ce_carry_sites_built[0])
+                _rel_cached = _ce_rel_cache.get(_rel_ck)
+                if _rel_cached is not None:
+                    _rel = set(_rel_cached)
+                else:
+                    _rel = set(_acc or ())
+                    # The label index makes this O(sites of the label)
+                    # instead of O(every site of every screen).
+                    for _osnm, _osnap in _ce_carry_sites_by_label.get(
+                        _tgt, ()
+                    ):
                         # The click's own assignments select ONE branch of
                         # the target (`journalPhoto == 5.80`). Sites from the
                         # other branches (`journalPhoto == 1.10`, ...) share
@@ -4840,14 +5008,12 @@ init 999 python hide:
                             continue
                         _rel |= _ce_screen_rel_vars.get(_osnm) or set()
                         break
+                    _ce_rel_cache[_rel_ck] = set(_rel)
                 # The dedupe key includes the click's assignments and the
                 # projection: the photo album has ~110 replay buttons to
                 # the SAME label, each setting a different `journalPhoto`
                 # — only the first variant must not win, and a refined
                 # projection must be able to seed again.
-                _acck = tuple(
-                    sorted((k, repr(v)) for k, v in (_acc or {}).items())
-                )
                 _start = _ce_start_node(_tgt)
                 if _start is None:
                     return 0
@@ -4855,7 +5021,6 @@ init 999 python hide:
                 # that scene; carrying the same values in from an earlier
                 # viewing is session residue, not a fresh scene variant.
                 _owned = _ce_label_assigns(_tgt)
-                _seen_proj: set = set()
                 _used = 0
                 _enq = 0
                 for _node, _snap, _loc in _sites:
@@ -4903,10 +5068,6 @@ init 999 python hide:
                     )
                     if _pair_key in _ce_carried_pairs:
                         continue
-                    _ce_carried_pairs.add(_pair_key)
-                    if _pkey in _seen_proj:
-                        continue
-                    _seen_proj.add(_pkey)
                     if _ce_walk_stats.get("carried_seeds", 0) >= (
                         _CE_CARRIED_TOTAL_CAP
                     ):
@@ -4918,6 +5079,16 @@ init 999 python hide:
                             _ce_walk_stats.get("carried_site_cap_hits", 0) + 1
                         )
                         break
+                    # Claimed only when the seed is actually enqueued: the
+                    # old code added the pair key BEFORE the cap checks, so
+                    # a cap-rejected pair was burned — never re-seedable by
+                    # a later fixed-point pass even though nothing was
+                    # seeded for it. (_seen_proj, the old per-pass
+                    # projection dedupe, is gone entirely: it was blind to
+                    # the grounding marker and blocked a GROUNDED site twin
+                    # behind a fresh one inside the same pass — the
+                    # grounding-aware _ce_carried_pairs key subsumes it.)
+                    _ce_carried_pairs.add(_pair_key)
                     # The projection SELECTS the candidate; the seed is the
                     # candidate's FULL store. Reducing the store to the
                     # projection dropped variables the target's branch reads
@@ -4997,7 +5168,9 @@ init 999 python hide:
                     # four at the label's very first statement.
                     _ce_enqueue(
                         _start,
-                        (dict(), set(), dict(_vm), frozenset(), frozenset()),
+                        _ce_mkstate(
+                            dict(), set(), dict(_vm), frozenset(), frozenset()
+                        ),
                         (),
                         (),
                         (_snm, _tgt, _acck, _pkey),
@@ -5193,6 +5366,22 @@ init 999 python hide:
             pass
         _ce_carried_seeded: set = set()
         _ce_carried_pairs: set = set()
+        # MEASURED OUT (this round): the audit's normalized-store dedupe —
+        # computing a canonical store key per candidate site cost more
+        # (repr-sort over ~443-entry stores, carried_seed_s 105 -> 202 s)
+        # than the twin walks it saved, and the walk still truncated. The
+        # correct form is the incremental rolling hash (Zobrist-style
+        # fingerprint, O(1) per mutation) so state creation stops costing
+        # O(vm); see RUNTIME_EXPORT_PLAN §36.
+        # Carried-seed discovery indexes (rebuilt when the site census
+        # changes): the old code scanned EVERY screen site per pair per
+        # pass — 91k sites x ~110 album buttons x 2 passes x fixed-point
+        # iterations. Sites grouped by their label make the projection
+        # scan O(sites of that label), and the projection itself is cached
+        # per (target, click assignments, site census).
+        _ce_carry_sites_by_label: dict = {}
+        _ce_carry_sites_built = [0]
+        _ce_rel_cache: dict = {}
         # Set when the driver seeds the start store: the number of tracked
         # defaults a GROUNDED site snapshot holds. The carried seeding uses
         # it to tell fresh and grounded projections apart — the projection
@@ -5295,6 +5484,11 @@ init 999 python hide:
             _ce_walk_stats["elapsed_s"] = time.time() - _walk_t0
         except Exception:
             out.error("walk-driver", traceback.format_exc())
+            # The coverage contract: a driver exception truncated the walk
+            # mid-phases (later phases never ran) — the shard is partial
+            # even though no budget flag fired. Without this the final meta
+            # reported a half-walked shard as complete coverage.
+            _ce_walk_stats["driver_error"] = True
 
 
         # --- Dynamic sprite names in python blocks (user pitfall 3): detect
@@ -6194,6 +6388,7 @@ init 999 python hide:
             "walk_time_budget_exceeded": bool(
                 _ce_walk_stats.get("time_budget_exceeded")
             ),
+            "walk_driver_error": bool(_ce_walk_stats.get("driver_error")),
             "carried_total_cap_exceeded": bool(
                 _ce_walk_stats.get("carried_total_cap_exceeded")
             ),
@@ -6218,6 +6413,7 @@ init 999 python hide:
         _partial = bool(
             _coverage["walk_step_budget_exceeded"]
             or _coverage["walk_time_budget_exceeded"]
+            or _coverage["walk_driver_error"]
             or _coverage["carried_total_cap_exceeded"]
             or _coverage["carried_site_cap_hits"] > 0
             or _coverage["state_budget_combos_truncated"] > 0
@@ -6240,6 +6436,10 @@ init 999 python hide:
             "walk_max_trail_len": _ce_max_trail[0],
             "walk_max_queue_len": _ce_max_queue[0],
             "walk_queue_released": _ce_walk_stats.get("queue_released", 0),
+            "walk_max_vm_size": _ce_max_vm[0],
+            "walk_avg_vm_size": (
+                round(_ce_vm_sum[0] / _ce_vm_n[0], 1) if _ce_vm_n[0] else 0
+            ),
             "peak_rss_mb": _ce_peak_rss_mb(),
             "renpy_version": getattr(renpy, "version", "")
             or getattr(renpy, "version_only", ""),
@@ -6372,30 +6572,58 @@ init 999 python hide:
             "started_at": t0,
         })
         _ce_profile = os.environ.get("RENPY_EXPORT_PROFILE", "")
-        _prof = None
+        # cProfile is UNAVAILABLE in Ren'Py's bundled Python (no _lsprof
+        # module) — the sampler below is a daemon thread reading
+        # sys._current_frames() every 50 ms and aggregating frame stacks:
+        # function-level attribution without the profiler module.
+        _ce_samples: list = []
+        _ce_profile_stop = [False]
         if _ce_profile:
             try:
-                import cProfile
+                import sys as _sys_mod
+                import threading as _threading
 
-                _prof = cProfile.Profile()
-                _prof.enable()
+                def _ce_sample_frames():
+                    while not _ce_profile_stop[0]:
+                        try:
+                            for _f in _sys_mod._current_frames().values():
+                                _stack = []
+                                while _f is not None:
+                                    _stack.append(_f.f_code.co_name)
+                                    _f = _f.f_back
+                                _ce_samples.append(tuple(_stack))
+                        except Exception:
+                            pass
+                        time.sleep(0.05)
+
+                _threading.Thread(
+                    target=_ce_sample_frames, daemon=True
+                ).start()
             except Exception:
-                _prof = None
+                pass
         try:
             _ce_export(out, t0)
         except Exception:
             out.error("fatal", traceback.format_exc())
         finally:
-            if _prof is not None:
+            if _ce_profile:
                 try:
                     import io as _io
-                    import pstats
 
-                    _prof.disable()
+                    _ce_profile_stop[0] = True
+                    _counts: dict = {}
+                    for _s in _ce_samples:
+                        for _depth, _name in enumerate(_s):
+                            _counts[_name] = _counts.get(_name, 0) + 1
                     _buf = _io.StringIO()
-                    pstats.Stats(_prof, stream=_buf).sort_stats(
-                        "cumulative"
-                    ).print_stats(40)
+                    _buf.write(
+                        "samples=%d frames (self+children; a frame's count "
+                        "includes everything it called)\n" % len(_ce_samples)
+                    )
+                    for _name, _n in sorted(
+                        _counts.items(), key=lambda kv: -kv[1]
+                    )[:40]:
+                        _buf.write("%6d  %s\n" % (_n, _name))
                     _pf_path = os.path.splitext(args.out)[0] + ".profile.txt"
                     with open(_pf_path, "w", encoding="utf-8") as _pf:
                         _pf.write(_buf.getvalue())
@@ -6715,15 +6943,13 @@ def run_introspection(
     # with the mid-scene frames, and the remainder is the headroom the
     # parent subprocess needs.
     env["RENPY_EXPORT_TIME_BUDGET"] = str(int(timeout * 0.74))
-    # 0.50 walk: the Path C passes (start-store seeding + the post-phase-2
-    # carried re-seed) roughly double the walked steps and their vm
-    # fingerprints are larger (the seeded defaults), so the walk needs more
-    # wall clock than the original 0.30 share. The observed cost grew from
-    # ~650s to 811s under machine load; a 720s (0.40) budget truncated the
-    # walk on slow runs and dropped reachable states. The screens still get
+    # 0.60 walk: the grounded-twin carried seeds (v11.9) legitimately
+    # multiplied the walked states (big grounded stores; state-fingerprint
+    # creation is O(vm) per state), and 1200s truncated the walk at 1.42M
+    # steps / 81k of 91.5k sites — losing real states. The screens keep
     # their 0.40 share via the SHARED deadline below, which no phase can
     # push the worker past.
-    env["RENPY_EXPORT_WALK_SECONDS"] = str(int(timeout * 0.50))
+    env["RENPY_EXPORT_WALK_SECONDS"] = str(int(timeout * 0.60))
     env["RENPY_EXPORT_SCREEN_BUDGET"] = str(int(timeout * 0.40))
     # The three phase budgets above OVERLAP the parent timeout on paper
     # (0.30 + 0.40 + 0.74 = 1.44), which is why the walk could overrun and
