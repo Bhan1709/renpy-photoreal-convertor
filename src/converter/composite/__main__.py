@@ -38,6 +38,14 @@ def main(
         "--playthrough/--no-playthrough",
         help="Interactive playthrough capture alongside init-time resolution (default on).",
     ),
+    playthrough_strict: bool = typer.Option(
+        False,
+        "--playthrough-strict/--no-playthrough-strict",
+        help=(
+            "Fail the run (exit 1) when the requested playthrough capture "
+            "did not complete, instead of warning and continuing."
+        ),
+    ),
     max_interactions: int = typer.Option(20000, "--max-interactions", help="Playthrough interaction budget."),
     playtime: float = typer.Option(1500, "--playtime", help="Playthrough wall-clock budget in seconds."),
     quality: int = typer.Option(
@@ -113,6 +121,7 @@ def main(
             introspect_timeout=introspect_timeout,
             workers=workers,
             playthrough=playthrough,
+            playthrough_strict=playthrough_strict,
             max_interactions=max_interactions,
             playthrough_timeout=playtime,
             quality=quality,
@@ -126,6 +135,8 @@ def main(
             _print_bench(summary)
             return
         if summary.get("composites_errored") or summary.get("engine") == "runtime-failed":
+            raise typer.Exit(code=1)
+        if summary.get("playthrough_strict_failed"):
             raise typer.Exit(code=1)
     except Exception as exc:
         error(str(exc))

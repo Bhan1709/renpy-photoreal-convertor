@@ -224,6 +224,7 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
         # assigned a value the walk cannot compute, so the store default
         # would be a fabrication. Reported, never rendered.
         unresolved: list[dict[str, Any]] = []
+        empty_states: list[RuntimeState] = []
         used_suffixes: set[str] = set()
         for st in worker_states:
             if st.get("renderable") is False:
@@ -241,6 +242,22 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
             comps = [to_component_ref(c) for c in st.get("components", [])]
             comps = [c for c in comps if c.kind in RENDERABLE_KINDS]
             if not comps:
+                # Resolved at runtime with nothing visible (all conditions
+                # false at this site). Recorded, never rendered, and never
+                # replaced by registry-default planning.
+                _tag_e = str(st.get("state_tag") or "")
+                empty_states.append(
+                    RuntimeState(
+                        suffix=f"__empty_{_safe(_tag_e, 80)}" if _tag_e else "__empty",
+                        components=[],
+                        state={
+                            "kind": kind,
+                            "coverage": "empty",
+                            "renderable": False,
+                            "state_tag": st.get("state_tag"),
+                        },
+                    )
+                )
                 continue
             fp = _fingerprint(comps)
             if fp in seen_fp:
@@ -307,6 +324,41 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
                 # artifact and downstream readers may still ask for it.
                 states[0].state["unreachable_states"] = unresolved
             return states
+
+        # The hook evaluated this definition and NOTHING renderable survived
+        # (every state unresolved, or every state resolved to no visible
+        # components). NEVER fall through to registry-default planning: the
+        # raw registry components under declared defaults are exactly the
+        # fabrication the unresolved contract forbids — teBlowjobReplay
+        # rendered a defaults __base while all four walked states were
+        # unresolved. Return the unresolved/empty states as first-class
+        # non-renderable manifest records instead.
+        out: list[RuntimeState] = []
+        for rec_u in unresolved:
+            _tag_u = str(rec_u.get("state_tag") or "")
+            _attrs_u = [str(a) for a in (rec_u.get("attrs") or [])]
+            _base_u = "_".join(
+                p for p in ("_".join(_safe(a, 24) for a in _attrs_u), _safe(_tag_u, 80)) if p
+            )[:80]
+            out.append(
+                RuntimeState(
+                    suffix=f"__unresolved_{_base_u}" if _base_u else "__unresolved",
+                    components=[],
+                    state={
+                        "kind": kind,
+                        "coverage": "unresolved",
+                        "renderable": False,
+                        "attrs": _attrs_u,
+                        "state_tag": rec_u.get("state_tag"),
+                        "assumed_dims": rec_u.get("assumed_dims") or [],
+                    },
+                )
+            )
+        if out:
+            return out
+        # All worker states resolved to nothing visible: same rule — the
+        # runtime truth is "no visible layers here", not "render defaults".
+        return empty_states
 
     comps = [to_component_ref(c) for c in image_def.get("components", [])]
     fileish = [c for c in comps if c.kind in RENDERABLE_KINDS]
@@ -936,6 +988,16 @@ def plan_composites(
             # references, but they are NOT asset paths: keeping them out of
             # the asset ratio is what makes the verdict computable.
             rec.metadata["static_references"] = sorted(set(_static_unresolved))
+        if states and all(
+            st.state.get("renderable") is False for st in states
+        ):
+            # Every planned state is non-renderable (all unresolved, or all
+            # runtime-empty): the composite is not rendered and the registry
+            # defaults are never substituted. The records stay first-class
+            # in the manifest with their dims and provenance.
+            rec.metadata["renderable"] = False
+            if any(st.state.get("coverage") == "unresolved" for st in states):
+                rec.metadata["all_states_unresolved"] = True
         if (
             not verdict.filtered
             and verdict.gui_assets

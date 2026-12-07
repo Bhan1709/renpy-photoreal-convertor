@@ -1152,3 +1152,43 @@ lost parts rendered + 3 dedupe aliases; 20 haXS2 parts reference assets
 the game never shipped (Cor-only art), reported honestly as
 missing_component_states (47 -> 67); 15 genuine no-layers, 1 part_of skip
 (teXS1Eyes); parity 18/18; 172 tests; ruff and mypy clean.
+
+## 34. Phase 26 — the audit's P0 correctness gates (v11.7)
+
+The verified audit's sequence — correctness first, instrument second,
+optimize third — starts here. Landed:
+
+- **Playthrough schema**: `_st` initializes every key any access reads
+  (`tag_counts`, `tries`, `stall_ticks`, `last_new_fp_at`); the
+  schema-completeness test greps no strings — it extracts the literal by
+  brace counting and asserts accessed ⊆ initialized. The engine-backed
+  smoke test (`RUN_ENGINE_SMOKE=1`) runs the real capture and fails
+  without states. `--playthrough-strict` fails the run when a requested
+  capture does not complete; capture errors land in summary.json.
+- **No registry-default fabrication**: `plan_states` returns
+  non-renderable unresolved/empty records when worker states existed and
+  nothing survived; `plan_composites` marks the composite
+  `all_states_unresolved`; the generator's skip record keeps the real
+  states (dims + provenance) instead of a synthetic `__base`.
+- **Unified coverage contract**: the final meta derives `partial` from an
+  enumerated `coverage` block (walk budgets, carried caps, state-budget
+  truncations; rejection counts recorded as informational); the host
+  rejects shards with `fatal` records or only the partial bootstrap;
+  summary.json publishes the block and `coverage_partial`.
+- **Say installs path state** before `_ce_record_say` — the shared
+  container's merge base is this path's shows, not the previously
+  processed path's.
+- **Parity hardening + negative controls**: exact dims, silhouette
+  fraction <= 0.5%, coverage >= 1%, deterministic matching, eight
+  synthetic corruption fixtures that must FAIL.
+- **compare_shards**: ordered-stack semantic diff between two report
+  directories (the judge for every future optimization).
+
+Validation: playthrough 34 states / 0 errors / 54 s (was 0 / 10 / 113 s);
+teBlowjobReplay's fabricated render removed; `partial: true` honest
+(carried caps; walk budgets not exceeded); Say fix reshaped the character
+space (+1089/-1481, `you` -314 net, usages unchanged); 7,098 states
+across 519 composites, 0 render errors; 150 unresolved (49 attention +
+101 twins); parity 16/18 — the two failures are the bgLake right-strip
+placement discrepancy the old gate was blind to (scheduled); 185 tests +
+1 gated smoke; ruff and mypy clean.

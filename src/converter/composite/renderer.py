@@ -570,7 +570,20 @@ def render_sprite_task(
         state = all_states[idx]
         out_path = Path(state[0])
         placements = []
-        for li, zorder, x, y, fx, fy, alpha, zoom, crop, xanchor, yanchor in state[1]:
+        for (
+            li,
+            zorder,
+            x,
+            y,
+            fx,
+            fy,
+            alpha,
+            zoom,
+            crop,
+            xanchor,
+            yanchor,
+            zoom_y,
+        ) in state[1]:
             key = task["layers"][li]
             _get(key)  # lazy decode: only layers this chunk references
             placements.append(
@@ -589,6 +602,7 @@ def render_sprite_task(
                     "crop": tuple(crop) if crop else None,
                     "xanchor": xanchor,
                     "yanchor": yanchor,
+                    "zoom_y": zoom_y,
                 }
             )
         t0 = time.monotonic()

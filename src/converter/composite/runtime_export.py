@@ -2441,7 +2441,12 @@ init 999 python hide:
             return
         if getattr(act.__class__, "__name__", "") not in ("Jump", "Call"):
             return
-        target = getattr(act, "target", None)
+        # TWO Jump/Call classes exist: the AST nodes carry `.target`, the
+        # SCREEN ACTION objects (renpy common 00action_control) carry
+        # `.label`. This is called from the action-transition collector with
+        # ACTION objects — reading only `.target` made the fold silently
+        # no-op for every widget jump.
+        target = getattr(act, "label", None) or getattr(act, "target", None)
         if not isinstance(target, str):
             return
         if target not in _ce_namemap:
@@ -4233,6 +4238,17 @@ init 999 python hide:
                     # WITH the speaker's image tag, applies the attribute
                     # mutation to the cumulative container and grounds a site
                     # for the tag — the same treatment a `show` gets.
+                    #
+                    # INSTALL THIS PATH'S STATE FIRST (mirror Show/Scene/
+                    # Hide): apply_attributes merges against whatever the
+                    # SHARED container currently holds, and the iterative
+                    # worklist interleaves paths — without the install the
+                    # merge base belongs to the previously processed path,
+                    # and the say's cumulative attributes are contaminated
+                    # by another path's shows (the record_say save/restore
+                    # prevents container PERSISTENCE, not contamination of
+                    # the computed result).
+                    _ce_install(st)
                     try:
                         _say_res = _ce_record_say(node, cls, st, trail)
                     except Exception:
@@ -6038,11 +6054,53 @@ init 999 python hide:
         for rec in usage_records:
             out.write(rec)
 
+        # ONE unified coverage contract: every bounded search that hit a
+        # limit is enumerated here, and `partial` is DERIVED from it —
+        # never hardcoded. The previous hardcoded `partial: False` reported
+        # a run with 16k capped carried seeds and 1,217 per-site cap hits
+        # as complete coverage.
+        _coverage = {
+            "walk_step_budget_exceeded": bool(
+                _ce_walk_stats.get("step_budget_exceeded")
+            ),
+            "walk_time_budget_exceeded": bool(
+                _ce_walk_stats.get("time_budget_exceeded")
+            ),
+            "carried_total_cap_exceeded": bool(
+                _ce_walk_stats.get("carried_total_cap_exceeded")
+            ),
+            "carried_site_cap_hits": int(
+                _ce_walk_stats.get("carried_site_cap_hits", 0) or 0
+            ),
+            "state_budget_combos_truncated": int(
+                _ce_walk_stats.get("combos_truncated", 0) or 0
+            ),
+            "attr_sets_truncated": int(
+                _ce_walk_stats.get("attr_sets_truncated", 0) or 0
+            ),
+            # Informational (dedupe/guard volume, not truncation): kept in
+            # the block so consumers never have to guess what was counted.
+            "carried_claim_ctx_rejected": int(
+                _ce_walk_stats.get("claim_ctx_rejected", 0) or 0
+            ),
+            "carried_sites_guard_rejected": int(
+                _ce_walk_stats.get("carried_sites_guard_rejected", 0) or 0
+            ),
+        }
+        _partial = bool(
+            _coverage["walk_step_budget_exceeded"]
+            or _coverage["walk_time_budget_exceeded"]
+            or _coverage["carried_total_cap_exceeded"]
+            or _coverage["carried_site_cap_hits"] > 0
+            or _coverage["state_budget_combos_truncated"] > 0
+            or _coverage["attr_sets_truncated"] > 0
+        )
         out.write({
             "type": "meta",
             "hook_version": "@@HOOK_VERSION@@",
             # Supersedes the bootstrap record above; load_shard keeps the last.
-            "partial": False,
+            "partial": _partial,
+            "coverage": _coverage,
             "renpy_version": getattr(renpy, "version", "")
             or getattr(renpy, "version_only", ""),
             "config_name": getattr(renpy.config, "name", ""),
@@ -6554,7 +6612,17 @@ def run_introspection(
 
     duration = time.monotonic() - started
     counts, meta, errors = read_shard_summary(shard)
-    ok = bool(counts.get("meta")) and not timed_out and returncode == 0
+    # A fatal hook exception is caught inside the worker and STILL exits 0 —
+    # the only trace is a `fatal` error record (and the shard's last meta
+    # being the partial bootstrap). Such a shard is not a successful export,
+    # even though it has a meta record.
+    had_fatal = any(e.startswith("fatal:") for e in errors)
+    ok = (
+        bool(counts.get("meta"))
+        and not timed_out
+        and returncode == 0
+        and not had_fatal
+    )
     return IntrospectionResult(
         ok=ok,
         shard_path=shard if counts.get("meta") else None,

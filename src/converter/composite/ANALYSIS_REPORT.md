@@ -1733,3 +1733,67 @@ exists), and `teXS1Eyes` has no default sources. The review file now lists
 haXS2 gaps as honest `missing_component_states` (47 -> 67). The +101
 composite delta reconciles exactly: 47 newly rendered + 34 covered parts
 now standalone + 20 missing-file parts planned but skipped.
+
+## 29. Round 26 — the audit's P0 correctness gates (hook v11.7)
+
+A read-only audit of the pipeline was verified line by line and found
+accurate on every checkable claim. Four P0 defects were confirmed and
+fixed; the fifth (parity) was hardened and immediately surfaced a real
+finding.
+
+- **P0 playthrough captured nothing** (three runs, ~110 s each): the
+  hook's state dict was missing `tag_counts` (plus `tries`,
+  `stall_ticks`, `last_new_fp_at`); the first new showing tag raised
+  KeyError. The old test only grepped the hook source for the string.
+  Fixed: complete schema, a brace-counting schema-completeness test that
+  asserts every `_st[...]` key is initialized, an engine-backed smoke
+  test (`RUN_ENGINE_SMOKE=1`, 13 s) asserting >= 1 captured state,
+  capture errors surfaced in summary.json, and `--playthrough-strict`
+  failing the run when a requested capture does not complete.
+- **P0 all-unresolved composites fell through to registry-default
+  planning**: teBlowjobReplay (all four walked states unresolved) rendered
+  a fabricated defaults `__base`. Fixed: `plan_states` never re-enters
+  registry planning when worker states existed; unresolved/empty states
+  are first-class non-renderable manifest records with dims and
+  provenance, and the skip record keeps them.
+- **P0 coverage lied**: the final meta hardcoded `partial: false` while
+  16k carried-seed caps and 1,217 per-site cap hits fired on every run.
+  Fixed: one derived `coverage` block (every bounded search that hit a
+  limit), `partial` computed from it, the host refusing a shard whose
+  only meta is the partial bootstrap or that carries a `fatal` record,
+  and summary.json publishing the block verbatim.
+- **P0 Say attributes leaked across paths**: the Say branch never
+  installed the path state before `apply_attributes` merged against the
+  SHARED container, so the worklist's interleaving computed cumulative
+  attributes from the previously processed path. Fixed (install before
+  record), with a source-order regression test.
+- **Parity gate hardened**: exact dimensions, a silhouette-difference
+  fraction gate, a minimum comparison-coverage gate, deterministic
+  composite matching, and eight negative controls (identical/shifted/
+  missing/extra/cropped/resized/no-coverage/missing-file). The old gate
+  cropped mismatches, compared only both-opaque pixels, and returned
+  RMS 0.0 on an empty mask.
+- **Fidelity fixes folded in**: `zoom_y` now survives the generator's
+  placement tuple into the renderer; `_ce_follow_jump` reads `.label`
+  (screen actions) as well as `.target` (AST nodes).
+- **Phase 0 harness**: `compare_shards` diffs two runs by ORDERED
+  component stacks (reorderings are visible), unresolved records,
+  usages, and review sections — the semantic judge for every future
+  optimization.
+
+### Result
+
+Validated run: playthrough **34 states / 0 errors** (was 0/10 across
+three runs) in 54 s; teBlowjobReplay's fabricated render gone (dims
+preserved); `partial: true` derived from the carried caps with walk
+step/time budgets explicitly NOT exceeded. The Say fix reshaped the
+character state space exactly as the audit predicted (+1,089 / -1,481
+states; `you` -314 net — contaminated cumulative-attribute states
+removed, correct ones added; usages +0/-0). Honest baseline: **7,098
+states across 519 composites, 0 render errors**; 150 unresolved records
+(49 needing human attention, 101 with grounded twins). Parity: **16/18**
+— the two failures are `bgLake`, whose composite paints an opaque
+1109-px right strip (x 2731-3839) that the engine probe renders
+transparent: a real placement-fidelity discrepancy the old interior-only
+mask was structurally blind to, scheduled for investigation. 185 tests +
+1 gated smoke; ruff and mypy clean.
