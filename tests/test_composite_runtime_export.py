@@ -783,6 +783,7 @@ def test_final_meta_partial_is_derived_from_a_coverage_block() -> None:
     for flag in (
         '"walk_step_budget_exceeded"',
         '"walk_time_budget_exceeded"',
+        '"walk_driver_error"',
         '"carried_total_cap_exceeded"',
         '"carried_site_cap_hits"',
         '"state_budget_combos_truncated"',
@@ -807,6 +808,11 @@ def test_walk_instrumentation_is_self_benchmarking() -> None:
     ):
         assert key in HOOK_RPY
     assert "RENPY_EXPORT_PROFILE" in HOOK_RPY
+    # cProfile is unavailable in Ren'Py's bundled Python (no _lsprof);
+    # the opt-in profiler is a sys._current_frames sampler.
+    assert "_current_frames" in HOOK_RPY
+    assert "walk_max_vm_size" in HOOK_RPY
+    assert "walk_avg_vm_size" in HOOK_RPY
 
 
 def test_walk_trail_is_bounded_to_emitted_provenance() -> None:
@@ -854,3 +860,53 @@ def test_hook_helpers_called_are_defined() -> None:
     defined = set(re.findall(r"def (_ce_[a-z_]+)\(", body))
     missing = sorted(called - defined)
     assert missing == [], f"hook helpers called but never defined: {missing}"
+
+
+def test_carried_pair_claimed_only_when_enqueued() -> None:
+    """The pair key was added BEFORE the cap checks: a cap-rejected pair
+    was burned — never re-seedable by a later fixed-point pass even though
+    nothing was seeded for it. And _seen_proj (grounding-blind, per-pass)
+    blocked a GROUNDED site twin behind a fresh one; the grounding-aware
+    pair key subsumes it."""
+    # The mechanism must be gone (an explanatory comment may keep the name).
+    assert "_seen_proj.add" not in HOOK_RPY
+    assert "_seen_proj: set" not in HOOK_RPY
+    body = HOOK_RPY.split("def _ce_seed_pair(", 1)[1].split(
+        "def _ce_seed_carried_fallback", 1
+    )[0]
+    claim_at = body.index("_ce_carried_pairs.add(_pair_key)")
+    total_cap_at = body.index('"carried_total_cap_exceeded"')
+    site_cap_at = body.index('"carried_site_cap_hits"')
+    assert total_cap_at < claim_at
+    assert site_cap_at < claim_at
+
+
+def test_carry_index_and_guards_are_cached() -> None:
+    """Carried-seed discovery indexed by label (the projection scan was
+    O(every site of every screen) per pair per pass) with the projection
+    cached per (target, assignments, site census), and the guard veto
+    cached by the guard plus the site values it reads — preserving the
+    knowledge rule (a guard whose variables the site does not know is not
+    a veto)."""
+    assert "_ce_carry_sites_by_label" in HOOK_RPY
+    assert "_ce_rel_cache" in HOOK_RPY
+    assert "_ce_click_guard_cache" in HOOK_RPY
+    body = HOOK_RPY.split("def _ce_guard_veto(cond, site_vals):", 1)[1][:600]
+    assert "len(_known) == len(_gvars)" in body
+
+
+def test_hook_states_are_built_by_the_constructor() -> None:
+    """The state tuple's arity is a shared contract (its fingerprint is the
+    sixth field): one hand-built 5-tuple in the If-assumption path crashed
+    the walk on its first claim with IndexError. Every st construction must
+    go through _ce_mkstate/_ce_snapshot."""
+    import re
+
+    body = HOOK_RPY
+    # Every assignment of a parenthesised state-like tuple to st/_st_use
+    # must route through the constructors.
+    offenders = [
+        m.group(0)
+        for m in re.finditer(r"(?:st|_st_use) = \((?!_ce_)", body)
+    ]
+    assert offenders == [], f"hand-built state tuples: {offenders}"
