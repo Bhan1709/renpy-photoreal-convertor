@@ -628,18 +628,25 @@ def test_phase1_label_seeds_stay_fresh() -> None:
 
 def test_carried_seeding_reruns_after_phase2() -> None:
     """Click-only labels were seeded from FRESH phase-1 screen stores, so
-    their jump chains inherited stores without the game-start defaults; the
-    carried seeding must re-run after phase 2 grounds the camp sites — with
-    its OWN pass id, because the pair key without it made the second pass
-    return zero seeds."""
-    body = HOOK_RPY.split("Phase 1.5 (carried)", 1)[1].split(
-        "_ce_walk_stats[\"elapsed_s\"]", 1
+    their jump chains inherited stores without the game-start defaults.
+    The carried seeding now runs entirely AFTER phase 2 (the grounding
+    marker is only meaningful once the start-store walk has grounded the
+    tracked defaults — the pre-phase-2 carries fabricated thin states:
+    ghXS1 rendered without its body)."""
+    body = HOOK_RPY.split("start0 = _ce_start_node", 1)[1].split(
+        '_ce_walk_stats["elapsed_s"]', 1
     )[0]
-    assert body.count("_ce_seed_carried()") >= 2
-    assert "_CE_CARRIED_TOTAL_CAP = 16000" in HOOK_RPY
-    assert 'len(_snap) >= _ce_start_vm_size[0]' in HOOK_RPY
-    assert "_pair_key = (" in HOOK_RPY
+    assert "_ce_seed_carried()" in body
+    assert "_ce_seed_carried_fallback()" in body
+    assert '"carried_total_cap_exceeded"' in HOOK_RPY
     assert "len(_snap) >= _ce_start_vm_size[0]" in HOOK_RPY
+    assert "_pair_key = (" in HOOK_RPY
+    # The pre-phase-2 carried phase is GONE: no seeding CALL before the
+    # start-store enqueue (the function definition itself remains).
+    pre = HOOK_RPY.split("start0 = _ce_start_node", 1)[0]
+    assert "_ce_seed_carried()" not in pre.replace(
+        "def _ce_seed_carried():", ""
+    )
 
 
 def test_phase2_seed_enters_carried_claim_namespace() -> None:

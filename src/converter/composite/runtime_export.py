@@ -30,6 +30,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass, field
@@ -5398,33 +5399,15 @@ init 999 python hide:
             # real entry store comes from a screen click.
             _ce_seed_all_labels()
             _ce_drain()
-            # Phase 1.5 (carried): click-only labels entered the way a
-            # playthrough enters them — through the jumping screen's
-            # show-site store. Iterated to a fixed point: a jumping screen
-            # may itself live inside a click-only label, so its sites only
-            # appear after that label's carried seeds have been walked.
-            for _ in range(8):
-                _cs_t0 = time.perf_counter()
-                _seeded_n = _ce_seed_carried()
-                _ce_walk_stats["carried_seed_s"] = (
-                    _ce_walk_stats.get("carried_seed_s", 0.0)
-                    + time.perf_counter()
-                    - _cs_t0
-                )
-                if _seeded_n == 0:
-                    break
-                _ce_drain()
-            # Phase 1.6 (fallback): click-only labels whose jumping screen
-            # was never shown on a walked path have no carried store; the
-            # fresh seed stays their honest fallback.
-            _cs_t0 = time.perf_counter()
-            _ce_seed_carried_fallback()
-            _ce_walk_stats["carried_seed_s"] = (
-                _ce_walk_stats.get("carried_seed_s", 0.0)
-                + time.perf_counter()
-                - _cs_t0
-            )
-            _ce_drain()
+            # The CARRIED seeding (formerly phase 1.5, pre-phase-2) runs
+            # AFTER phase 2: the grounding marker (snapshot size vs the
+            # start-store size) is only meaningful once the start-store
+            # walk has grounded the tracked defaults. Seeding from
+            # PRE-phase-2 sites let fresh mid-scene snapshots (empty vms —
+            # a label started mid-scene lacks the scene's earlier
+            # assignments) carry into the replay labels and fabricate thin
+            # states (ghXS1 rendered without its body: ghXS1Body absent
+            # from the carried store, the screen's body branches false).
             start0 = _ce_start_node("start")
             if start0 is not None:
                 # Phase 2 (cross-label from `start`) must enter with the
@@ -5481,6 +5464,16 @@ init 999 python hide:
                 if _seeded_n == 0:
                     break
                 _ce_drain()
+            # The fallback (labels no screen ever showed) AFTER the grounded
+            # passes: the fresh seed stays their honest fallback.
+            _cs_t0 = time.perf_counter()
+            _ce_seed_carried_fallback()
+            _ce_walk_stats["carried_seed_s"] = (
+                _ce_walk_stats.get("carried_seed_s", 0.0)
+                + time.perf_counter()
+                - _cs_t0
+            )
+            _ce_drain()
             _ce_walk_stats["elapsed_s"] = time.time() - _walk_t0
         except Exception:
             out.error("walk-driver", traceback.format_exc())
@@ -7011,6 +7004,19 @@ def run_introspection(
     _ck = _introspect_cache_key(config, enumerate_unobserved, timeout)
     _cached = _cache_root / f"introspect-{_ck}.ndjson"
     started = time.monotonic()
+    if os.environ.get("RENPY_EXPORT_DEBUG_CACHE"):
+        import glob as _glob
+
+        _known = sorted(
+            Path(p).name for p in _glob.glob(str(_cache_root / "*.ndjson"))
+        )
+        print(
+            f"[cache] key={_ck} cached_exists={_cached.exists()} "
+            f"integrity="
+            f"{_shard_phase_integrity(_cached) if _cached.exists() else None} "
+            f"known={_known}",
+            file=sys.stderr,
+        )
     if _cached.exists() and _shard_phase_integrity(_cached):
         shutil.copyfile(_cached, shard)
         counts, meta, errors = read_shard_summary(shard)
