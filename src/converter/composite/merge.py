@@ -27,6 +27,17 @@ from typing import Any, cast
 from converter.utility.immutability import freeze_mapping
 
 from .gui_filter import GUI_FILTER_MODES, classify_and_filter, is_gui_asset
+from .integrity import (
+    animation_metadata,
+    apply_verdict,
+    is_render_eligible,
+    manifest_status,
+    representative_components,
+    standalone_metadata,
+    summarize_records,
+    suppression_reason,
+    validate_state,
+)
 from .models import ComponentRef
 
 RENDERABLE_KINDS = ("file", "image")
@@ -211,10 +222,12 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
       component per (x, y, zorder) position — first frame wins.
     """
     kind = image_def.get("kind", "displayable")
+    animation = animation_metadata(image_def)
 
     worker_states = image_def.get("states")
     if worker_states:
         states: list[RuntimeState] = []
+        suppressed_states: list[RuntimeState] = []
         seen_fp: dict[str, str] = {}
         # Pixel-identical states dropped here are recorded as aliases so the
         # dropped attribute set still resolves to the kept file — otherwise a
@@ -241,38 +254,7 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
                 continue
             comps = [to_component_ref(c) for c in st.get("components", [])]
             comps = [c for c in comps if c.kind in RENDERABLE_KINDS]
-            if not comps:
-                # Resolved at runtime with nothing visible (all conditions
-                # false at this site). Recorded, never rendered, and never
-                # replaced by registry-default planning.
-                _tag_e = str(st.get("state_tag") or "")
-                empty_states.append(
-                    RuntimeState(
-                        suffix=f"__empty_{_safe(_tag_e, 80)}" if _tag_e else "__empty",
-                        components=[],
-                        state={
-                            "kind": kind,
-                            "coverage": "empty",
-                            "renderable": False,
-                            "state_tag": st.get("state_tag"),
-                        },
-                    )
-                )
-                continue
-            fp = _fingerprint(comps)
-            if fp in seen_fp:
-                # Identical full stack from a different attribute set: alias
-                # it to the kept state instead of dropping it silently.
-                _attrs = st.get("attrs") or []
-                _tag = st.get("state_tag")
-                if _attrs:
-                    _sfx = f"__{'_'.join(_safe(a, 24) for a in _attrs)[:80]}"
-                elif _tag:
-                    _sfx = f"__{_safe(str(_tag), 80)}"
-                else:
-                    _sfx = "__base"
-                state_aliases.setdefault(_sfx, seen_fp[fp])
-                continue
+            comps = representative_components(comps, animation)
             attrs = st.get("attrs", [])
             state_tag = st.get("state_tag")
             # Name a state by EVERYTHING that distinguishes it: its attribute
@@ -292,7 +274,33 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
                 suffix = f"__{base}~{n}"
                 n += 1
             used_suffixes.add(suffix)
-            seen_fp[fp] = suffix
+
+            integrity = validate_state(image_def, st, comps)
+            if not comps:
+                # Resolved at runtime with nothing visible (all conditions
+                # false at this site). Recorded, never rendered, and never
+                # replaced by registry-default planning. An invalid verdict
+                # still takes precedence when dimensions prove a bad stack.
+                _tag_e = str(st.get("state_tag") or "")
+                empty_meta: dict[str, Any] = {
+                    "kind": kind,
+                    "coverage": "empty",
+                    "renderable": False,
+                    "state_tag": st.get("state_tag"),
+                    "symbolic_overrides": st.get("symbolic_overrides") or {},
+                    "produced_by": st.get("produced_by") or [],
+                }
+                apply_verdict(empty_meta, integrity)
+                empty_states.append(
+                    RuntimeState(
+                        suffix=f"__empty_{_safe(_tag_e, 80)}" if _tag_e else "__empty",
+                        components=[],
+                        state=empty_meta,
+                    )
+                )
+                continue
+
+            fp = _fingerprint(comps)
             # P0.5: preserve WHY this state exists — coverage, the variable
             # combo that produced it, its state tag, and the worker's full
             # state record (truncation budgets included).
@@ -309,7 +317,35 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
                               "progress_gated", "grounding"):
                 if st.get(extra_key):
                     worker_state_meta[extra_key] = st[extra_key]
-            states.append(RuntimeState(suffix=suffix, components=comps, state=worker_state_meta))
+            if animation:
+                worker_state_meta["animation_frame"] = animation.get(
+                    "representative_frame"
+                )
+                worker_state_meta["animation_complete"] = False
+            apply_verdict(worker_state_meta, integrity)
+            planned = RuntimeState(
+                suffix=suffix, components=comps, state=worker_state_meta
+            )
+            if not is_render_eligible(worker_state_meta):
+                # Integrity precedes visual dedupe: an invalid stack cannot
+                # become a canonical or hide a valid sibling with same pixels.
+                suppressed_states.append(planned)
+                continue
+            if fp in seen_fp:
+                # Identical full stack from a different attribute set: alias
+                # it to the kept state instead of dropping it silently.
+                _attrs = st.get("attrs") or []
+                _tag = st.get("state_tag")
+                if _attrs:
+                    _sfx = f"__{'_'.join(_safe(a, 24) for a in _attrs)[:80]}"
+                elif _tag:
+                    _sfx = f"__{_safe(str(_tag), 80)}"
+                else:
+                    _sfx = "__base"
+                state_aliases.setdefault(_sfx, seen_fp[fp])
+                continue
+            seen_fp[fp] = suffix
+            states.append(planned)
         if state_aliases:
             # Report the aliases through the first kept state's metadata so
             # the manifest answers "which file does this attribute set map
@@ -317,13 +353,14 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
             states[0].state["duplicate_state_aliases"] = dict(
                 sorted(state_aliases.items())
             )
-        if states:
+        combined = states + suppressed_states + empty_states
+        if combined:
             if unresolved:
-                states[0].state["unresolved_states"] = unresolved
+                combined[0].state["unresolved_states"] = unresolved
                 # Kept under the old key too: the manifest is a published
                 # artifact and downstream readers may still ask for it.
-                states[0].state["unreachable_states"] = unresolved
-            return states
+                combined[0].state["unreachable_states"] = unresolved
+            return combined
 
         # The hook evaluated this definition and NOTHING renderable survived
         # (every state unresolved, or every state resolved to no visible
@@ -361,6 +398,7 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
         return empty_states
 
     comps = [to_component_ref(c) for c in image_def.get("components", [])]
+    comps = representative_components(comps, animation)
     fileish = [c for c in comps if c.kind in RENDERABLE_KINDS]
     if not fileish:
         return []
@@ -431,6 +469,15 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
                 },
             )
         )
+    for planned in states:
+        raw_state = {
+            **planned.state,
+            "components": planned.components,
+        }
+        apply_verdict(planned.state, validate_state(image_def, raw_state, planned.components))
+        if animation:
+            planned.state["animation_frame"] = animation.get("representative_frame")
+            planned.state["animation_complete"] = False
     return states
 
 
@@ -486,6 +533,7 @@ def map_usages(
             "name": name,
             "tag": tag,
             "attributes": u.get("attributes", []),
+            "cumulative_attrs": u.get("cumulative_attrs") or [],
             "layer": u.get("layer"),
             "zorder": u.get("zorder"),
             "source_file": u.get("source_file"),
@@ -765,7 +813,11 @@ def merge_playthrough_states(
             composites.append(target)
             by_tag[tag] = target
             used_suffixes[id(target)] = set()
-        existing = {s.state.get("fingerprint") for s in target.states}
+        existing = {
+            s.state.get("fingerprint")
+            for s in target.states
+            if is_render_eligible(s.state)
+        }
         if fp in existing:
             continue
         comps = [to_component_ref(c) for c in pt.get("components", [])]
@@ -779,21 +831,35 @@ def merge_playthrough_states(
             suffix = f"__pt_{fp}_{n}"
             n += 1
         used.add(suffix)
+        state_meta = {
+            "kind": target.kind,
+            "coverage": "playthrough",
+            "fingerprint": fp,
+            "attrs": pt.get("attrs", []),
+            "speaker": pt.get("speaker"),
+            "file": pt.get("file"),
+            "line": pt.get("line"),
+            "label": pt.get("label"),
+            "side_image": pt.get("side_image"),
+            "symbolic_overrides": pt.get("symbolic_overrides") or {},
+        }
+        pseudo_definition = {
+            "name": target.name,
+            "tag": target.tag,
+            "kind": target.kind,
+            "components": target.components,
+            "animation": target.metadata.get("animation"),
+        }
+        raw_state = {**state_meta, **pt}
+        apply_verdict(
+            state_meta, validate_state(pseudo_definition, raw_state, comps)
+        )
+        if target.metadata.get("standalone"):
+            state_meta["standalone"] = dict(target.metadata["standalone"])
+            if state_meta["standalone"].get("standalone") is False:
+                state_meta["renderable"] = False
         target.states.append(
-            RuntimeState(
-                suffix=suffix,
-                components=comps,
-                state={
-                    "kind": target.kind,
-                    "coverage": "playthrough",
-                    "fingerprint": fp,
-                    "attrs": pt.get("attrs", []),
-                    "speaker": pt.get("speaker"),
-                    "file": pt.get("file"),
-                    "line": pt.get("line"),
-                    "side_image": pt.get("side_image"),
-                },
-            )
+            RuntimeState(suffix=suffix, components=comps, state=state_meta)
         )
         added += 1
     return added
@@ -955,6 +1021,7 @@ def plan_composites(
         _static_resolved, _static_unresolved = _static_asset_sources(
             image_def, registry_sources
         )
+        animation = animation_metadata(image_def)
         rec = RuntimeComposite(
             name=image_def["name"],
             tag=tag,
@@ -983,6 +1050,10 @@ def plan_composites(
                 ),
             },
         )
+        if animation:
+            rec.metadata["animation"] = animation
+            for planned in states:
+                planned.state["animation_role"] = animation.get("role")
         if _static_unresolved:
             # Image names that resolve to nothing in the registry are still
             # references, but they are NOT asset paths: keeping them out of
@@ -1038,6 +1109,10 @@ def plan_composites(
                 _removed = len(st.components) - len(kept)
                 _stripped += _removed
                 st.components = kept
+                # Re-run integrity after GUI stripping: removing a UI layer
+                # must not silently turn a previously valid stack into an
+                # incomplete character export.
+                apply_verdict(st.state, validate_state(image_def, st.state, kept))
                 # component_count was derived pre-strip; the fingerprint
                 # stays the state's IDENTITY (it keys playthrough dedupe),
                 # so only the count is refreshed.
@@ -1095,18 +1170,47 @@ def plan_composites(
         for rec in composites:
             if rec.name in part_of and not _shown_directly(rec.usages):
                 rec.metadata["part_of"] = sorted(set(part_of[rec.name]))
-                # A part with planned states of its own still ships as a
-                # standalone sprite. The game's registry references the tag
-                # (imagebutton idle, drag child, nested layer), so runtime
-                # substitution needs the file even where a parent also bakes
-                # the pixels in — and parents only render OBSERVED variable
-                # combinations, so a conditional part (acorn1Graphic behind
-                # `itemAcorn1 >= 1`, the closed-drawer idles) previously had
-                # NO parent pixels anywhere. The content dedupe collapses
-                # any true duplicates. Only a part with no planned state of
-                # its own is consumed by its parents.
+                # Existing nested images keep their standalone behavior for
+                # schema/runtime-substitution compatibility. Explicit role
+                # overrides below handle nested-only parts such as makeup.
                 if not rec.states:
                     rec.metadata["renderable"] = False
+
+    definitions = {str(d.get("name")): d for d in shard.image_defs}
+    by_name = {rec.name: rec for rec in composites}
+    for rec in composites:
+        image_def = definitions.get(rec.name, {"name": rec.name, "kind": rec.kind})
+        parents = rec.metadata.get("part_of") or []
+        parent_sources: set[str] = set()
+        for parent_name in parents:
+            parent = by_name.get(str(parent_name))
+            if parent is None:
+                continue
+            for state in parent.states:
+                if is_render_eligible(state.state):
+                    parent_sources.update(c.source for c in state.components)
+        standalone = standalone_metadata(
+            image_def, rec.usages, list(parents), parent_sources
+        )
+        if standalone:
+            rec.metadata["standalone"] = standalone
+            for state in rec.states:
+                state.state["standalone"] = dict(standalone)
+                if standalone.get("standalone") is False:
+                    state.state["renderable"] = False
+        if rec.states and not rec.metadata.get("gui_filtered"):
+            # Recompute after integrity, GUI stripping, and standalone-role
+            # validation. Mixed records stay renderable for their valid states;
+            # all-suppressed records remain in the manifest with real states.
+            rec.metadata["renderable"] = any(
+                is_render_eligible(state.state) for state in rec.states
+            )
+            if not rec.metadata["renderable"] and any(
+                (state.state.get("integrity") or {}).get("status")
+                in ("invalid-unreachable", "invalid-incomplete")
+                for state in rec.states
+            ):
+                rec.metadata["integrity_suppressed"] = True
     return composites, summaries
 
 
@@ -1475,10 +1579,34 @@ def build_unresolved_review(
     missing: list[dict[str, Any]] = []
     skipped_no_layers: list[str] = []
     part_of_skipped: list[dict[str, Any]] = []
+    integrity_states: list[dict[str, Any]] = []
     for rec in records:
         for st in rec.get("states") or []:
             status = st.get("status")
             err_text = str(st.get("error") or "")
+            state_meta = st.get("state") or {}
+            integrity = state_meta.get("integrity") or {}
+            standalone = state_meta.get("standalone") or {}
+            if (
+                integrity.get("status") in ("invalid-unreachable", "invalid-incomplete")
+                or standalone.get("status") in ("part-only", "dormant-part", "orphaned-part")
+            ):
+                integrity_states.append(
+                    {
+                        "composite": rec.get("name"),
+                        "state": st.get("suffix"),
+                        "status": (
+                            integrity.get("status")
+                            if integrity.get("status") in ("invalid-unreachable", "invalid-incomplete")
+                            else standalone.get("status")
+                        ),
+                        "manifest_status": st.get("status") or manifest_status(state_meta),
+                        "reason": suppression_reason(state_meta),
+                        "evidence": integrity.get("evidence") or {},
+                        "standalone": standalone or None,
+                        "output_path": st.get("output_path"),
+                    }
+                )
             if status == "rendered" and (
                 st.get("missing_components") or err_text
             ):
@@ -1538,7 +1666,15 @@ def build_unresolved_review(
             "missing_component_states": len(missing),
             "skipped_no_visible_layers": len(skipped_no_layers),
             "part_of_skipped": len(part_of_skipped),
+            "state_integrity": summarize_records(records),
+            "invalid-unreachable": sum(
+                1 for row in integrity_states if row["status"] == "invalid-unreachable"
+            ),
+            "invalid-incomplete": sum(
+                1 for row in integrity_states if row["status"] == "invalid-incomplete"
+            ),
         },
+        "state_integrity": integrity_states,
         "unresolved_states": unresolved,
         "art_gaps": art_gaps,
         "screen_errors": screen_errors,

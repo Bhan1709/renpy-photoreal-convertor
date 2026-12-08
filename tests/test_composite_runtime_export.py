@@ -919,6 +919,72 @@ def test_hook_states_are_built_by_the_constructor() -> None:
     assert offenders == [], f"hand-built state tuples: {offenders}"
 
 
+def test_game_local_saves_are_isolated_and_restored(tmp_path: Path) -> None:
+    """A CLI savedir does not stop MultiLocation from touching game/saves;
+    engine runners must move that directory aside and restore the original."""
+    from converter.composite.runtime_export import (
+        isolate_game_saves,
+        restore_game_saves,
+    )
+
+    gamedir = tmp_path / "game"
+    saves = gamedir / "saves"
+    saves.mkdir(parents=True)
+    persistent = saves / "persistent"
+    persistent.write_bytes(b"original")
+    holding = tmp_path / "holding"
+    holding.mkdir()
+
+    moved = isolate_game_saves(gamedir, holding)
+    assert moved is not None
+    assert not saves.exists()
+    assert (holding / "game_saves" / "persistent").read_bytes() == b"original"
+
+    # A worker re-creates game/saves during the run; only that leftover may go.
+    saves.mkdir()
+    (saves / "worker").write_bytes(b"fixture")
+    removed = restore_game_saves(moved)
+    assert removed is True
+    assert (saves / "persistent").read_bytes() == b"original"
+    assert not (saves / "worker").exists()
+
+    assert isolate_game_saves(gamedir / "missing", holding) is None
+    assert restore_game_saves(None) is False
+
+
+def test_engine_runners_isolate_game_local_saves() -> None:
+    from converter.composite.playthrough import run_playthrough
+    from converter.composite.runtime_export import run_introspection
+
+    for path in (run_playthrough.__code__.co_filename, run_introspection.__code__.co_filename):
+        source = Path(path).read_text(encoding="utf-8")
+        assert "isolate_game_saves(" in source
+        assert "restore_game_saves(" in source
+
+
+def test_introspect_cache_key_covers_the_exact_hook_body() -> None:
+    """A code change with an unchanged hand-written HOOK_VERSION must change
+    the cache key; otherwise stale shards can masquerade as fresh output."""
+    import hashlib
+
+    from converter.composite.runtime_export import (
+        HOOK_RPY,
+        HOOK_VERSION,
+        generated_hook_text,
+        hook_content_hash,
+    )
+
+    expected = hashlib.sha256(generated_hook_text().encode("utf-8")).hexdigest()
+    assert hook_content_hash() == expected
+    assert HOOK_VERSION in generated_hook_text()
+    assert "@@HOOK_VERSION@@" not in generated_hook_text()
+    assert "@@GUI_SCREEN_NAMES@@" not in generated_hook_text()
+    # A one-byte hook edit cannot share the old cache identity.
+    mutated = HOOK_RPY + "\n# changed\n"
+    mutated_hash = hashlib.sha256(mutated.encode("utf-8")).hexdigest()
+    assert mutated_hash != hook_content_hash()
+
+
 def test_introspect_cache_key_is_stable_and_timeout_sensitive() -> None:
     """The content key covers the hook version, options and the timeout:
     the same inputs map to one key; a different budget is a different key

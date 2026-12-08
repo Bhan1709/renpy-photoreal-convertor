@@ -25,6 +25,14 @@ from cli import error, info, kv, loading, progress_bar, rule, success, warning
 from . import renderer
 from .config import CompositeConfig, load_composite_config
 from .gui_filter import GUI_FILTER_MODES, classify_and_filter
+from .integrity import (
+    INTEGRITY_VALIDATOR_VERSION,
+    build_usage_substitution_index,
+    is_render_eligible,
+    manifest_status,
+    summarize_records,
+    suppression_reason,
+)
 from .manifest import (
     build_character_manifest,
     build_composite_manifest,
@@ -85,6 +93,11 @@ def _skip_reason(metadata: Mapping[str, Any]) -> str:
             "could not compute) - listed in the unresolved review, never "
             "rendered"
         )
+    standalone = metadata.get("standalone") or {}
+    if standalone.get("standalone") is False:
+        return str(standalone.get("reason") or standalone.get("status"))
+    if metadata.get("integrity_suppressed"):
+        return "every planned state failed export integrity validation; see state verdicts"
     if metadata.get("part_of"):
         parents = ", ".join(str(p) for p in metadata.get("part_of") or ())
         return (
@@ -580,7 +593,12 @@ class CompositeGenerator:
             for c in composites
             if c.metadata.get("renderable") and not c.metadata.get("gui_filtered")
         ]
-        total_states = sum(len(c.states) for c in renderable)
+        total_states = sum(
+            1
+            for composite in renderable
+            for state in composite.states
+            if is_render_eligible(state.state)
+        )
         kv("Renderable composites", str(len(renderable)))
         kv("States to render", str(total_states))
         if gui_filtered_recs:
@@ -847,6 +865,20 @@ class CompositeGenerator:
             for s_idx, src in sprite_tasks[sprite_i].get("skipped_components", []):
                 task_skipped.setdefault(int(s_idx), []).append(str(src))
             for state_idx, state in enumerate(rec.states):
+                if not is_render_eligible(state.state):
+                    skipped += 1
+                    self._record_state(
+                        rec,
+                        state,
+                        RenderResult(
+                            output_path=None,
+                            status=manifest_status(state.state),
+                            error=suppression_reason(state.state),
+                            rendered_components=[],
+                        ),
+                        records,
+                    )
+                    continue
                 _rc_hit = _rc_hits.get((sprite_i, state_idx))
                 if _rc_hit is not None:
                     # Cache hit: populate the state's NORMAL output path
@@ -1017,8 +1049,12 @@ class CompositeGenerator:
                 {
                     "suffix": st.suffix or "__base",
                     "state": st.state,
-                    "status": "skipped",
-                    "error": _skip_error,
+                    "status": (
+                        manifest_status(st.state)
+                        if not is_render_eligible(st.state)
+                        else "skipped"
+                    ),
+                    "error": suppression_reason(st.state) or _skip_error,
                     "output_path": None,
                     "rendered_components": [],
                 }
@@ -1120,19 +1156,7 @@ class CompositeGenerator:
                 defined = (r.get("metadata") or {}).get("defined_at")
             if defined:
                 r["defined_at"] = defined
-        usage_index: dict[str, list[dict[str, Any]]] = {}
-        for r in records:
-            for u in r.get("usages") or []:
-                key = f"{u.get('source_file')}:{u.get('line')}"
-                usage_index.setdefault(key, []).append(
-                    {
-                        "name": r["name"],
-                        "tag": r["tag"],
-                        "kind": r["kind"],
-                        "cumulative_attrs": u.get("cumulative_attrs") or [],
-                        "output_path": r.get("output_path"),
-                    }
-                )
+        usage_index, substitution_report = build_usage_substitution_index(records)
         timings["render_s"] = round(time.monotonic() - render_t0, 2)
 
         manifest_t0 = time.monotonic()
@@ -1169,6 +1193,8 @@ class CompositeGenerator:
             {
                 "schema": 2,
                 "engine": "runtime",
+                "apply_ready": substitution_report["apply_ready"],
+                "substitution_status": substitution_report["substitution_status"],
                 "note": (
                     "site -> composites shown there (downstream substitution "
                     "index); per-state provenance lives in "
@@ -1316,6 +1342,7 @@ class CompositeGenerator:
                     gui_filtered_by_category.get(category, 0) + 1
                 )
         gui_filtered_states = sum(len(c.states) for c in gui_filtered_recs)
+        integrity_summary = summarize_records(records)
 
         summary = {
             "schema": 2,
@@ -1342,6 +1369,13 @@ class CompositeGenerator:
             "progress_gated_dropped": progress_gated_dropped,
             "unresolved_states_total": unresolved_states_total,
             "unresolved_states_tags": unresolved_tags,
+            "integrity_validator_version": INTEGRITY_VALIDATOR_VERSION,
+            "state_integrity": integrity_summary,
+            "invalid_unreachable_states": integrity_summary["invalid-unreachable"],
+            "invalid_incomplete_states": integrity_summary["invalid-incomplete"],
+            "apply_ready": substitution_report["apply_ready"],
+            "substitution_status": substitution_report["substitution_status"],
+            "substitution": substitution_report,
             # GUI/UI filtering: mode "off" still classifies every composite
             # (metadata["gui"] in composites.json); a non-off mode names the
             # composites it removed and the states they contained.
@@ -1484,7 +1518,7 @@ class CompositeGenerator:
             kv(f"Timing {stage}", f"{secs:.2f}s")
         return summary
 
-    RENDER_CACHE_VERSION = 1
+    RENDER_CACHE_VERSION = 2
 
     def _render_cache_key(
         self,
@@ -1493,10 +1527,12 @@ class CompositeGenerator:
         effort: int,
         layer_paths: list[str],
         placements: tuple,
+        integrity_verdict: Mapping[str, Any] | None = None,
     ) -> str | None:
         """Content key for one rendered state: the ordered placements, the
-        layer FILES' identities (path, size, mtime), the output profile and
-        the cache version. None when any layer file is missing."""
+        layer FILES' identities (path, size, mtime), the output profile, the
+        cache version, and the integrity_validator/verdict. None when any
+        layer file is missing."""
         import hashlib
 
         ident = []
@@ -1508,6 +1544,8 @@ class CompositeGenerator:
             ident.append([lp, st.st_size, st.st_mtime_ns])
         payload = {
             "v": self.RENDER_CACHE_VERSION,
+            "integrity_validator": INTEGRITY_VALIDATOR_VERSION,
+            "integrity_verdict": dict(integrity_verdict or {}),
             "fmt": fmt,
             "q": quality,
             "e": effort,
@@ -1551,6 +1589,14 @@ class CompositeGenerator:
                 # disambiguate with the state index.
                 head = (state.suffix or "")[: 220 - len(safe_name) - len(fmt) - 12]
                 out_path = out_dir / f"{safe_name}{head}__s{state_idx}.{fmt}"
+            if not is_render_eligible(state.state):
+                # Keep positional alignment for manifest recording, but do not
+                # resolve assets, create cache identity, or enter dedupe.
+                states.append((str(out_path), []))
+                fingerprints.append(None)
+                render_cache_keys.append(None)
+                suffixes.append(state.suffix or "__base")
+                continue
             ordered = sorted(state.components, key=lambda c: c.zorder)
             placements: list[tuple[int, int, int, int, bool, bool, float | None, float | None, tuple[int, int, int, int] | None, float | None, float | None, float | None]] = []
             for comp in ordered:
@@ -1608,12 +1654,16 @@ class CompositeGenerator:
             # Render-cache key: only for states that would actually render.
             _rck = None
             if deduped:
+                cache_integrity = dict(state.state.get("integrity") or {})
+                if state.state.get("standalone"):
+                    cache_integrity["standalone"] = state.state["standalone"]
                 _rck = self._render_cache_key(
                     fmt,
                     quality,
                     effort,
                     [layers[p[0]] for p in deduped],
                     tuple(deduped),
+                    cache_integrity,
                 )
             render_cache_keys.append(_rck)
             suffixes.append(state.suffix or "__base")

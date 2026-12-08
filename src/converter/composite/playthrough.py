@@ -26,9 +26,11 @@ from .gui_filter import STANDARD_GUI_SCREENS
 from .runtime_export import (
     _log_tail,
     isolate_archives,
+    isolate_game_saves,
     remove_hook,
     require_python3_runtime,
     restore_archives,
+    restore_game_saves,
     runtime_gamedir,
 )
 
@@ -919,12 +921,15 @@ def run_playthrough(
     timed_out = False
     returncode: int | None = None
     isolated: list[tuple[Path, Path]] = []
+    isolated_saves: tuple[Path, Path] | None = None
     hook: Path | None = None
     with tempfile.TemporaryDirectory(prefix="converter_composite_play_") as td:
         holding = Path(td) / "archives"
         holding.mkdir()
         try:
-            isolated = isolate_archives(runtime_gamedir(config), holding)
+            game_dir = runtime_gamedir(config)
+            isolated = isolate_archives(game_dir, holding)
+            isolated_saves = isolate_game_saves(game_dir, holding)
             hook = runtime_gamedir(config) / PLAYTHROUGH_HOOK_FILENAME
             # Remove any stale compiled hook so Ren'Py recompiles the fresh
             # .rpy (a leftover .rpyc with a newer mtime would shadow it).
@@ -956,6 +961,7 @@ def run_playthrough(
             if hook is not None:
                 remove_hook(hook)
             restore_archives(isolated)
+            restore_game_saves(isolated_saves)
 
     duration = time.monotonic() - started
     states, meta, errors = read_playthrough_shard(shard)

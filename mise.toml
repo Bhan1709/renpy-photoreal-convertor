@@ -18,6 +18,14 @@ run = "python -m agent"
 description = "Run the automated test suite"
 run = "uv run pytest"
 
+[tasks.test-integration]
+description = "Run opt-in engine-backed smoke/integration tests"
+run = "RUN_ENGINE_SMOKE=1 uv run pytest tests/test_composite_playthrough_smoke.py tests/test_composite_explorer_spike.py tests/test_composite_explorer_vertical_slice.py -q"
+
+[tasks.check]
+description = "Run tests, lint, and type checks"
+run = "uv run pytest -q && uv run ruff check && uv run mypy src/"
+
 [tasks.decompile]
 description = "Decompile a Ren'Py game (interactive: clean, decompile, clean and decompile, or exit)"
 run = "python -m converter.decompile"

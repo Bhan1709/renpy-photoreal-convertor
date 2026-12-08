@@ -1,0 +1,355 @@
+{
+  "schema": 1,
+  "validator_version": "phase0-integrity-v1",
+  "description": "Behavioral Phase 0 export-integrity regression pack. Fixtures use resolved worker-state metadata; no screenshot comparison or full engine run is required.",
+  "animation_policy": {
+    "static_export_policy": "representative-frame",
+    "temporal_alternatives_stacked": false,
+    "representative_frame_is_full_animation": false,
+    "independent_animation_cross_product": false
+  },
+  "cases": [
+    {
+      "id": "ghXS1-headless-body-variants",
+      "definitions": [
+        {
+          "name": "ghXS1",
+          "tag": "ghXS1",
+          "kind": "screen",
+          "files": [
+            "xxx/gh/body1.png",
+            "xxx/gh/head1.png",
+            "xxx/gh/head2.png",
+            "xxx/gh/head3.png",
+            "xxx/gh/head4.png",
+            "xxx/gh/head5.png"
+          ],
+          "components": [],
+          "states": [
+            {
+              "state_tag": "headless_1",
+              "symbolic_overrides": {"ghXS1Body": "1", "ghXS1Head": "0", "ghXS1Eyes": "1", "ghXS1Brow": "1"},
+              "components": [{"source": "xxx/gh/body1.png", "kind": "file"}],
+              "produced_by": [{"label": "journalPhotoView", "file": "game/camp.rpy", "line": 2299}]
+            },
+            {
+              "state_tag": "headless_2",
+              "symbolic_overrides": {"ghXS1Body": "1", "ghXS1Head": "0", "ghXS1Eyes": "2", "ghXS1Brow": "1"},
+              "components": [{"source": "xxx/gh/body1.png", "kind": "file"}],
+              "produced_by": [{"label": "journalPhotoView", "file": "game/camp.rpy", "line": 2299}]
+            },
+            {
+              "state_tag": "headless_3",
+              "symbolic_overrides": {"ghXS1Body": "1", "ghXS1Head": "0", "ghXS1Eyes": "1", "ghXS1Brow": "2"},
+              "components": [{"source": "xxx/gh/body1.png", "kind": "file"}],
+              "produced_by": [{"label": "journalPhotoView", "file": "game/camp.rpy", "line": 2299}]
+            },
+            {
+              "state_tag": "headless_4",
+              "symbolic_overrides": {"ghXS1Body": "1", "ghXS1Head": "0", "ghXS1Eyes": "2", "ghXS1Brow": "2"},
+              "components": [{"source": "xxx/gh/body1.png", "kind": "file"}],
+              "produced_by": [{"label": "journalPhotoView", "file": "game/camp.rpy", "line": 2299}]
+            },
+            {
+              "state_tag": "valid_head_1",
+              "symbolic_overrides": {"ghXS1Body": "1", "ghXS1Head": "1", "ghXS1Eyes": "1", "ghXS1Brow": "1"},
+              "components": [
+                {"source": "xxx/gh/body1.png", "kind": "file"},
+                {"source": "xxx/gh/head1.png", "kind": "file"}
+              ],
+              "produced_by": [{"label": "ghSamReplay", "file": "game/camp.rpy", "line": 2304}]
+            },
+            {
+              "state_tag": "valid_zero",
+              "symbolic_overrides": {"ghXS1Body": "0", "ghXS1Head": "0", "ghXS1Eyes": "0", "ghXS1Brow": "0"},
+              "components": [{"source": "xxx/gh/background.png", "kind": "file"}],
+              "produced_by": [{"label": "journalPhotoView", "file": "game/camp.rpy", "line": 2299}]
+            }
+          ]
+        }
+      ],
+      "usages": [
+        {"statement": "show_screen", "name": "ghXS1", "tag": "ghXS1", "source_file": "game/camp.rpy", "line": 2299, "label": "journalPhotoView"}
+      ],
+      "expected": {
+        "states": {
+          "headless_1": {"integrity": "invalid-incomplete", "manifest_status": "suppressed-incomplete", "render_eligible": false},
+          "headless_2": {"integrity": "invalid-incomplete", "manifest_status": "suppressed-incomplete", "render_eligible": false},
+          "headless_3": {"integrity": "invalid-incomplete", "manifest_status": "suppressed-incomplete", "render_eligible": false},
+          "headless_4": {"integrity": "invalid-incomplete", "manifest_status": "suppressed-incomplete", "render_eligible": false},
+          "valid_head_1": {"integrity": "valid", "render_eligible": true},
+          "valid_zero": {"integrity": "valid", "render_eligible": true}
+        },
+        "registered_head_sources": 5,
+        "flagged_usage_apply_ready": false
+      }
+    },
+    {
+      "id": "giXS1-second-meeting-chimera",
+      "definitions": [
+        {
+          "name": "giXS1",
+          "tag": "giXS1",
+          "kind": "screen",
+          "components": [],
+          "states": [
+            {
+              "state_tag": "second_meeting_chimera",
+              "symbolic_overrides": {"giXS1EmmaOutfit": "0", "giXS1PlayerBody": "1", "giXS1PlayerCock": "1", "giXS1Frame2": "0", "giXS1Frame3": "3"},
+              "components": [
+                {"source": "xxx/gi/body.png", "kind": "file"},
+                {"source": "xxx/gi/cock.png", "kind": "file"},
+                {"source": "xxx/gi/frame3.png", "kind": "file"}
+              ],
+              "produced_by": [{"label": "emGibblySex", "file": "game/emma.rpy", "line": 1440}]
+            },
+            {
+              "state_tag": "legitimate_third_meeting",
+              "symbolic_overrides": {"giXS1EmmaOutfit": "0", "giXS1PlayerBody": "1", "giXS1PlayerCock": "1", "giXS1Frame2": "0", "giXS1Frame3": "3"},
+              "components": [
+                {"source": "xxx/gi/body.png", "kind": "file"},
+                {"source": "xxx/gi/cock.png", "kind": "file"},
+                {"source": "xxx/gi/frame3.png", "kind": "file"}
+              ],
+              "produced_by": [{"label": "emGibblySex", "file": "game/emma.rpy", "line": 1560}]
+            },
+            {
+              "state_tag": "legitimate_second_frame2",
+              "symbolic_overrides": {"giXS1EmmaOutfit": "0", "giXS1PlayerBody": "0", "giXS1PlayerCock": "0", "giXS1Frame2": "2", "giXS1Frame3": "0"},
+              "components": [{"source": "xxx/gi/frame2.png", "kind": "file"}],
+              "produced_by": [{"label": "emGibblySex", "file": "game/emma.rpy", "line": 1440}]
+            }
+          ]
+        }
+      ],
+      "usages": [
+        {"statement": "show_screen", "name": "giXS1", "tag": "giXS1", "source_file": "game/emma.rpy", "line": 1440, "label": "emGibblySex"},
+        {"statement": "show_screen", "name": "giXS1", "tag": "giXS1", "source_file": "game/emma.rpy", "line": 1560, "label": "emGibblySex"}
+      ],
+      "expected": {
+        "states": {
+          "second_meeting_chimera": {"integrity": "invalid-unreachable", "manifest_status": "suppressed-unreachable", "render_eligible": false},
+          "legitimate_third_meeting": {"integrity": "valid", "render_eligible": true},
+          "legitimate_second_frame2": {"integrity": "valid", "render_eligible": true}
+        },
+        "second_meeting_same_site_valid": true,
+        "third_meeting_apply_ready": true
+      }
+    },
+    {
+      "id": "ghXS2-dependent-parts-without-body",
+      "definitions": [
+        {
+          "name": "ghXS2",
+          "tag": "ghXS2",
+          "kind": "screen",
+          "components": [],
+          "states": [
+            {
+              "state_tag": "reachable_journal_fragment",
+              "symbolic_overrides": {"ghXS2Body": "0", "ghXS1Head": "1", "ghXS1Eyes": "0", "ghXS1Brow": "0"},
+              "components": [{"source": "xxx/gh/head1.png", "kind": "file"}],
+              "produced_by": [{"label": "journalPhotoView", "file": "game/camp.rpy", "line": 2400}]
+            },
+            {
+              "state_tag": "initialized_full_scene",
+              "symbolic_overrides": {"ghXS2Body": "1", "ghXS1Head": "1", "ghXS1Eyes": "1", "ghXS1Brow": "1"},
+              "components": [
+                {"source": "xxx/gh/body2.png", "kind": "file"},
+                {"source": "xxx/gh/head1.png", "kind": "file"}
+              ],
+              "produced_by": [{"label": "ghSlaveReplay", "file": "game/camp.rpy", "line": 2500}]
+            }
+          ]
+        }
+      ],
+      "usages": [
+        {"statement": "show_screen", "name": "ghXS2", "tag": "ghXS2", "source_file": "game/camp.rpy", "line": 2400, "label": "journalPhotoView"},
+        {"statement": "show_screen", "name": "ghXS2", "tag": "ghXS2", "source_file": "game/camp.rpy", "line": 2500, "label": "ghSlaveReplay"}
+      ],
+      "expected": {
+        "states": {
+          "reachable_journal_fragment": {"integrity": "invalid-incomplete", "manifest_status": "suppressed-incomplete", "render_eligible": false},
+          "initialized_full_scene": {"integrity": "valid", "render_eligible": true}
+        },
+        "fragment_is_unreachable": false,
+        "journal_usage_apply_ready": false,
+        "full_usage_apply_ready": true
+      }
+    },
+    {
+      "id": "q1cg3-upper-body-reset-fragment",
+      "definitions": [
+        {
+          "name": "q1cg3",
+          "tag": "q1cg3",
+          "kind": "screen",
+          "components": [],
+          "states": [
+            {
+              "state_tag": "upper_body_only",
+              "symbolic_overrides": {"q1cg3UpperBody": "1", "q1cg3Legs": "0", "q1cg3Eyes": "0", "q1cg3Mouth": "0", "q1cg3Brow": "0"},
+              "components": [
+                {"source": "xxx/q/torso.png", "kind": "file"},
+                {"source": "xxx/q/arm.png", "kind": "file"}
+              ],
+              "produced_by": [{"label": "quests", "file": "game/quests.rpy", "line": 6541}]
+            },
+            {
+              "state_tag": "background_only_reset",
+              "symbolic_overrides": {"q1cg3UpperBody": "0", "q1cg3Legs": "0", "q1cg3Eyes": "0", "q1cg3Mouth": "0", "q1cg3Brow": "0"},
+              "components": [{"source": "bgs/quest.png", "kind": "file"}],
+              "produced_by": [{"label": "quests", "file": "game/quests.rpy", "line": 6540}]
+            },
+            {
+              "state_tag": "full_default",
+              "symbolic_overrides": {"q1cg3UpperBody": "1", "q1cg3Legs": "1", "q1cg3Eyes": "1", "q1cg3Mouth": "1", "q1cg3Brow": "1"},
+              "components": [
+                {"source": "xxx/q/torso.png", "kind": "file"},
+                {"source": "xxx/q/legs.png", "kind": "file"},
+                {"source": "xxx/q/face.png", "kind": "file"}
+              ],
+              "produced_by": [{"label": "quests", "file": "game/quests.rpy", "line": 6500}]
+            }
+          ]
+        }
+      ],
+      "usages": [
+        {"statement": "show_screen", "name": "q1cg3", "tag": "q1cg3", "source_file": "game/quests.rpy", "line": 6541, "label": "quests"},
+        {"statement": "show_screen", "name": "q1cg3", "tag": "q1cg3", "source_file": "game/quests.rpy", "line": 6500, "label": "quests"}
+      ],
+      "expected": {
+        "states": {
+          "upper_body_only": {"integrity": "invalid-incomplete", "manifest_status": "suppressed-incomplete", "render_eligible": false},
+          "background_only_reset": {"integrity": "valid", "render_eligible": true},
+          "full_default": {"integrity": "valid", "render_eligible": true}
+        },
+        "fragment_usage_apply_ready": false,
+        "full_usage_apply_ready": true
+      }
+    },
+    {
+      "id": "giXS1Makeup-nested-dormant-part",
+      "definitions": [
+        {
+          "name": "giXS1",
+          "tag": "giXS1",
+          "kind": "screen",
+          "nested_images": ["giXS1Makeup"],
+          "components": [],
+          "states": [
+            {
+              "state_tag": "parent_without_makeup",
+              "components": [{"source": "xxx/gi/body.png", "kind": "file"}],
+              "symbolic_overrides": {},
+              "produced_by": [{"label": "emGibblySex", "file": "game/emma.rpy", "line": 1400}]
+            }
+          ]
+        },
+        {
+          "name": "giXS1Makeup",
+          "tag": "giXS1Makeup",
+          "kind": "layeredimage",
+          "files": [
+            "xxx/gi/makeup/base.png",
+            "xxx/gi/makeup/eyes.png",
+            "xxx/gi/makeup/lips.png",
+            "xxx/gi/makeup/sparse.png"
+          ],
+          "components": [
+            {"source": "xxx/gi/makeup/base.png", "kind": "file", "zorder": 0},
+            {"source": "xxx/gi/makeup/eyes.png", "kind": "file", "zorder": 1},
+            {"source": "xxx/gi/makeup/lips.png", "kind": "file", "zorder": 2},
+            {"source": "xxx/gi/makeup/sparse.png", "kind": "file", "zorder": 3, "alpha": 0.0}
+          ],
+          "states": [
+            {
+              "state_tag": "default_grounded_dormant",
+              "components": [
+                {"source": "xxx/gi/makeup/base.png", "kind": "file", "zorder": 0},
+                {"source": "xxx/gi/makeup/eyes.png", "kind": "file", "zorder": 1},
+                {"source": "xxx/gi/makeup/lips.png", "kind": "file", "zorder": 2},
+                {"source": "xxx/gi/makeup/sparse.png", "kind": "file", "zorder": 3, "alpha": 0.0}
+              ],
+              "symbolic_overrides": {}
+            }
+          ]
+        }
+      ],
+      "usages": [
+        {"statement": "show_screen", "name": "giXS1", "tag": "giXS1", "source_file": "game/emma.rpy", "line": 1400, "label": "emGibblySex"}
+      ],
+      "expected": {
+        "part_of": ["giXS1"],
+        "standalone": false,
+        "status": "dormant-part",
+        "parent_inclusion_verified": false,
+        "ordered_components": [
+          "xxx/gi/makeup/base.png",
+          "xxx/gi/makeup/eyes.png",
+          "xxx/gi/makeup/lips.png",
+          "xxx/gi/makeup/sparse.png"
+        ]
+      }
+    },
+    {
+      "id": "riverFX-direct-scene-overlay-animation",
+      "definitions": [
+        {
+          "name": "riverFX",
+          "tag": "riverFX",
+          "kind": "displayable",
+          "files": [
+            "bgs/river/river1.png",
+            "bgs/river/river2.png",
+            "bgs/river/river3.png"
+          ],
+          "components": [
+            {"source": "bgs/river/river1.png", "kind": "file"},
+            {"source": "bgs/river/river2.png", "kind": "file"},
+            {"source": "bgs/river/river3.png", "kind": "file"}
+          ]
+        }
+      ],
+      "usages": [
+        {"statement": "show", "name": "riverFX", "tag": "riverFX", "source_file": "game/river.rpy", "line": 100, "label": "river"}
+      ],
+      "expected": {
+        "role": "scene-overlay",
+        "frames": [
+          "bgs/river/river1.png",
+          "bgs/river/river2.png",
+          "bgs/river/river3.png"
+        ],
+        "frame_duration_s": 0.55,
+        "repeat": true,
+        "representative_components": ["bgs/river/river1.png"],
+        "full_static_scene": false,
+        "full_animation_exported": false,
+        "scene_group": ["bgRiver", "riverFX", "riverWiggleFX", "bgRiverRocky"],
+        "usage_apply_ready": false
+      }
+    },
+    {
+      "id": "transparent-optional-overlay-positive-control",
+      "definitions": [
+        {
+          "name": "transparentFX",
+          "tag": "transparentFX",
+          "kind": "displayable",
+          "components": [
+            {"source": "fx/transparent.png", "kind": "file", "alpha": 0.0}
+          ]
+        }
+      ],
+      "usages": [
+        {"statement": "show", "name": "transparentFX", "tag": "transparentFX", "source_file": "game/fx.rpy", "line": 10}
+      ],
+      "expected": {
+        "integrity": "valid",
+        "render_eligible": true,
+        "alpha": 0.0
+      }
+    }
+  ]
+}

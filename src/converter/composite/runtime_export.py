@@ -6665,7 +6665,7 @@ def _failed(reason: str) -> IntrospectionResult:
     )
 
 
-INTROSPECT_CACHE_VERSION = 1
+INTROSPECT_CACHE_VERSION = 2
 # Volatile directories inside the runtime gamedir that must NOT enter the
 # content key: Ren'Py's own caches, the playthrough's saves, the converter's
 # outputs (which live inside the gamedir), and the converter's cache store.
@@ -6715,6 +6715,7 @@ def _introspect_cache_key(
     payload = {
         "cache_version": INTROSPECT_CACHE_VERSION,
         "hook_version": HOOK_VERSION,
+        "hook_content_hash": hook_content_hash(),
         "enumerate_unobserved": bool(enumerate_unobserved),
         "introspect_timeout": float(timeout),
         "engine": engine_id,
@@ -6777,6 +6778,18 @@ def runtime_gamedir(config: CompositeConfig) -> Path:
     return config.game_folder
 
 
+def generated_hook_text() -> str:
+    """The exact temporary hook text Ren'Py will compile."""
+    return HOOK_RPY.replace("@@HOOK_VERSION@@", HOOK_VERSION)
+
+
+def hook_content_hash() -> str:
+    """SHA-256 of the exact generated hook, not a hand-maintained version."""
+    import hashlib
+
+    return hashlib.sha256(generated_hook_text().encode("utf-8")).hexdigest()
+
+
 def write_hook(game_folder: Path, *, copy_to: Path | None = None) -> Path:
     """Write the temporary export hook into the game folder.
 
@@ -6784,7 +6797,7 @@ def write_hook(game_folder: Path, *, copy_to: Path | None = None) -> Path:
     so the exact code the worker ran can be inspected afterwards.
     """
     hook = game_folder / HOOK_FILENAME
-    text = HOOK_RPY.replace("@@HOOK_VERSION@@", HOOK_VERSION)
+    text = generated_hook_text()
     hook.write_text(text, encoding="utf-8", newline="\n")
     if copy_to is not None:
         copy_to.parent.mkdir(parents=True, exist_ok=True)
@@ -6880,6 +6893,39 @@ def restore_archives(moved: list[tuple[Path, Path]]) -> list[str]:
             shutil.move(str(dst), str(src))
         restored.append(str(src))
     return restored
+
+
+def isolate_game_saves(game_folder: Path, holding_dir: Path) -> tuple[Path, Path] | None:
+    """Move game-local ``saves`` aside for one engine worker.
+
+    A command-line ``--savedir`` does not stop Ren'Py from adding the game-local
+    ``saves`` directory as a second save location, and MultiLocation writes
+    persistent data to every location. Isolate it like archives: otherwise an
+    engine run can read and rewrite the staged game's persistent file.
+    """
+    saves = game_folder / "saves"
+    if not saves.exists():
+        return None
+    dest = holding_dir / "game_saves"
+    shutil.move(str(saves), str(dest))
+    return (saves, dest)
+
+
+def restore_game_saves(moved: tuple[Path, Path] | None) -> bool:
+    """Restore game-local saves and remove only worker-created leftovers.
+
+    Returns True when a worker-created directory was removed.
+    """
+    if moved is None:
+        return False
+    original, holding = moved
+    removed_recreated = False
+    if original.exists():
+        shutil.rmtree(original)
+        removed_recreated = True
+    if not original.exists() and holding.exists():
+        shutil.move(str(holding), str(original))
+    return removed_recreated
 
 
 ISOLATION_MARKER = "archives-isolated.json"
@@ -7091,6 +7137,7 @@ def run_introspection(
     timed_out = False
     returncode: int | None = None
     isolated: list[tuple[Path, Path]] = []
+    isolated_saves: tuple[Path, Path] | None = None
     hook: Path | None = None
     with tempfile.TemporaryDirectory(prefix="converter_composite_export_") as td:
         holding = Path(td) / "archives"
@@ -7098,6 +7145,7 @@ def run_introspection(
         gamedir = runtime_gamedir(config)
         try:
             isolated = isolate_archives(gamedir, holding)
+            isolated_saves = isolate_game_saves(gamedir, holding)
             # Written AFTER the move and cleared after the restore: a run
             # killed hard leaves the marker behind, and the next run
             # restores from it instead of silently continuing without the
@@ -7124,6 +7172,7 @@ def run_introspection(
             if hook is not None:
                 remove_hook(hook)
             restore_archives(isolated)
+            restore_game_saves(isolated_saves)
             if isolation_marker.exists():
                 try:
                     isolation_marker.unlink()

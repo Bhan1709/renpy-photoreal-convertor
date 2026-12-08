@@ -1,0 +1,642 @@
+"""Batched NDJSON -> SQLite ingestion for composite runs.
+
+The NDJSON shard remains the raw worker journal and the crash-recovery source.
+Only this host-side ingestion path writes SQLite, in bounded transactions, with
+a resumable byte offset. Nothing here claims an output is valid; states retain
+``integrity="unknown"`` until the dedicated integrity pass classifies them.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from .db import canonical_json, stable_hash, transaction
+
+DEFAULT_BATCH_SIZE = 100
+_INTEGRITY_VALUES = frozenset(
+    {
+        "valid",
+        "game-missing",
+        "invalid-incomplete",
+        "invalid-unreachable",
+        "unsupported",
+        "filtered",
+        "unresolved",
+        "unknown",
+    }
+)
+_STATUS_VALUES = frozenset(
+    {
+        "pending",
+        "rendered",
+        "cached",
+        "skipped",
+        "error",
+        "filtered",
+        "suppressed-incomplete",
+        "suppressed-unreachable",
+    }
+)
+_FRONTIER_FLAGS = (
+    "carried_total_cap_exceeded",
+    "walk_step_budget_exceeded",
+    "walk_time_budget_exceeded",
+    "walk_driver_error",
+)
+
+
+@dataclass(frozen=True)
+class IngestStats:
+    records_read: int = 0
+    definitions: int = 0
+    states: int = 0
+    usages: int = 0
+    characters: int = 0
+    errors: int = 0
+    byte_offset: int = 0
+    complete: bool = False
+    already_complete: bool = False
+
+
+@dataclass(frozen=True)
+class _DefinitionRow:
+    definition_id: str
+    key: str
+    tag: str | None
+
+
+@dataclass(frozen=True)
+class _SiteRow:
+    site_id: str
+    source_file: str
+    source_line: int
+    label: str | None
+    statement: str
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _normalise_tag(name: str) -> str:
+    return str(name or "").strip().split()[0] if str(name or "").strip() else ""
+
+
+def _definition_id(run_id: str, definition_key: str) -> str:
+    return stable_hash({"kind": "definition", "run_id": run_id, "key": definition_key})
+
+
+def _state_payload(state: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "assumed_dims": state.get("assumed_dims"),
+        "assumptions": state.get("assumptions"),
+        "attrs": state.get("attrs"),
+        "components": state.get("components"),
+        "coverage": state.get("coverage"),
+        "renderable": state.get("renderable"),
+        "state_tag": state.get("state_tag"),
+        "symbolic_overrides": state.get("symbolic_overrides"),
+    }
+
+
+def _integrity_of(state: dict[str, Any]) -> str:
+    value = state.get("integrity")
+    if value in _INTEGRITY_VALUES:
+        return str(value)
+    if state.get("renderable") is False:
+        return "unresolved"
+    return "unknown"
+
+
+def _status_of(state: dict[str, Any], *, integrity: str) -> str:
+    value = state.get("status")
+    if value not in _STATUS_VALUES:
+        return "pending"
+    status = str(value)
+    if integrity in ("invalid-incomplete", "invalid-unreachable") and status in (
+        "rendered",
+        "cached",
+    ):
+        # Never trust a legacy bad output as canonical. The integrity pass will
+        # change it to its explicit suppressed value; ingestion keeps it inert.
+        return "pending"
+    return status
+
+
+def _definition_standalone_role(definition: dict[str, Any]) -> str:
+    value = definition.get("standalone_role") or (
+        definition.get("metadata") or {}
+    ).get("standalone_role")
+    if value in ("part-only", "dormant-part"):
+        return str(value)
+    if definition.get("part_of"):
+        return "part-only"
+    return "unknown"
+
+
+def _upsert_meta(conn: sqlite3.Connection, run_id: str, meta: dict[str, Any]) -> None:
+    lifecycle: str | None = None
+    if meta.get("partial"):
+        lifecycle = "partial"
+    metrics = {k: v for k, v in meta.items() if k not in {"type", "partial"}}
+    conn.execute(
+        """
+        UPDATE runs
+        SET model_hash = COALESCE(model_hash, ?),
+            hook_hash = COALESCE(hook_hash, ?),
+            lifecycle = COALESCE(?, lifecycle),
+            metrics_json = ?
+        WHERE run_id = ?
+        """,
+        (
+            meta.get("model_hash"),
+            meta.get("hook_hash"),
+            lifecycle,
+            canonical_json(metrics),
+            run_id,
+        ),
+    )
+    coverage = meta.get("coverage") or {}
+    for flag in _FRONTIER_FLAGS:
+        if coverage.get(flag):
+            checkpoint_id = "meta:" + flag
+            conn.execute(
+                """
+                INSERT INTO frontiers(run_id, checkpoint_id, status, reason, metadata_json)
+                VALUES (?, ?, 'open', ?, ?)
+                ON CONFLICT(run_id, checkpoint_id) DO NOTHING
+                """,
+                (run_id, checkpoint_id, flag, canonical_json({"source": "meta", "flag": flag})),
+            )
+
+
+def _upsert_definition(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    ordinal: int,
+    definition: dict[str, Any],
+) -> tuple[str, str]:
+    name = str(definition.get("name") or "?")
+    key = stable_hash(
+        {
+            "name": name,
+            "tag": definition.get("tag"),
+            "kind": definition.get("kind"),
+            "source_file": definition.get("source_file"),
+            "source_line": definition.get("line"),
+            "ordinal": ordinal,
+        }
+    )
+    definition_id = _definition_id(run_id, key)
+    raw_json = canonical_json(definition)
+    metadata = {k: v for k, v in definition.items() if k not in {"states", "components"}}
+    conn.execute(
+        """
+        INSERT INTO definitions(
+            definition_id, definition_key, run_id, name, tag, kind,
+            source_file, source_line, standalone_role, metadata_json, raw_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(definition_id) DO UPDATE SET
+            metadata_json = excluded.metadata_json,
+            raw_json = excluded.raw_json
+        """,
+        (
+            definition_id,
+            key,
+            run_id,
+            name,
+            definition.get("tag"),
+            str(definition.get("kind") or "unknown"),
+            definition.get("source_file"),
+            definition.get("line"),
+            _definition_standalone_role(definition),
+            canonical_json(metadata),
+            raw_json,
+        ),
+    )
+    return definition_id, key
+
+
+def _upsert_state(
+    conn: sqlite3.Connection,
+    *,
+    definition_id: str,
+    standalone_role: str,
+    state: dict[str, Any],
+) -> str:
+    payload = _state_payload(state)
+    state_key = stable_hash(payload)
+    state_id = stable_hash({"kind": "state", "definition_id": definition_id, "key": state_key})
+    integrity = _integrity_of(state)
+    status = _status_of(state, integrity=integrity)
+    witness_id = state.get("witness_id")
+    if witness_id is not None:
+        exists = conn.execute("SELECT 1 FROM witnesses WHERE witness_id = ?", (witness_id,)).fetchone()
+        if not exists:
+            witness_id = None
+    metadata = {k: v for k, v in state.items() if k != "components"}
+    conn.execute(
+        """
+        INSERT INTO states(
+            state_id, definition_id, state_key, execution_key, visual_key,
+            attrs_json, components_json, coverage, integrity,
+            standalone_eligibility, witness_id, output_path, status,
+            error, metadata_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(state_id) DO NOTHING
+        """,
+        (
+            state_id,
+            definition_id,
+            state_key,
+            state.get("execution_key"),
+            stable_hash(state.get("components") or []),
+            canonical_json(state.get("attrs") or []),
+            canonical_json(state.get("components") or []),
+            str(state.get("coverage") or "unknown"),
+            integrity,
+            standalone_role,
+            witness_id,
+            state.get("output_path"),
+            status,
+            state.get("error"),
+            canonical_json(metadata),
+        ),
+    )
+
+    for provenance in state.get("produced_by") or []:
+        site = _site_from_provenance(provenance)
+        if site is None:
+            continue
+        _upsert_site(conn, site)
+        conn.execute(
+            """
+            INSERT INTO state_sites(state_id, site_id, role, provenance_json)
+            VALUES (?, ?, 'produced_by', ?)
+            ON CONFLICT(state_id, site_id, role) DO NOTHING
+            """,
+            (state_id, site.site_id, canonical_json(provenance)),
+        )
+    for ordinal, component in enumerate(state.get("components") or []):
+        if not isinstance(component, dict):
+            continue
+        source = str(component.get("source") or "")
+        if not source:
+            continue
+        conn.execute(
+            """
+            INSERT INTO state_sources(state_id, ordinal, source, group_name, resolution_status, evidence_json)
+            VALUES (?, ?, ?, ?, 'unknown', ?)
+            ON CONFLICT(state_id, ordinal, source) DO NOTHING
+            """,
+            (
+                state_id,
+                ordinal,
+                source,
+                component.get("group") or component.get("layer"),
+                canonical_json(component),
+            ),
+        )
+    return state_id
+
+
+def _site_from_provenance(provenance: Any) -> _SiteRow | None:
+    if not isinstance(provenance, dict):
+        return None
+    source_file = provenance.get("file") or provenance.get("source_file")
+    line = provenance.get("line")
+    if not source_file or not isinstance(line, int):
+        return None
+    label = provenance.get("label")
+    statement = str(provenance.get("statement") or "unknown")
+    return _SiteRow(
+        site_id=stable_hash(
+            {
+                "file": str(source_file),
+                "line": int(line),
+                "label": label,
+                "statement": statement,
+            }
+        ),
+        source_file=str(source_file),
+        source_line=int(line),
+        label=label,
+        statement=statement,
+    )
+
+
+def _upsert_site(conn: sqlite3.Connection, site: _SiteRow) -> None:
+    conn.execute(
+        """
+        INSERT INTO sites(site_id, source_file, source_line, label, statement)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(site_id) DO NOTHING
+        """,
+        (site.site_id, site.source_file, site.source_line, site.label, site.statement),
+    )
+
+
+def _usage_site(usage: dict[str, Any]) -> _SiteRow:
+    statement = str(usage.get("statement") or "unknown")
+    source_file = str(usage.get("source_file") or "?")
+    line_value = usage.get("line")
+    try:
+        line = int(line_value or 0)
+    except (TypeError, ValueError):
+        line = 0
+    label = usage.get("label")
+    return _SiteRow(
+        site_id=stable_hash(
+            {"file": source_file, "line": line, "label": label, "statement": statement}
+        ),
+        source_file=source_file,
+        source_line=line,
+        label=label,
+        statement=statement,
+    )
+
+
+def _upsert_character(conn: sqlite3.Connection, run_id: str, record: dict[str, Any]) -> str:
+    variable = record.get("variable")
+    display_name = str(record.get("name") or variable or "?")
+    character_id = "character:" + stable_hash(
+        {"run_id": run_id, "variable": variable, "name": display_name, "tag": record.get("image_tag")}
+    )
+    conn.execute(
+        """
+        INSERT INTO characters(
+            character_id, run_id, variable, display_name, image_tag,
+            is_system, source_file, source_line, metadata_json
+        ) VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?)
+        ON CONFLICT(run_id, character_id) DO NOTHING
+        """,
+        (
+            character_id,
+            run_id,
+            variable,
+            display_name,
+            record.get("image_tag"),
+            record.get("source_file"),
+            record.get("line"),
+            canonical_json(record),
+        ),
+    )
+    return character_id
+
+
+def _match_definition(
+    conn: sqlite3.Connection,
+    run_id: str,
+    usage: dict[str, Any],
+) -> tuple[str | None, list[dict[str, Any]]]:
+    candidates: list[dict[str, Any]] = []
+    for raw in (usage.get("tag"), usage.get("name")):
+        tag = _normalise_tag(str(raw or ""))
+        if not tag:
+            continue
+        rows = conn.execute(
+            "SELECT definition_id, name, tag, kind FROM definitions WHERE run_id = ? AND tag = ? ORDER BY name",
+            (run_id, tag),
+        ).fetchall()
+        candidates = [dict(row) for row in rows]
+        if candidates:
+            break
+    if len(candidates) == 1:
+        return str(candidates[0]["definition_id"]), candidates
+    return None, candidates
+
+
+def _upsert_usage(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    ordinal: int,
+    usage: dict[str, Any],
+) -> int:
+    site = _usage_site(usage)
+    _upsert_site(conn, site)
+    definition_id, candidates = _match_definition(conn, run_id, usage)
+    raw_name = str(usage.get("name") or usage.get("tag") or "")
+    usage_id = stable_hash(
+        {
+            "run_id": run_id,
+            "site": site.site_id,
+            "raw_name": raw_name,
+            "definition": definition_id,
+            "ordinal": ordinal,
+        }
+    )
+    if definition_id is not None:
+        status, reason = "pending", {}
+    elif candidates:
+        status, reason = "ambiguous-definition", {"candidates": candidates}
+    else:
+        status, reason = "unmapped-definition", {}
+    conn.execute(
+        """
+        INSERT INTO definition_usages(
+            usage_id, run_id, definition_id, site_id, raw_name,
+            attributes_json, cumulative_attrs_json, status, reason_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(usage_id) DO NOTHING
+        """,
+        (
+            usage_id,
+            run_id,
+            definition_id,
+            site.site_id,
+            raw_name,
+            canonical_json(usage.get("attributes") or []),
+            canonical_json(usage.get("cumulative_attrs") or []),
+            status,
+            canonical_json(reason),
+        ),
+    )
+    return 1
+
+
+def _upsert_error(conn: sqlite3.Connection, run_id: str, record: dict[str, Any]) -> None:
+    error_id = stable_hash(
+        {
+            "run_id": run_id,
+            "where": record.get("where"),
+            "message": record.get("error") or record.get("message"),
+            "details": record,
+        }
+    )
+    conn.execute(
+        """
+        INSERT INTO errors(error_id, run_id, where_text, message, details_json)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(error_id) DO NOTHING
+        """,
+        (
+            error_id,
+            run_id,
+            str(record.get("where") or "unknown"),
+            str(record.get("error") or record.get("message") or ""),
+            canonical_json(record),
+        ),
+    )
+
+
+def _process_record(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    record: dict[str, Any],
+    counts: dict[str, int],
+) -> None:
+    record_type = record.get("type")
+    if record_type == "meta":
+        _upsert_meta(conn, run_id, record)
+        counts["meta"] += 1
+    elif record_type == "image_def":
+        ordinal = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM definitions WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
+        )
+        definition_id, _key = _upsert_definition(conn, run_id=run_id, ordinal=ordinal, definition=record)
+        role = _definition_standalone_role(record)
+        for state in record.get("states") or []:
+            _upsert_state(conn, definition_id=definition_id, standalone_role=role, state=state)
+            counts["states"] += 1
+        counts["image_def"] = ordinal + 1
+        counts["definitions"] += 1
+    elif record_type == "usage":
+        ordinal = int(
+            conn.execute(
+                "SELECT COUNT(*) FROM definition_usages WHERE run_id = ?", (run_id,)
+            ).fetchone()[0]
+        )
+        counts["usages"] += _upsert_usage(conn, run_id=run_id, ordinal=ordinal, usage=record)
+        counts["usage"] = counts["usage"] + 1
+    elif record_type == "character":
+        _upsert_character(conn, run_id, record)
+        counts["characters"] += 1
+    elif record_type == "error":
+        _upsert_error(conn, run_id, record)
+        counts["errors"] += 1
+
+
+def _ensure_source(
+    conn: sqlite3.Connection, run_id: str, path: Path, source_hash: str
+) -> sqlite3.Row:
+    row = conn.execute(
+        "SELECT * FROM ingest_sources WHERE run_id = ? AND path = ?", (run_id, str(path))
+    ).fetchone()
+    with transaction(conn):
+        if row is None:
+            conn.execute(
+                """
+                INSERT INTO ingest_sources(run_id, path, sha256, byte_offset, records_read, complete)
+                VALUES (?, ?, ?, 0, 0, 0)
+                """,
+                (run_id, str(path), source_hash),
+            )
+        elif row["sha256"] != source_hash:
+            raise ValueError(f"Shard changed since previous ingest: {path}")
+    return conn.execute(
+        "SELECT * FROM ingest_sources WHERE run_id = ? AND path = ?", (run_id, str(path))
+    ).fetchone()
+
+
+def ingest_shard(
+    conn: sqlite3.Connection,
+    run_id: str,
+    shard_path: Path,
+    *,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+) -> IngestStats:
+    """Ingest or resume one NDJSON shard in bounded transactions."""
+    if batch_size < 1:
+        raise ValueError("batch_size must be positive")
+    if conn.execute("SELECT 1 FROM runs WHERE run_id = ?", (run_id,)).fetchone() is None:
+        raise ValueError(f"Unknown run_id: {run_id}")
+    shard_path = shard_path.resolve()
+    source_hash = _sha256_file(shard_path)
+    source = _ensure_source(conn, run_id, shard_path, source_hash)
+    if source["complete"]:
+        return IngestStats(byte_offset=int(source["byte_offset"]), already_complete=True)
+
+    counts: dict[str, int] = {
+        "meta": 0,
+        "image_def": 0,
+        "usage": 0,
+        "states": 0,
+        "characters": 0,
+        "errors": 0,
+        "definitions": 0,
+        "usages": 0,
+    }
+    offset = int(source["byte_offset"])
+    records_read = int(source["records_read"])
+    batch: list[dict[str, Any]] = []
+    complete = False
+    with shard_path.open("rb") as fh:
+        fh.seek(offset)
+        while True:
+            raw_line = fh.readline()
+            if not raw_line:
+                complete = True
+                break
+            offset = fh.tell()
+            try:
+                batch.append(json.loads(raw_line.decode("utf-8", errors="replace")))
+            except (json.JSONDecodeError, UnicodeDecodeError):
+                pass  # Preserve host readability; the raw journal remains evidence.
+            if len(batch) >= batch_size:
+                with transaction(conn):
+                    for record in batch:
+                        _process_record(conn, run_id=run_id, record=record, counts=counts)
+                    conn.execute(
+                        """
+                        UPDATE ingest_sources
+                        SET byte_offset = ?, records_read = records_read + ?
+                        WHERE run_id = ? AND path = ?
+                        """,
+                        (offset, len(batch), run_id, str(shard_path)),
+                    )
+                records_read += len(batch)
+                batch.clear()
+
+    if batch:
+        with transaction(conn):
+            for record in batch:
+                _process_record(conn, run_id=run_id, record=record, counts=counts)
+            conn.execute(
+                """
+                UPDATE ingest_sources
+                SET byte_offset = ?, records_read = records_read + ?
+                WHERE run_id = ? AND path = ?
+                """,
+                (offset, len(batch), run_id, str(shard_path)),
+            )
+        records_read += len(batch)
+    if complete:
+        with transaction(conn):
+            conn.execute(
+                "UPDATE ingest_sources SET complete = 1 WHERE run_id = ? AND path = ?",
+                (run_id, str(shard_path)),
+            )
+    return IngestStats(
+        records_read=records_read,
+        definitions=counts["definitions"],
+        states=counts["states"],
+        usages=counts["usages"],
+        characters=counts["characters"],
+        errors=counts["errors"],
+        byte_offset=offset,
+        complete=complete,
+    )
