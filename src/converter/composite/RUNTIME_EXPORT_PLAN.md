@@ -1260,3 +1260,34 @@ Validation: a warm run measured **20.2 s end-to-end** (introspect 0.30 s
 cache hit, 6,191 render-cache hits) vs ~2,500 s cold; the cached limits
 stay explicit (the meta travels); the phase-integrity gate rejects stale
 shards. 196 tests + 1 gated smoke; ruff and mypy clean.
+
+## 38. Phase 30 — the bgLake investigation + render-cache copy-through (v12.1)
+
+- **bgLake root-caused**: the probe's `render_to_file` bounds its
+  surface by the window; a 3840x2160 layeredimage on a 1920x1080 screen
+  clips at x=2731. The composite is faithful (1:1 vs the source art).
+  The parity gate reports PROBE-CLIPPED as a named status.
+- **Render cache copy-through**: cache hits populate the state's NORMAL
+  output path (hardlink/copy + parent mkdir) - output_dir fully
+  populated for directory-scanning consumers.
+- **The parity probe renders two-pass** (virtual size discovered from
+  the PNG header) - the content remains window-clipped (a Ren'Py
+  render_to_file limitation, documented).
+
+Validation: 196 tests + 1 gated smoke; ruff and mypy clean; parity 16
+passed, 0 failed, 2 probe-clipped (named); output_dir fully populated.
+
+## 39. Phase 31 — the carried seeding deferred past phase 2 (v12.2)
+
+- The carried seeding (formerly phase 1.5) runs entirely AFTER the
+  start-store walk: the grounding marker is meaningful throughout, the
+  grounded site snapshots (start-store paths through the scenes) carry
+  the scenes' own assignments, and the fresh mid-scene snapshots no
+  longer seed. The fallback moved after the grounded passes. A
+  structural gate: no `_ce_seed_carried()` CALL before the start-store
+  enqueue.
+
+Validation: ghXS1 19 states all `ghXS1Body=1` (the reported thin state
+gone); 3.38M steps, 89.2k sites, no truncation; `walk_state_fp_s` 56 s
+(the Zobrist digest); peak RSS 9.2 GB; rendered 6,727/519; unresolved
+94; 196 tests + 1 gated smoke; ruff and mypy clean.

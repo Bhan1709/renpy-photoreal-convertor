@@ -30,7 +30,11 @@ init 999 python hide:
     # composite's file name so the checker finds the right output.
     _SCENES = [
         ("bgLake", "bgLake", {}),
-        ("bgLake__v_defBarrLake_s_Lake_s", "bgLake", {"defBarrLake": "{s}Lake{/s}"}),
+        (
+            "bgLake__v_bgHotspot1_0_bgHotspot2_0_bgHotspot3_0_defBarrLake_s_Lake_s_futureView_False_t",
+            "bgLake",
+            {"defBarrLake": "{s}Lake{/s}"},
+        ),
         ("bgHome", "bgHome", {}),
         ("bgDesk", "bgDesk", {}),
     ]
@@ -56,7 +60,24 @@ init 999 python hide:
                             d.find_target()
                             d = d.target
                         png = os.path.join(_OUTDIR, tag + ".png")
-                        renpy.render_to_file(d, png, resize=True)
+                        # TWO-PASS render: render_to_file offers the
+                        # SCREEN size by default, which CLIPS displayables
+                        # larger than the screen (bgLake is a 3840x2160
+                        # panorama on a 1920x1080 screen - the old probe
+                        # clipped it at x=2731 and the parity gate
+                        # reported a phantom silhouette difference). Pass
+                        # 1 discovers the displayable's virtual size from
+                        # the PNG header; pass 2 offers that full size.
+                        _tmp = png + ".probe.png"
+                        renpy.render_to_file(d, _tmp, resize=True)
+                        with open(_tmp, "rb") as _pf:
+                            _hdr = _pf.read(24)
+                        _pw = int.from_bytes(_hdr[16:20], "big")
+                        _ph = int.from_bytes(_hdr[20:24], "big")
+                        os.remove(_tmp)
+                        renpy.render_to_file(
+                            d, png, width=_pw, height=_ph, resize=True
+                        )
                         results.append({"tag": tag, "png": png})
                     except Exception:
                         import traceback

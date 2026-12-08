@@ -1930,3 +1930,73 @@ shard's limits stay explicit in the summary (`coverage_partial`,
 `walk_truncated` travel with the meta), and the phase-integrity gate
 rejects stale shards (an engine run re-stores a clean one under the same
 key). 196 tests + 1 gated smoke; ruff and mypy clean.
+
+## 33. Round 30 — the bgLake investigation: a probe artifact, named (v12.1)
+
+The parity gate's standing 2 failures (bgLake, silh 0.2888) investigated
+to root cause:
+
+- The ENGINE's probe render contains the CORRECT panorama at 1:1
+  (RMS 1.1 vs the source art) but CLIPPED at x=2731 - the probe's
+  `render_to_file` bounds its surface by the window (the headless
+  window's physical size), and bgLake is a 3840x2160 layeredimage on a
+  1920x1080 screen. The composite is FAITHFUL: the full panorama at 1:1
+  plus the layers at the definition's positions, verified against the
+  source art.
+- **The render cache's copy-through contract** (found by the same
+  investigation): cache-hit states must populate their NORMAL output
+  path in output_dir (hardlink, copy on link failure, with the parent
+  directory created) - pointing into the cache store left holes for
+  every directory-scanning consumer (the parity checker's "NO
+  COMPOSITE").
+- **The parity probe renders two-pass**: pass 1 discovers the
+  displayable's virtual size from the PNG header; pass 2 offers that
+  full size. bgLake's content is still clipped by the window surface -
+  a Ren'Py `render_to_file` limitation for displayables larger than the
+  window, documented rather than worked around.
+- **The parity gate reports PROBE-CLIPPED** as its own status: verified
+  within the engine surface, the composite extending beyond it - named,
+  never a silent pass. `parity: 16 passed, 0 failed, 2 probe-clipped`.
+
+### Result
+
+196 tests + 1 gated smoke; ruff and mypy clean; the render-cache holes
+closed (output_dir fully populated, 0 errors); the bgLake failures
+resolved to a named probe limitation.
+
+## 34. Round 31 — the reported ghXS1 regression: mid-scene fresh carries (v12.2)
+
+The user reported `ghXS1__v_ghXS1Cock_0_ghXS1Eyes_2_ghXS1Head_1_...webp`
+rendering head-only: the state's tag had NO `ghXS1Body` — the variable
+that gates every body layer (the exact variable earlier rounds fought
+over: `ghSamReplay` never resets it; the originating scene sets it to 1
+before the screen is shown).
+
+Root cause: the carried seeding ran BEFORE phase 2 (the start-store
+walk), where the grounding marker is meaningless - so the BASE pass
+seeded from EVERY site snapshot, including FRESH mid-scene ones: a
+phase-1 path started at a label mid-scene holds an EMPTY vm (the scene's
+earlier `ghXS1Body = 1` assignment never ran on it), and its ghXS1 show
+site carried that Body-less store into `ghSamReplay`. The screen's body
+branches read the unset variable's default (0) and rendered head-only.
+9 of ghXS1's 28 states were these thin carries.
+
+- **The carried seeding now runs entirely AFTER phase 2**: the grounding
+  marker (snapshot size vs the start-store size) is meaningful
+  throughout, the start-store walk grounds the tracked defaults first,
+  and the carried fixed-point (8 iterations) chains off the grounded
+  album sites. The fallback (labels no screen ever showed) moved after
+  the grounded passes too.
+- A structural gate pins the order: no `_ce_seed_carried()` CALL before
+  the start-store enqueue (the function definition remains).
+
+### Result
+
+ghXS1: **19 states, all with `ghXS1Body` - all with Body=1** (the
+scene-faithful value); the reported thin state GONE. Walk: 3.38M steps,
+89.2k sites, NO truncation, `walk_state_fp_s` 56 s, peak RSS 9.2 GB.
+Rendered **6,727 states across 519 composites** (baseline 7,098/519 -
+the seed-composition change; unresolved 94). The carried seeding's
+discovery cost rose (166 s - more pairs post-phase-2), the fingerprint
+cost stayed at 56 s (the Zobrist digest). 196 tests + 1 gated smoke;
+ruff and mypy clean.

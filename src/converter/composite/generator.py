@@ -620,6 +620,53 @@ class CompositeGenerator:
             sprite_tasks.append(self._build_sprite_task(rec, fmt, quality, effort))
             sprite_recs.append(rec)
 
+        # Render cache: a state whose render inputs (ordered placements +
+        # layer file identities + profile) match a cached output is NOT
+        # rendered - the cached file is the state's output. New outputs are
+        # hardlinked into the cache after the render (copy on link
+        # failure). The cache lives outside the --clean-wiped tree.
+        _rc_root = self.config.output_dir.parent / "composite-cache" / "render"
+        _rc_hits: dict[tuple[int, int], tuple[str, str]] = {}
+        _rc_pending: dict[tuple[int, int], str] = {}
+        for sprite_i, task in enumerate(sprite_tasks):
+            for state_idx, rck in enumerate(
+                task.get("render_cache_keys") or []
+            ):
+                if not rck:
+                    continue
+                _rc_path = _rc_root / f"{rck}.{fmt}"
+                if _rc_path.exists():
+                    # COPY-THROUGH: the state's output is its NORMAL path in
+                    # output_dir (hardlinked to the cached bytes where the
+                    # volume allows) - output_dir stays fully populated for
+                    # --clean semantics and every directory-scanning
+                    # consumer (the parity checker, the byte sweep). A
+                    # failed link/copy leaves the task INTACT: the pool
+                    # renders it (never a silently missing output).
+                    _orig = task["states"][state_idx][0]
+                    try:
+                        Path(_orig).parent.mkdir(parents=True, exist_ok=True)
+                        os.link(_rc_path, _orig)
+                        _rc_hits[(sprite_i, state_idx)] = (
+                            str(_rc_path),
+                            str(_orig),
+                        )
+                        # Keep the ORIGINAL output path in the task: the
+                        # dedupe's canonical mapping and every record must
+                        # point into output_dir, never the cache store.
+                        sprite_tasks[sprite_i]["states"][state_idx] = (
+                            _orig,
+                            [],
+                        )
+                    except OSError:
+                        _rc_pending[(sprite_i, state_idx)] = str(_rc_path)
+                else:
+                    _rc_pending[(sprite_i, state_idx)] = str(_rc_path)
+        if _rc_hits:
+            kv("Render cache hits", str(len(_rc_hits)))
+        if _rc_pending:
+            kv("Render cache stores pending", str(len(_rc_pending)))
+
         # Content dedupe: ~16% of the states rendered byte-identical files
         # (attribute defaults resolving to the same visible stack). A state
         # whose placement fingerprint was already rendered shares that file —
@@ -667,33 +714,7 @@ class CompositeGenerator:
         if deduped_count:
             kv("Duplicate states (content dedupe)", str(deduped_count))
 
-        # Render cache: a state whose render inputs (ordered placements +
-        # layer file identities + profile) match a cached output is NOT
-        # rendered - the cached file is the state's output. New outputs are
-        # hardlinked into the cache after the render (copy on link
-        # failure). The cache lives outside the --clean-wiped tree.
-        _rc_root = self.config.output_dir.parent / "composite-cache" / "render"
-        _rc_hits: dict[tuple[int, int], str] = {}
-        _rc_pending: dict[tuple[int, int], str] = {}
-        for sprite_i, task in enumerate(sprite_tasks):
-            for state_idx, rck in enumerate(
-                task.get("render_cache_keys") or []
-            ):
-                if not rck:
-                    continue
-                _rc_path = _rc_root / f"{rck}.{fmt}"
-                if _rc_path.exists():
-                    _rc_hits[(sprite_i, state_idx)] = str(_rc_path)
-                    sprite_tasks[sprite_i]["states"][state_idx] = (
-                        _rc_path,
-                        [],
-                    )
-                else:
-                    _rc_pending[(sprite_i, state_idx)] = str(_rc_path)
-        if _rc_hits:
-            kv("Render cache hits", str(len(_rc_hits)))
-        if _rc_pending:
-            kv("Render cache stores pending", str(len(_rc_pending)))
+
 
         # --bench N (Phase 0 measurement harness): render only the N heaviest
         # sprites and report per-stage timing instead of a full run.
@@ -828,15 +849,30 @@ class CompositeGenerator:
             for state_idx, state in enumerate(rec.states):
                 _rc_hit = _rc_hits.get((sprite_i, state_idx))
                 if _rc_hit is not None:
-                    # Cache hit: the output already exists in the render
-                    # cache store. Route through _record_state (the merge
-                    # helper) - a hand-built record lacks the name/tag
-                    # fields the helper's collision handling reads.
+                    # Cache hit: populate the state's NORMAL output path
+                    # from the cached bytes (hardlink, copy on link
+                    # failure), then record through the standard helper.
+                    _rc_cached, _rc_out = _rc_hit
+                    try:
+                        Path(_rc_out).parent.mkdir(
+                            parents=True, exist_ok=True
+                        )
+                        os.link(_rc_cached, _rc_out)
+                    except OSError:
+                        try:
+                            import shutil as _shutil
+
+                            Path(_rc_out).parent.mkdir(
+                                parents=True, exist_ok=True
+                            )
+                            _shutil.copyfile(_rc_cached, _rc_out)
+                        except OSError:
+                            pass
                     self._record_state(
                         rec,
                         state,
                         RenderResult(
-                            output_path=Path(_rc_hit),
+                            output_path=Path(_rc_out),
                             status="rendered",
                             error=None,
                             rendered_components=[],
