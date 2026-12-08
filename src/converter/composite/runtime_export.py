@@ -6981,16 +6981,6 @@ def run_introspection(
     pairwise sweeps tagged "unobserved-constructible") — combinations no
     execution path produces. Off by default.
     """
-    require_python3_runtime(config)
-    exe = config.runtime_executable
-    launcher = config.runtime_base / config.launcher_name
-    if exe is None:
-        return _failed("config.runtime_executable is not set")
-    if not exe.exists():
-        return _failed(f"runtime executable not found: {exe}")
-    if not launcher.exists():
-        return _failed(f"launcher not found: {launcher}")
-
     out_dir.mkdir(parents=True, exist_ok=True)
     shard = out_dir / "introspect.ndjson"
     log_path = out_dir / "introspect.worker.log"
@@ -7032,6 +7022,16 @@ def run_introspection(
             returncode=0,
             isolated_archives=[],
         )
+    require_python3_runtime(config)
+    exe = config.runtime_executable
+    launcher = config.runtime_base / config.launcher_name
+    if exe is None:
+        return _failed("config.runtime_executable is not set")
+    if not exe.exists():
+        return _failed(f"runtime executable not found: {exe}")
+    if not launcher.exists():
+        return _failed(f"launcher not found: {launcher}")
+
     saves = out_dir / "saves"
     saves.mkdir(parents=True, exist_ok=True)
     if shard.exists():
