@@ -213,7 +213,15 @@ def finalize_run(conn: sqlite3.Connection, run_id: str, *, require_apply_ready: 
     if unresolved_states:
         blockers.append(f"{unresolved_states} unresolved/unsupported state(s)")
 
-    accepted_usage = ("covered", "game-missing", "nested-parent", "non-visual-noop", "gui-filtered")
+    accepted_usage = (
+        "covered",
+        "definition-dispatch",
+        "direct-file",
+        "game-missing",
+        "nested-parent",
+        "non-visual-noop",
+        "gui-filtered",
+    )
     placeholders = ",".join("?" for _ in accepted_usage)
     unmapped = conn.execute(
         f"SELECT COUNT(*) FROM definition_usages WHERE run_id = ? AND status NOT IN ({placeholders})",

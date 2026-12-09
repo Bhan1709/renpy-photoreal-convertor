@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from .dispatch import (
+    DispatchState,
+    emit_definition_dispatch,
+    load_definition_states,
+    state_image_name,
+)
 from .matrix import ApplicationMatrix, load_application_matrix
 from .model import SubstitutionRecord, SubstitutionStatus
 from .renpy_emit import (
@@ -16,18 +22,22 @@ from .verify import missing_outputs, records_for_definition, verify_application_
 
 __all__ = [
     "ApplicationMatrix",
+    "DispatchState",
     "RewriteResult",
     "SubstitutionRecord",
     "SubstitutionStatus",
+    "emit_definition_dispatch",
     "emit_direct_site",
     "emit_image_definition",
     "emit_site_statement",
     "image_name",
     "load_application_matrix",
+    "load_definition_states",
     "missing_outputs",
     "output_relpath",
     "records_for_definition",
     "rewrite_file",
     "rewrite_source",
+    "state_image_name",
     "verify_application_matrix",
 ]

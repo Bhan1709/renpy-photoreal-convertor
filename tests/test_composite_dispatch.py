@@ -1,0 +1,153 @@
+"""Definition-level dispatch emission tests."""
+
+from __future__ import annotations
+
+import json
+import textwrap
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from converter.composite.apply.dispatch import (
+    DispatchState,
+    emit_definition_dispatch,
+    load_definition_states,
+    state_image_name,
+)
+from converter.composite.storage import connect, create_run
+
+
+def _database(tmp_path: Path, *, lifecycle: str = "complete"):
+    conn = connect(tmp_path / "dispatch.sqlite")
+    create_run(conn, provider="test", run_id="run")
+    conn.execute("UPDATE runs SET lifecycle = ? WHERE run_id = 'run'", (lifecycle,))
+    conn.execute(
+        """
+        INSERT INTO definitions(
+            definition_id, definition_key, run_id, name, tag, kind, standalone_role, raw_json
+        ) VALUES ('def1', 'key1', 'run', 'ha', 'ha', 'layeredimage', 'full-composite', '{}')
+        """
+    )
+    return conn
+
+
+def _insert_state(
+    conn,
+    state_id: str,
+    outfit: str,
+    *,
+    status: str = "rendered",
+    integrity: str = "valid",
+    attributes: tuple[str, ...] = (),
+) -> None:
+    conn.execute(
+        """
+        INSERT INTO states(
+            state_id, definition_id, state_key, visual_key, attrs_json, components_json,
+            coverage, integrity, standalone_eligibility, status, output_path, metadata_json
+        ) VALUES (?, 'def1', ?, 'visual', ?, '[]', 'runtime-resolved',
+                  ?, 'full-composite', ?, ?, ?)
+        """,
+        (
+            state_id,
+            state_id,
+            json.dumps(attributes),
+            integrity,
+            status,
+            f"out/ha{outfit}.webp" if status in ("rendered", "cached") else None,
+            json.dumps(
+                {
+                    "state_tag": f"v_outfit_{outfit}",
+                    "symbolic_overrides": {"giXS1EmmaOutfit": outfit},
+                }
+            ),
+        ),
+    )
+
+
+def test_definition_dispatch_maps_exact_states_without_cross_product(tmp_path: Path) -> None:
+    conn = _database(tmp_path)
+    _insert_state(conn, "s1", "0")
+    _insert_state(conn, "s2", "1")
+
+    states = load_definition_states(conn, "def1")
+    text = emit_definition_dispatch("ha", states)
+
+    assert len(states) == 2
+    assert "def ce_dispatch_" in text
+    assert "(st, at):" in text
+    assert "str(getattr(renpy.store, 'giXS1EmmaOutfit')) == '0'" in text
+    assert "str(getattr(renpy.store, 'giXS1EmmaOutfit')) == '1'" in text
+    assert 'return "ce_state_' in text
+    assert ", None" in text
+    assert "raise Exception" in text
+    assert "if True" not in text
+    assert text.count("DynamicDisplayable") == 1
+
+    callback_source = text.split("init python:\n", 1)[1].rsplit("\nimage ha =", 1)[0]
+    namespace = {
+        "renpy": SimpleNamespace(store=SimpleNamespace(giXS1EmmaOutfit=1))
+    }
+    exec(textwrap.dedent(callback_source), namespace)  # noqa: S102
+    callback = next(value for value in namespace.values() if callable(value))
+    assert callback(0, 0) == (state_image_name(states[1]), None)
+    namespace["renpy"].store.giXS1EmmaOutfit = 2
+    with pytest.raises(Exception, match="Unmapped composite state for ha"):
+        callback(0, 0)
+
+
+def test_definition_dispatch_requires_complete_run_and_frontiers(tmp_path: Path) -> None:
+    conn = _database(tmp_path, lifecycle="partial")
+    _insert_state(conn, "s1", "0")
+    with pytest.raises(ValueError, match="complete exploration run"):
+        load_definition_states(conn, "def1")
+
+    conn.execute("UPDATE runs SET lifecycle = 'complete' WHERE run_id = 'run'")
+    conn.execute(
+        """
+        INSERT INTO frontiers(run_id, checkpoint_id, status, reason)
+        VALUES ('run', 'checkpoint', 'open', 'unexplored')
+        """
+    )
+    with pytest.raises(ValueError, match="exhausted exploration frontiers"):
+        load_definition_states(conn, "def1")
+
+
+def test_definition_dispatch_rejects_unrendered_states(tmp_path: Path) -> None:
+    conn = _database(tmp_path)
+    _insert_state(conn, "s1", "0")
+    _insert_state(conn, "s2", "1", status="pending", integrity="unknown")
+    with pytest.raises(ValueError, match="not a valid rendered dispatch output"):
+        load_definition_states(conn, "def1")
+
+
+def test_definition_dispatch_rejects_attributes_until_adapter_exists(tmp_path: Path) -> None:
+    conn = _database(tmp_path)
+    _insert_state(conn, "s1", "0", attributes=("hb1",))
+    with pytest.raises(ValueError, match="attribute-aware dispatcher"):
+        load_definition_states(conn, "def1")
+
+
+def test_definition_dispatch_rejects_catchall_duplicate_and_mixed_dimensions() -> None:
+    with pytest.raises(ValueError, match="no valid rendered states"):
+        emit_definition_dispatch("empty", ())
+
+    state = DispatchState(state_id="s1", output_path="out/a.webp")
+    with pytest.raises(ValueError, match="catch-all default is forbidden"):
+        emit_definition_dispatch("ha", (state,))
+
+    grounded = DispatchState("s2", "out/b.webp", {"outfit": "1"})
+    with pytest.raises(ValueError, match="inconsistent symbolic dimensions"):
+        emit_definition_dispatch("ha", (grounded, DispatchState("s3", "out/c.webp", {"hair": "1"})))
+    with pytest.raises(ValueError, match="duplicate dispatch condition"):
+        emit_definition_dispatch(
+            "ha",
+            (grounded, DispatchState("s4", "out/d.webp", {"outfit": "1"})),
+        )
+
+
+def test_state_image_name_is_stable() -> None:
+    state = DispatchState(state_id="s1", output_path="out/a.webp")
+    assert state_image_name(state) == state_image_name(state)
+    assert state_image_name(state).startswith("ce_state_")

@@ -1,0 +1,196 @@
+"""Definition-level dynamic displayable dispatch for composite states.
+
+This first dispatcher deliberately supports variable-only definitions. States
+with image attributes need an attribute-aware adapter and are rejected here;
+falling back to a base image would silently drop those attributes.
+"""
+
+from __future__ import annotations
+
+import json
+import keyword
+import sqlite3
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from ..storage.db import stable_hash
+
+
+@dataclass(frozen=True)
+class DispatchState:
+    state_id: str
+    output_path: str
+    overrides: dict[str, Any] = field(default_factory=dict)
+    state_tag: str | None = None
+
+
+def state_image_name(state: DispatchState) -> str:
+    return "ce_state_" + stable_hash(
+        {"state": state.state_id, "output": state.output_path}
+    )[:16]
+
+
+def _json_object(raw: str, *, state_id: str) -> dict[str, Any]:
+    try:
+        value = json.loads(raw or "{}")
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"invalid metadata for dispatch state {state_id}") from exc
+    if not isinstance(value, dict):
+        raise TypeError(f"non-object metadata for dispatch state {state_id}")
+    return value
+
+
+def load_definition_states(
+    conn: sqlite3.Connection,
+    definition_id: str,
+) -> tuple[DispatchState, ...]:
+    """Load a complete variable-only dispatch or explain why it is ineligible."""
+    definition = conn.execute(
+        """
+        SELECT d.run_id, r.lifecycle
+        FROM definitions d JOIN runs r ON r.run_id = d.run_id
+        WHERE d.definition_id = ?
+        """,
+        (definition_id,),
+    ).fetchone()
+    if definition is None:
+        raise ValueError(f"unknown definition: {definition_id}")
+    if definition["lifecycle"] != "complete":
+        raise ValueError("definition dispatch requires a complete exploration run")
+    open_frontiers = conn.execute(
+        """
+        SELECT COUNT(*) FROM frontiers
+        WHERE run_id = ? AND status != 'exhausted'
+        """,
+        (definition["run_id"],),
+    ).fetchone()[0]
+    if open_frontiers:
+        raise ValueError("definition dispatch requires exhausted exploration frontiers")
+
+    rows = conn.execute(
+        """
+        SELECT state_id, output_path, status, integrity, attrs_json, metadata_json
+        FROM states WHERE definition_id = ? ORDER BY state_key
+        """,
+        (definition_id,),
+    ).fetchall()
+    states: list[DispatchState] = []
+    for row in rows:
+        state_id = str(row["state_id"])
+        if (
+            row["status"] not in ("rendered", "cached")
+            or row["integrity"] not in ("valid", "game-missing")
+            or not row["output_path"]
+        ):
+            raise ValueError(
+                f"state {state_id} is not a valid rendered dispatch output "
+                f"({row['status']}, {row['integrity']})"
+            )
+        try:
+            attributes = json.loads(row["attrs_json"] or "[]")
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"invalid attributes for dispatch state {state_id}") from exc
+        if attributes:
+            raise ValueError(
+                f"state {state_id} has image attributes; "
+                "an attribute-aware dispatcher is required"
+            )
+        metadata = _json_object(row["metadata_json"], state_id=state_id)
+        states.append(
+            DispatchState(
+                state_id=state_id,
+                output_path=str(row["output_path"]),
+                overrides=dict(metadata.get("symbolic_overrides") or {}),
+                state_tag=metadata.get("state_tag"),
+            )
+        )
+    return tuple(states)
+
+
+def _condition(overrides: dict[str, Any]) -> str:
+    # runtime_export records str(value), so compare the same representation
+    # instead of guessing whether the original store value was 0 or "0".
+    return " and ".join(
+        f"str(getattr(renpy.store, {name!r})) == {str(value)!r}"
+        for name, value in sorted(overrides.items())
+    )
+
+
+def _relpath(output_path: str, game_folder: Path | None) -> str:
+    raw = output_path.replace("\\", "/")
+    if game_folder is not None:
+        try:
+            return Path(raw).relative_to(game_folder).as_posix()
+        except ValueError:
+            pass
+    marker = "/composites/"
+    if marker in raw:
+        return "composites/" + raw.split(marker, 1)[1]
+    return "composites/" + Path(raw).name
+
+
+def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
+    if not states:
+        raise ValueError(f"no valid rendered states for {image_name}")
+    name_parts = image_name.split()
+    if not name_parts or any(
+        not part.isidentifier() or keyword.iskeyword(part) for part in name_parts
+    ):
+        raise ValueError(f"invalid Ren'Py image name: {image_name!r}")
+
+    dimensions: frozenset[str] | None = None
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for state in states:
+        keys = frozenset(str(key) for key in state.overrides)
+        if not keys:
+            raise ValueError(
+                f"state {state.state_id} has no symbolic dimensions; "
+                "a catch-all default is forbidden"
+            )
+        if dimensions is None:
+            dimensions = keys
+        elif keys != dimensions:
+            raise ValueError("dispatch states use inconsistent symbolic dimensions")
+        identity = tuple(sorted((str(key), str(value)) for key, value in state.overrides.items()))
+        if identity in seen:
+            raise ValueError(f"duplicate dispatch condition for state {state.state_id}")
+        seen.add(identity)
+
+
+def emit_definition_dispatch(
+    image_name: str,
+    states: tuple[DispatchState, ...],
+    *,
+    game_folder: Path | None = None,
+) -> str:
+    """Emit an exact finite DynamicDisplayable mapping for one Ren'Py image.
+
+    Unknown combinations raise an explicit error rather than silently showing a
+    default or incomplete composite. Attribute-bearing states are rejected by
+    ``load_definition_states`` until their dedicated adapter is available.
+    """
+    _validate(image_name, states)
+    function_name = "ce_dispatch_" + stable_hash({"image": image_name})[:16]
+    lines: list[str] = []
+    for state in states:
+        path = _relpath(state.output_path, game_folder)
+        lines.append(f"image {state_image_name(state)} = {json.dumps(path)}")
+    lines.extend(["", "init python:", f"    def {function_name}(st, at):"])
+    for index, state in enumerate(states):
+        keyword_ = "if" if index == 0 else "elif"
+        lines.append(f"        {keyword_} {_condition(state.overrides)}:")
+        lines.append(f'            return "{state_image_name(state)}", None')
+
+    dimensions = sorted(str(key) for key in states[0].overrides)
+    values = ", ".join(
+        f"{name!r}: str(getattr(renpy.store, {name!r}))" for name in dimensions
+    )
+    message = f"Unmapped composite state for {image_name}: %s"
+    lines.extend(
+        [
+            f"        raise Exception({message!r} % ({{{values}}},))",
+            f"image {image_name} = DynamicDisplayable({function_name})",
+        ]
+    )
+    return "\n".join(lines) + "\n"

@@ -157,6 +157,39 @@ def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[s
     return by_definition
 
 
+def _dispatch_ineligibility(state_rows: list[dict[str, Any]]) -> str | None:
+    """Return why the discovered states cannot form an exact dispatch."""
+    dimensions: frozenset[str] | None = None
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for state in state_rows:
+        row = state["row"]
+        if (
+            row["status"] not in ("rendered", "cached")
+            or row["integrity"] not in ("valid", "game-missing")
+            or not row["output_path"]
+        ):
+            return f"state {row['state_id']} has no valid rendered dispatch output"
+        try:
+            attributes = json.loads(row["attrs_json"] or "[]")
+        except json.JSONDecodeError:
+            return f"state {row['state_id']} has invalid attribute metadata"
+        if attributes:
+            return f"state {row['state_id']} requires an attribute-aware dispatcher"
+        overrides = state["metadata"].get("symbolic_overrides") or {}
+        if not isinstance(overrides, dict) or not overrides:
+            return f"state {row['state_id']} has no symbolic dispatch dimensions"
+        keys = frozenset(str(key) for key in overrides)
+        if dimensions is None:
+            dimensions = keys
+        elif keys != dimensions:
+            return "dispatch states use inconsistent symbolic dimensions"
+        identity = tuple(sorted((str(key), str(value)) for key, value in overrides.items()))
+        if identity in seen:
+            return f"state {row['state_id']} duplicates another dispatch condition"
+        seen.add(identity)
+    return None
+
+
 def refresh_substitution_matrix(
     conn: sqlite3.Connection,
     run_id: str,
@@ -278,16 +311,21 @@ def refresh_substitution_matrix(
                 status = "game-missing" if chosen["row"]["integrity"] == "game-missing" else "covered"
                 strategy = "site-image"
             elif rendered:
-                # The definition has no exact same-site output, but it does
-                # have a complete set of valid rendered states. Downstream can
-                # generate a definition-level dispatch instead of incorrectly
-                # borrowing one sibling image for this usage.
-                chosen = rendered[0]
-                output_path = chosen["row"]["output_path"]
-                state_id = chosen["row"]["state_id"]
-                status = "definition-dispatch"
-                strategy = "definition-dispatch"
-                reason = "no exact same-site output; use the definition's complete state dispatch"
+                # Never borrow one sibling output. A definition dispatch is
+                # eligible only when every discovered state has a valid output
+                # and participates in one exact, attribute-free dimension map.
+                dispatch_ineligibility = _dispatch_ineligibility(state_rows)
+                if dispatch_ineligibility:
+                    status = "blocked-output"
+                    strategy = "blocked-output"
+                    reason = dispatch_ineligibility
+                else:
+                    chosen = rendered[0]
+                    output_path = chosen["row"]["output_path"]
+                    state_id = chosen["row"]["state_id"]
+                    status = "definition-dispatch"
+                    strategy = "definition-dispatch"
+                    reason = "no exact same-site output; use the definition's complete state dispatch"
             else:
                 direct = _direct_asset_result(usage, game_folder)
                 if direct is not None:

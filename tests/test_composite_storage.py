@@ -536,15 +536,24 @@ def test_valid_definition_without_same_site_output_uses_definition_dispatch(tmp_
     conn = _new_db(tmp_path)
     records = _sample_records()
     records[1]["states"] = records[1]["states"][:1]
+    records[1]["states"][0]["attrs"] = []
+    records[1]["states"][0]["symbolic_overrides"] = {"outfit": "1"}
     records = [record for record in records if record["type"] != "error"]
     # Move the usage away from the state's exact show site.
     records[2]["line"] = 999
     records[2]["source_file"] = "game/other.rpy"
     records[2]["label"] = "other"
+    records[2]["name"] = "ha"
+    records[2]["attributes"] = []
+    records[2]["cumulative_attrs"] = []
     shard = _write_shard(tmp_path / "dispatch.ndjson", records)
     assert ingest_shard(conn, "run", shard).complete
+    manifest = _manifest_for_valid_sample()
+    manifest_state = manifest["composites"][0]["states"][0]["state"]
+    manifest_state["attrs"] = []
+    manifest_state["symbolic_overrides"] = {"outfit": "1"}
     manifest_path = tmp_path / "composites.json"
-    manifest_path.write_text(json.dumps(_manifest_for_valid_sample()), encoding="utf-8")
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
     ingest_composites_manifest(conn, "run", manifest_path)
 
     result = refresh_substitution_matrix(conn, "run")
@@ -554,6 +563,32 @@ def test_valid_definition_without_same_site_output_uses_definition_dispatch(tmp_
     assert row["strategy"] == "definition-dispatch"
     assert row["output_path"] == "out/ha__hb1.webp"
     assert row["reason"]["dispatch_state_ids"]
+
+    finalized = finalize_run(conn, "run", require_apply_ready=True)
+    assert finalized.lifecycle == "complete"
+    assert finalized.apply_ready is True
+
+
+def test_attribute_states_cannot_use_variable_only_definition_dispatch(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records = [record for record in records if record["type"] != "error"]
+    records[2]["line"] = 999
+    records[2]["source_file"] = "game/other.rpy"
+    records[2]["label"] = "other"
+    shard = _write_shard(tmp_path / "attribute_dispatch.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(_manifest_for_valid_sample()), encoding="utf-8")
+    ingest_composites_manifest(conn, "run", manifest_path)
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 1
+    assert row["status"] == "blocked-output"
+    assert row["output_path"] is None
+    assert "attribute-aware dispatcher" in row["reason"]["reason"]
 
 
 def test_direct_file_usage_resolves_without_registry_definition(tmp_path: Path) -> None:
