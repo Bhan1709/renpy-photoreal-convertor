@@ -6,6 +6,14 @@ from pathlib import Path
 
 from converter.composite.apply.matrix import load_application_matrix
 from converter.composite.apply.model import SubstitutionRecord
+from converter.composite.apply.renpy_emit import (
+    emit_direct_site,
+    emit_image_definition,
+    emit_site_statement,
+    image_name,
+    output_relpath,
+)
+from converter.composite.apply.rewrite import rewrite_file, rewrite_source
 from converter.composite.apply.verify import (
     missing_outputs,
     records_for_definition,
@@ -149,3 +157,91 @@ def test_application_matrix_is_not_ready_when_outputs_are_missing(tmp_path: Path
     output.write_bytes(b"fake")
     assert missing_outputs(matrix, root=tmp_path) == ()
     assert records_for_definition(matrix, matrix.records[0].definition_id)[0].state_id is not None
+
+
+def test_direct_emitter_preserves_placement_transition_and_image_identity(tmp_path: Path) -> None:
+    record = _record(
+        layer="master",
+        zorder=4.0,
+        behind=("bgLake", "bgHome"),
+        at_list=("slowdissolve",),
+        transition_expr="fade",
+        output_path="D:/game/composites/Sam/gh.webp",
+    )
+    assert image_name(record).startswith("ce_")
+    assert output_relpath(record) == "composites/Sam/gh.webp"
+    assert emit_image_definition(record) == (
+        f'image {image_name(record)} = "composites/Sam/gh.webp"'
+    )
+    assert emit_site_statement(record) == (
+        f"show {image_name(record)} onlayer master zorder 4.0 "
+        "behind bgLake, bgHome at slowdissolve with fade"
+    )
+    assert emit_direct_site(record).startswith("image ce_")
+
+
+def test_direct_rewrite_is_idempotent_and_preserves_other_statements(tmp_path: Path) -> None:
+    source = (
+        "label start:\n"
+        "    show ha hb1\n"
+        "    show ha other\n"
+        "    call screen interactUI\n"
+    )
+    record = _record(source_file="game/a.rpy", source_line=2)
+    result = rewrite_source(source, [record])
+    assert len(result.edits) == 1
+    assert result.blocked == ()
+    assert result.source.count("show ce_") == 1
+    assert "show ha other" in result.source
+    assert "call screen interactUI" in result.source
+    assert result.source_hash_before != result.source_hash_after
+
+    second = rewrite_source(result.source, [record])
+    assert second.edits == ()
+    assert second.source.count("show ce_") == 1
+
+
+def test_rewrite_file_is_atomic_and_keeps_backup(tmp_path: Path) -> None:
+    path = tmp_path / "a.rpy"
+    original = "label start:\n    show ha hb1\n"
+    path.write_text(original, encoding="utf-8")
+    result = rewrite_file(path, [_record(source_file="a.rpy", source_line=2)], write=True)
+    assert path.read_text(encoding="utf-8") == result.source
+    assert path.with_name("a.rpy.bak").read_text(encoding="utf-8") == original
+    assert not path.with_name("a.rpy.tmp").exists()
+
+
+def test_v1_database_is_migrated_with_usage_output_links(tmp_path: Path) -> None:
+    conn = __import__("sqlite3").connect(":memory:")
+    conn.executescript(
+        """
+        CREATE TABLE definition_usages (
+            usage_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            definition_id TEXT,
+            site_id TEXT NOT NULL,
+            raw_name TEXT,
+            attributes_json TEXT NOT NULL DEFAULT '[]',
+            cumulative_attrs_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL,
+            strategy TEXT,
+            reason_json TEXT NOT NULL DEFAULT '{}'
+        );
+        PRAGMA user_version = 1;
+        """
+    )
+    from converter.composite.storage import initialize_schema
+
+    initialize_schema(conn)
+    columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(definition_usages)").fetchall()
+    }
+    assert "state_id" in columns
+    assert "output_path" in columns
+    assert "layer" in columns
+    assert "zorder" in columns
+    assert "behind_json" in columns
+    assert "at_list_json" in columns
+    assert "dynamic_expression" in columns
+    assert "transition_expr" in columns
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3

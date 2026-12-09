@@ -465,8 +465,9 @@ def _upsert_usage(
         """
         INSERT INTO definition_usages(
             usage_id, run_id, definition_id, site_id, raw_name,
+            layer, zorder, behind_json, at_list_json, dynamic_expression, transition_expr,
             attributes_json, cumulative_attrs_json, status, reason_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(usage_id) DO NOTHING
         """,
         (
@@ -475,6 +476,12 @@ def _upsert_usage(
             definition_id,
             site.site_id,
             raw_name,
+            usage.get("layer"),
+            usage.get("zorder"),
+            canonical_json(usage.get("behind") or []),
+            canonical_json(usage.get("at_list") or []),
+            usage.get("expression"),
+            usage.get("transition") or usage.get("with_expr") or usage.get("with"),
             canonical_json(usage.get("attributes") or []),
             canonical_json(usage.get("cumulative_attrs") or []),
             status,

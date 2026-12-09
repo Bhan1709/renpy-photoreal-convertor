@@ -40,6 +40,12 @@ class SubstitutionRecord:
     status: SubstitutionStatus
     strategy: str
     output_path: str | None
+    layer: str | None = None
+    zorder: float | None = None
+    behind: tuple[str, ...] = ()
+    at_list: tuple[str, ...] = ()
+    dynamic_expression: str | None = None
+    transition_expr: str | None = None
     reason: dict[str, Any] = field(default_factory=dict)
 
     @staticmethod
@@ -58,6 +64,12 @@ class SubstitutionRecord:
             status=payload["status"],
             strategy=str(payload["strategy"]),
             output_path=payload.get("output_path"),
+            layer=payload.get("layer"),
+            zorder=payload.get("zorder"),
+            behind=tuple(str(value) for value in payload.get("behind") or ()),
+            at_list=tuple(str(value) for value in payload.get("at_list") or ()),
+            dynamic_expression=payload.get("dynamic_expression"),
+            transition_expr=payload.get("transition_expr"),
             reason=payload.get("reason") or {},
         )
 

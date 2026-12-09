@@ -97,15 +97,26 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         conn.executescript(SCHEMA_SQL)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
-    elif version == 1 and SCHEMA_VERSION >= 2:
+        return
+    if version < 2:
         # v2 adds exact usage -> state/output links used by the public
         # substitution matrix. Existing rows remain pending until refreshed.
         conn.execute("ALTER TABLE definition_usages ADD COLUMN state_id TEXT REFERENCES states(state_id)")
         conn.execute("ALTER TABLE definition_usages ADD COLUMN output_path TEXT")
         conn.execute("PRAGMA user_version = 2")
         conn.commit()
-    elif version < SCHEMA_VERSION:
-        raise RuntimeError(f"No migration available from schema {version} to {SCHEMA_VERSION}")
+        version = 2
+    if version < 3:
+        # v3 preserves Ren'Py placement and dynamic-expression metadata needed
+        # by statement-specific emitters.
+        conn.execute("ALTER TABLE definition_usages ADD COLUMN layer TEXT")
+        conn.execute("ALTER TABLE definition_usages ADD COLUMN zorder REAL")
+        conn.execute("ALTER TABLE definition_usages ADD COLUMN behind_json TEXT NOT NULL DEFAULT '[]'")
+        conn.execute("ALTER TABLE definition_usages ADD COLUMN at_list_json TEXT NOT NULL DEFAULT '[]'")
+        conn.execute("ALTER TABLE definition_usages ADD COLUMN dynamic_expression TEXT")
+        conn.execute("ALTER TABLE definition_usages ADD COLUMN transition_expr TEXT")
+        conn.execute("PRAGMA user_version = 3")
+        conn.commit()
 
 
 @contextmanager
