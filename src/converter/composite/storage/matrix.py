@@ -1,0 +1,389 @@
+"""Build and query the public SQLite substitution matrix.
+
+A rendered sibling never proves coverage: when a site's own state is invalid,
+only a valid rendered state with matching source-site evidence can cover it.
+This is the storage equivalent of the regression checks in integrity.py.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from dataclasses import dataclass
+from typing import Any
+
+from ..gui_filter import is_gui_asset
+from ..renderer import _is_image_file, resolve_component_path
+from .db import canonical_json, transaction
+from .manifest import validate_run_integrity
+
+_ACCEPTED_USAGE_STATUSES = frozenset(
+    {
+        "covered",
+        "definition-dispatch",
+        "direct-file",
+        "game-missing",
+        "nested-parent",
+        "non-visual-noop",
+        "gui-filtered",
+    }
+)
+
+
+@dataclass(frozen=True)
+class SubstitutionResult:
+    apply_ready: bool
+    covered_usages: int
+    blocked_usages: int
+    gui_filtered_usages: int
+    non_visual_usages: int
+
+
+def _normal_source(source: Any) -> str:
+    text = str(source or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return re.sub(r"\.rpymc$|\.rpyc$|\.rpy$", "", text)
+
+
+def _state_sites(metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    sites: list[dict[str, Any]] = []
+    for site in metadata.get("produced_by") or ():
+        if not isinstance(site, dict):
+            continue
+        row = {
+            key: site.get(key)
+            for key in ("file", "line", "label")
+            if site.get(key) is not None
+        }
+        if row and row not in sites:
+            sites.append(row)
+    if not sites and (metadata.get("file") is not None or metadata.get("line") is not None):
+        sites.append(
+            {
+                key: metadata.get(key)
+                for key in ("file", "line", "label")
+                if metadata.get(key) is not None
+            }
+        )
+    return sites
+
+
+def _is_nonvisual_usage(usage: sqlite3.Row, definition: dict[str, Any]) -> bool:
+    """Hide/show-layer, native text, and attribute-free Say need no composite.
+
+    Say-with-attributes is a visual mutation like `show`; plain dialogue is
+    not, even when its speaker has an image tag.
+    """
+    definition_row = definition.get("row")
+    if definition_row is not None and definition_row["kind"] == "displayable" and definition_row["name"] in ("text", "vtext"):
+        return True
+    if usage["statement"] in ("hide", "show_layer"):
+        return True
+    if usage["statement"] == "say":
+        try:
+            return not bool(json.loads(usage["attributes_json"] or "[]"))
+        except json.JSONDecodeError:
+            return True
+    return False
+
+
+def _direct_asset_result(
+    usage: sqlite3.Row,
+    game_folder: Any,
+) -> tuple[str, str, str | None, str | None] | None:
+    """Resolve a direct image filename usage without a registry definition."""
+    raw = str(usage["raw_name"] or "").strip().strip("\"'")
+    if not raw or not _is_image_file(raw):
+        return None
+    if is_gui_asset(raw):
+        return "gui-filtered", "gui-filtered", None, "gui asset filtered by policy"
+    if game_folder is None:
+        return None
+    resolved = resolve_component_path(raw, game_folder)
+    if resolved is None:
+        return "blocked-asset", "blocked-asset", None, f"direct asset not found: {raw}"
+    return "direct-file", "site-image", str(resolved), None
+
+
+def _matches_usage(metadata: dict[str, Any], usage: sqlite3.Row) -> bool:
+    for site in _state_sites(metadata):
+        try:
+            same_line = int(site.get("line") or -1) == int(usage["source_line"])
+        except (TypeError, ValueError):
+            same_line = False
+        if not same_line:
+            continue
+        usage_label = str(usage["label"] or "").lower()
+        site_label = str(site.get("label") or "").lower()
+        if usage_label and site_label:
+            if usage_label == site_label:
+                return True
+        elif _normal_source(usage["source_file"]) == _normal_source(site.get("file")):
+            return True
+    return False
+
+
+def _load_definitions(conn: sqlite3.Connection, run_id: str) -> dict[str, dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM definitions WHERE run_id = ?", (run_id,)
+    ).fetchall()
+    definitions: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        try:
+            metadata = json.loads(row["metadata_json"] or "{}")
+        except json.JSONDecodeError:
+            metadata = {}
+        definitions[str(row["definition_id"])] = {"row": row, "metadata": metadata, "states": []}
+    return definitions
+
+
+def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[str, Any]]]:
+    by_definition: dict[str, list[dict[str, Any]]] = {}
+    rows = conn.execute(
+        """
+        SELECT s.* FROM states s JOIN definitions d ON d.definition_id = s.definition_id
+        WHERE d.run_id = ? ORDER BY s.definition_id, s.state_key
+        """,
+        (run_id,),
+    ).fetchall()
+    for row in rows:
+        try:
+            metadata = json.loads(row["metadata_json"] or "{}")
+        except json.JSONDecodeError:
+            metadata = {}
+        by_definition.setdefault(str(row["definition_id"]), []).append(
+            {"row": row, "metadata": metadata}
+        )
+    return by_definition
+
+
+def refresh_substitution_matrix(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    game_folder: Any = None,
+) -> SubstitutionResult:
+    """Refresh every usage mapping and return the apply-readiness census.
+
+    ``game_folder`` enables direct file-backed usages. It is optional so host
+    tests and normalized shards can remain independent of a staged game tree.
+    """
+    validate_run_integrity(conn, run_id)
+    definitions = _load_definitions(conn, run_id)
+    states = _load_states(conn, run_id)
+    for definition_id, definition in definitions.items():
+        definition["states"] = states.get(definition_id, [])
+    usages = conn.execute(
+        """
+        SELECT u.*, s.source_file, s.source_line, s.label, s.statement
+        FROM definition_usages u JOIN sites s ON s.site_id = u.site_id
+        WHERE u.run_id = ? ORDER BY s.source_file, s.source_line, u.usage_id
+        """,
+        (run_id,),
+    ).fetchall()
+    covered = blocked = gui_filtered = non_visual = 0
+    with transaction(conn):
+        for usage in usages:
+            definition_id = usage["definition_id"]
+            definition = definitions.get(definition_id) or {"metadata": {}, "states": []}
+            metadata = definition["metadata"]
+            state_rows = definition["states"]
+            invalid_matches = [
+                state
+                for state in state_rows
+                if state["row"]["integrity"] in ("invalid-incomplete", "invalid-unreachable")
+                and _matches_usage(state["metadata"], usage)
+            ]
+            rendered = [
+                state
+                for state in state_rows
+                if state["row"]["status"] in ("rendered", "cached")
+                and state["row"]["output_path"]
+                and state["row"]["integrity"] in ("valid", "game-missing")
+            ]
+            same_site_rendered = [
+                state for state in rendered if _matches_usage(state["metadata"], usage)
+            ]
+            unknown_matches = [
+                state
+                for state in state_rows
+                if state["row"]["integrity"] == "unknown"
+                and _matches_usage(state["metadata"], usage)
+            ]
+            standalone = (metadata.get("standalone") or {})
+            animation = metadata.get("animation") or {}
+            output_path = None
+            state_id = None
+            reason: str | None = None
+            if metadata.get("gui_filtered"):
+                status = "gui-filtered"
+                strategy = "gui-filtered"
+                gui_filtered += 1
+            elif _is_nonvisual_usage(usage, definition):
+                status = "non-visual-noop"
+                strategy = "non-visual-noop"
+                non_visual += 1
+            elif animation and not animation.get("full_animation_exported", False):
+                status = "blocked-output"
+                strategy = "blocked-output"
+                reason = "representative static frame is not the complete animation"
+            elif standalone.get("standalone") is False:
+                status = "blocked-output"
+                strategy = "nested-parent"
+                reason = str(standalone.get("reason") or "nested part has no eligible parent output")
+                if standalone.get("status") == "part-only" and standalone.get(
+                    "parent_inclusion_verified"
+                ):
+                    parents = [
+                        by_name["row"]["name"]
+                        for by_name in definitions.values()
+                        if by_name["row"]["name"] in (metadata.get("part_of") or ())
+                    ]
+                    if parents:
+                        # A parent was verified by structural inclusion. Its own
+                        # first valid output is a valid alias target, never a
+                        # different site's character state.
+                        for parent in parents:
+                            parent_rendered = [
+                                state
+                                for state in parent["states"]
+                                if state["row"]["status"] in ("rendered", "cached")
+                                and state["row"]["output_path"]
+                            ]
+                            if parent_rendered:
+                                status = "nested-parent"
+                                output_path = parent_rendered[0]["row"]["output_path"]
+                                state_id = parent_rendered[0]["row"]["state_id"]
+                                reason = None
+                                break
+            elif invalid_matches:
+                if same_site_rendered:
+                    chosen = same_site_rendered[0]
+                    output_path = chosen["row"]["output_path"]
+                    state_id = chosen["row"]["state_id"]
+                    status = "covered"
+                    strategy = "site-image"
+                else:
+                    status = "blocked-state"
+                    strategy = "blocked-state"
+                    reason = "site has suppressed invalid state(s) and no valid same-site output"
+            elif unknown_matches:
+                status = "blocked-integrity"
+                strategy = "blocked-integrity"
+                reason = "state has not passed the integrity validator"
+            elif same_site_rendered:
+                chosen = same_site_rendered[0]
+                output_path = chosen["row"]["output_path"]
+                state_id = chosen["row"]["state_id"]
+                status = "game-missing" if chosen["row"]["integrity"] == "game-missing" else "covered"
+                strategy = "site-image"
+            elif rendered:
+                # The definition has no exact same-site output, but it does
+                # have a complete set of valid rendered states. Downstream can
+                # generate a definition-level dispatch instead of incorrectly
+                # borrowing one sibling image for this usage.
+                chosen = rendered[0]
+                output_path = chosen["row"]["output_path"]
+                state_id = chosen["row"]["state_id"]
+                status = "definition-dispatch"
+                strategy = "definition-dispatch"
+                reason = "no exact same-site output; use the definition's complete state dispatch"
+            else:
+                direct = _direct_asset_result(usage, game_folder)
+                if direct is not None:
+                    status, strategy, output_path, reason = direct
+                else:
+                    status = "blocked-output"
+                    strategy = "blocked-output"
+                    reason = "no rendered eligible output"
+            if status in _ACCEPTED_USAGE_STATUSES and status not in (
+                "gui-filtered",
+                "non-visual-noop",
+            ):
+                covered += 1
+            elif status not in ("gui-filtered", "non-visual-noop"):
+                blocked += 1
+            evidence = {
+                "reason": reason,
+                "invalid_state_ids": [state["row"]["state_id"] for state in invalid_matches],
+                "integrity_verdicts": sorted(
+                    {
+                        str(state["row"]["integrity"])
+                        for state in invalid_matches
+                    }
+                ),
+                "same_site_state_ids": [state["row"]["state_id"] for state in same_site_rendered],
+                "dispatch_state_ids": (
+                    [state["row"]["state_id"] for state in rendered]
+                    if status == "definition-dispatch"
+                    else []
+                ),
+            }
+            conn.execute(
+                """
+                UPDATE definition_usages
+                SET state_id = ?, output_path = ?, status = ?, strategy = ?, reason_json = ?
+                WHERE usage_id = ?
+                """,
+                (state_id, output_path, status, strategy, canonical_json(evidence), usage["usage_id"]),
+            )
+
+        lifecycle = conn.execute("SELECT lifecycle FROM runs WHERE run_id = ?", (run_id,)).fetchone()[0]
+        report = {
+            "apply_ready": blocked == 0 and lifecycle == "complete" and covered > 0,
+            "covered_usages": covered,
+            "blocked_usages": blocked,
+            "gui_filtered_usages": gui_filtered,
+            "non_visual_usages": non_visual,
+            "substitution_status": "ready" if blocked == 0 and covered > 0 else "partial",
+        }
+        run = conn.execute("SELECT metrics_json FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+        try:
+            metrics = json.loads(run["metrics_json"] or "{}")
+        except json.JSONDecodeError:
+            metrics = {}
+        metrics["substitution"] = report
+        conn.execute(
+            "UPDATE runs SET apply_ready = ?, metrics_json = ? WHERE run_id = ?",
+            (int(report["apply_ready"]), canonical_json(metrics), run_id),
+        )
+    return SubstitutionResult(
+        apply_ready=bool(report["apply_ready"]),
+        covered_usages=covered,
+        blocked_usages=blocked,
+        gui_filtered_usages=gui_filtered,
+        non_visual_usages=non_visual,
+    )
+
+
+def substitution_matrix(conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
+    """Return the public usage matrix with source and output evidence."""
+    rows = conn.execute(
+        """
+        SELECT u.*, s.source_file, s.source_line, s.label, s.statement
+        FROM definition_usages u JOIN sites s ON s.site_id = u.site_id
+        WHERE u.run_id = ?
+        ORDER BY s.source_file, s.source_line, u.usage_id
+        """,
+        (run_id,),
+    ).fetchall()
+    return [
+        {
+            "usage_id": row["usage_id"],
+            "definition_id": row["definition_id"],
+            "state_id": row["state_id"],
+            "source_file": row["source_file"],
+            "source_line": row["source_line"],
+            "label": row["label"],
+            "statement": row["statement"],
+            "raw_name": row["raw_name"],
+            "attributes": json.loads(row["attributes_json"] or "[]"),
+            "cumulative_attrs": json.loads(row["cumulative_attrs_json"] or "[]"),
+            "status": row["status"],
+            "strategy": row["strategy"],
+            "output_path": row["output_path"],
+            "reason": json.loads(row["reason_json"] or "{}"),
+            "apply_ready": row["status"] in _ACCEPTED_USAGE_STATUSES,
+        }
+        for row in rows
+    ]

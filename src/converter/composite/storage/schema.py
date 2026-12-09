@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 SCHEMA_SQL = r"""
 CREATE TABLE IF NOT EXISTS runs (
@@ -113,6 +113,8 @@ CREATE TABLE IF NOT EXISTS definition_usages (
     definition_id TEXT REFERENCES definitions(definition_id),
     site_id TEXT NOT NULL REFERENCES sites(site_id),
     raw_name TEXT,
+    state_id TEXT REFERENCES states(state_id),
+    output_path TEXT,
     attributes_json TEXT NOT NULL DEFAULT '[]',
     cumulative_attrs_json TEXT NOT NULL DEFAULT '[]',
     status TEXT NOT NULL,

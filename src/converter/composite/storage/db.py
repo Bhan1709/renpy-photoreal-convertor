@@ -97,13 +97,36 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         conn.executescript(SCHEMA_SQL)
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
+    elif version == 1 and SCHEMA_VERSION >= 2:
+        # v2 adds exact usage -> state/output links used by the public
+        # substitution matrix. Existing rows remain pending until refreshed.
+        conn.execute("ALTER TABLE definition_usages ADD COLUMN state_id TEXT REFERENCES states(state_id)")
+        conn.execute("ALTER TABLE definition_usages ADD COLUMN output_path TEXT")
+        conn.execute("PRAGMA user_version = 2")
+        conn.commit()
     elif version < SCHEMA_VERSION:
         raise RuntimeError(f"No migration available from schema {version} to {SCHEMA_VERSION}")
 
 
 @contextmanager
 def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
-    """Commit an ingestion batch atomically or roll it back unchanged."""
+    """Commit an ingestion batch atomically or roll it back unchanged.
+
+    Nested callers use a savepoint so matrix refreshes can share one outer
+    transaction without implicit BEGIN failures.
+    """
+    if conn.in_transaction:
+        savepoint = "composite_" + uuid.uuid4().hex
+        conn.execute(f"SAVEPOINT {savepoint}")
+        try:
+            yield conn
+        except BaseException:
+            conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+            raise
+        else:
+            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        return
     try:
         conn.execute("BEGIN")
         yield conn

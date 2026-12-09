@@ -391,6 +391,25 @@ def _upsert_character(conn: sqlite3.Connection, run_id: str, record: dict[str, A
             canonical_json(record),
         ),
     )
+    aliases = record.get("aliases") or ()
+    speaker_variables = record.get("speaker_variables") or ()
+    # Lazy import avoids storage.__init__ <-> associate.__init__ cycles.
+    from ..associate.characters import CharacterInput, register_character
+
+    register_character(
+        conn,
+        run_id,
+        CharacterInput(
+            variable=variable,
+            display_name=display_name,
+            image_tag=record.get("image_tag"),
+            aliases=tuple(str(alias) for alias in aliases),
+            speaker_variables=tuple(str(alias) for alias in speaker_variables),
+            source_file=record.get("source_file"),
+            source_line=record.get("line"),
+            metadata=record,
+        ),
+    )
     return character_id
 
 

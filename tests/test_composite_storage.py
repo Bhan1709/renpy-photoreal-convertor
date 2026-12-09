@@ -15,7 +15,10 @@ from converter.composite.storage import (
     create_run,
     database_checks,
     finalize_run,
+    ingest_composites_manifest,
     ingest_shard,
+    refresh_substitution_matrix,
+    substitution_matrix,
     transaction,
     write_run_export,
 )
@@ -334,6 +337,293 @@ def test_debug_export_is_atomic_and_marks_itself_non_authoritative(tmp_path: Pat
     ]
     assert export_path.read_text(encoding="utf-8").startswith("{\n  \"authoritative\"")
     assert not (tmp_path / "exports" / "run.json.tmp").exists()
+
+
+def _manifest_for_valid_sample() -> dict:
+    return {
+        "schema": 2,
+        "composites": [
+            {
+                "name": "ha",
+                "tag": "ha",
+                "kind": "layeredimage",
+                "metadata": {"renderable": True},
+                "states": [
+                    {
+                        "suffix": "__hb1",
+                        "state": {
+                            "coverage": "runtime-resolved",
+                            "attrs": ["hb1"],
+                            "state_tag": "hb1",
+                            "produced_by": [
+                                {"file": "game/a.rpyc", "line": 10, "label": "start"}
+                            ],
+                        },
+                        "status": "rendered",
+                        "output_path": "out/ha__hb1.webp",
+                    }
+                ],
+            }
+        ],
+    }
+
+
+def test_manifest_ingest_and_same_site_substitution(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    # Only the valid state and no worker errors/frontier are needed here.
+    records[1]["states"] = records[1]["states"][:1]
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "valid.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(_manifest_for_valid_sample()), encoding="utf-8")
+
+    stats = ingest_composites_manifest(conn, "run", manifest_path)
+    assert stats.states_matched == 1
+    assert stats.outputs_updated == 1
+    result = refresh_substitution_matrix(conn, "run")
+    assert result.blocked_usages == 0
+    assert result.apply_ready is False  # run lifecycle is still running
+
+    finalized = finalize_run(conn, "run", require_apply_ready=True)
+    assert finalized.lifecycle == "complete"
+    assert finalized.apply_ready is True
+    rows = substitution_matrix(conn, "run")
+    assert len(rows) == 1
+    assert rows[0]["status"] == "covered"
+    assert rows[0]["output_path"] == "out/ha__hb1.webp"
+    assert rows[0]["apply_ready"] is True
+    assert rows[0]["cumulative_attrs"] == ["hb1", "he1"]
+
+
+def test_rendered_invalid_manifest_state_is_suppressed(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = [
+        {
+            "state_tag": "bad",
+            "coverage": "runtime-resolved",
+            "symbolic_overrides": {"ghXS1Body": "1", "ghXS1Head": "0"},
+            "components": [{"source": "xxx/glory/sam/body.png", "kind": "file"}],
+        }
+    ]
+    records[1]["name"] = records[1]["tag"] = "ghXS1"
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "invalid.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    manifest = _manifest_for_valid_sample()
+    record = manifest["composites"][0]
+    record["name"] = record["tag"] = "ghXS1"
+    record["states"][0]["state"]["state_tag"] = "bad"
+    record["states"][0]["state"]["attrs"] = []
+    record["states"][0]["state"]["symbolic_overrides"] = {
+        "ghXS1Body": "1",
+        "ghXS1Head": "0",
+    }
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    ingest_composites_manifest(conn, "run", manifest_path)
+    state = conn.execute("SELECT * FROM states").fetchone()
+    assert state["status"] == "suppressed-incomplete"
+    assert state["output_path"] is None
+
+
+def test_invalid_site_cannot_borrow_another_sites_output(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = [
+        {
+            "state_tag": "bad",
+            "coverage": "runtime-resolved",
+            "symbolic_overrides": {"ghXS1Body": "1", "ghXS1Head": "0"},
+            "components": [{"source": "xxx/glory/sam/body.png", "kind": "file"}],
+            "produced_by": [{"file": "game/script.rpyc", "line": 11961, "label": "journalPhotoView"}],
+        },
+        {
+            "state_tag": "good",
+            "coverage": "runtime-resolved",
+            "symbolic_overrides": {"ghXS1Body": "1", "ghXS1Head": "1"},
+            "components": [
+                {"source": "xxx/glory/sam/body.png", "kind": "file"},
+                {"source": "xxx/glory/sam/head1.png", "kind": "file"},
+            ],
+            "produced_by": [{"file": "game/replay.rpyc", "line": 6255, "label": "ghSamReplay"}],
+        },
+    ]
+    records[1]["name"] = records[1]["tag"] = "ghXS1"
+    records[2]["tag"] = "ghXS1"
+    records[2]["name"] = "ghXS1"
+    records[2]["source_file"] = "game/script.rpy"
+    records[2]["line"] = 11961
+    records[2]["label"] = "journalPhotoView"
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "matrix.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    manifest = _manifest_for_valid_sample()
+    record = manifest["composites"][0]
+    record["name"] = record["tag"] = "ghXS1"
+    record["states"][0]["state"]["state_tag"] = "good"
+    record["states"][0]["state"]["attrs"] = []
+    record["states"][0]["state"]["produced_by"] = [
+        {"file": "game/replay.rpyc", "line": 6255, "label": "ghSamReplay"}
+    ]
+    record["states"][0]["state"]["symbolic_overrides"] = {
+        "ghXS1Body": "1",
+        "ghXS1Head": "1",
+    }
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    ingest_composites_manifest(conn, "run", manifest_path)
+
+    result = refresh_substitution_matrix(conn, "run")
+    assert result.blocked_usages == 1
+    row = substitution_matrix(conn, "run")[0]
+    assert row["status"] == "blocked-state"
+    assert row["output_path"] is None
+
+    # A valid state from the SAME site now covers it, but only that state may be used.
+    # state_tag is part of metadata_json, not a SQL column.
+    rows = conn.execute("SELECT state_id, metadata_json FROM states").fetchall()
+    good_id = next(
+        row["state_id"]
+        for row in rows
+        if json.loads(row["metadata_json"])["state_tag"] == "good"
+    )
+    conn.execute(
+        "UPDATE states SET metadata_json = json_replace(metadata_json, '$.produced_by', json(?)) WHERE state_id = ?",
+        (json.dumps([{"file": "game/script.rpyc", "line": 11961, "label": "journalPhotoView"}]), good_id),
+    )
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "covered"
+    assert row["state_id"] == good_id
+
+
+def test_manifest_creates_host_planned_base_state(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = []
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "base.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    manifest = _manifest_for_valid_sample()
+    record = manifest["composites"][0]
+    record["states"][0]["state"]["coverage"] = "registry-default"
+    record["states"][0]["state"]["state_tag"] = None
+    record["states"][0]["state"]["attrs"] = []
+    record["states"][0]["state"]["produced_by"] = []
+    record["components"] = [
+        {"source": "a/body.png", "kind": "file", "zorder": 0},
+        {"source": "a/head1.png", "kind": "file", "zorder": 1},
+    ]
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    stats = ingest_composites_manifest(conn, "run", manifest_path)
+    assert stats.states_created == 1
+    assert stats.outputs_updated == 1
+    state = conn.execute("SELECT * FROM states").fetchone()
+    assert state["status"] == "rendered"
+    assert json.loads(state["components_json"])[0]["source"] == "a/body.png"
+    assert conn.execute("SELECT COUNT(*) FROM state_sources").fetchone()[0] == 2
+
+
+def test_valid_definition_without_same_site_output_uses_definition_dispatch(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records = [record for record in records if record["type"] != "error"]
+    # Move the usage away from the state's exact show site.
+    records[2]["line"] = 999
+    records[2]["source_file"] = "game/other.rpy"
+    records[2]["label"] = "other"
+    shard = _write_shard(tmp_path / "dispatch.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(_manifest_for_valid_sample()), encoding="utf-8")
+    ingest_composites_manifest(conn, "run", manifest_path)
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "definition-dispatch"
+    assert row["strategy"] == "definition-dispatch"
+    assert row["output_path"] == "out/ha__hb1.webp"
+    assert row["reason"]["dispatch_state_ids"]
+
+
+def test_direct_file_usage_resolves_without_registry_definition(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records = [record for record in records if record["type"] != "error"]
+    records[2]["name"] = '"a.png"'
+    records[2]["tag"] = ""
+    shard = _write_shard(tmp_path / "direct.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    game = tmp_path / "game"
+    game.mkdir()
+    (game / "a.png").write_bytes(b"fake")
+
+    result = refresh_substitution_matrix(conn, "run", game_folder=game)
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "direct-file"
+    assert row["output_path"].endswith("a.png")
+
+
+def test_attribute_free_say_is_nonvisual_not_a_missing_output(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "say.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(_manifest_for_valid_sample()), encoding="utf-8")
+    ingest_composites_manifest(conn, "run", manifest_path)
+    conn.execute("UPDATE sites SET statement = 'say'")
+    conn.execute("UPDATE definition_usages SET attributes_json = '[]'")
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert result.non_visual_usages == 1
+    assert row["status"] == "non-visual-noop"
+
+
+def test_v1_database_is_migrated_with_usage_output_links(tmp_path: Path) -> None:
+    conn = sqlite3.connect(":memory:")
+    conn.executescript(
+        """
+        CREATE TABLE definition_usages (
+            usage_id TEXT PRIMARY KEY,
+            run_id TEXT NOT NULL,
+            definition_id TEXT,
+            site_id TEXT NOT NULL,
+            raw_name TEXT,
+            attributes_json TEXT NOT NULL DEFAULT '[]',
+            cumulative_attrs_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL,
+            strategy TEXT,
+            reason_json TEXT NOT NULL DEFAULT '{}'
+        );
+        PRAGMA user_version = 1;
+        """
+    )
+    from converter.composite.storage import initialize_schema
+
+    initialize_schema(conn)
+    columns = {
+        row[1] for row in conn.execute("PRAGMA table_info(definition_usages)").fetchall()
+    }
+    assert "state_id" in columns
+    assert "output_path" in columns
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
 
 
 def test_storage_cli_ingests_exports_and_finalizes(tmp_path: Path) -> None:

@@ -17,6 +17,12 @@ from .db import (
 )
 from .export import export_run, write_run_export
 from .ingest import IngestStats, ingest_shard
+from .manifest import (
+    ManifestIngestStats,
+    ingest_composites_manifest,
+    validate_run_integrity,
+)
+from .matrix import SubstitutionResult, refresh_substitution_matrix, substitution_matrix
 from .schema import SCHEMA_VERSION
 
 __all__ = [
@@ -24,16 +30,22 @@ __all__ = [
     "DatabaseCheck",
     "FinalizeResult",
     "IngestStats",
+    "ManifestIngestStats",
     "RunInfo",
+    "SubstitutionResult",
     "canonical_json",
     "connect",
     "create_run",
     "database_checks",
     "export_run",
     "finalize_run",
+    "ingest_composites_manifest",
     "ingest_shard",
     "initialize_schema",
+    "refresh_substitution_matrix",
     "stable_hash",
+    "substitution_matrix",
     "transaction",
+    "validate_run_integrity",
     "write_run_export",
 ]

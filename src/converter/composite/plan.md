@@ -14,7 +14,9 @@ Implemented so far (validated by host tests, not a full pipeline run):
 - Exact hook content hash in the introspection cache key (cache version 2).
 - SQLite foundation: versioned schema, run lifecycle, stable definition/state keys, narrator seed, resumable batched NDJSON ingestion, invalid-state/part-only constraints, finalization blockers, atomic debug export, and a host-only ingest/export CLI.
 - `mise run test-integration` and `mise run check` tasks.
-- Behavioral tests: **264 host tests passed, 3 opt-in engine tests skipped**; plus the real vertical-slice engine test passed in **68.1 s**. `ruff check` and `mypy src/` clean.
+- Behavioral tests: **270 host tests passed, 3 opt-in engine tests skipped**; plus the real vertical-slice engine test passed in **68.1 s**. `ruff check` and `mypy src/` clean.
+- SQLite substitution matrix v2: exact usage/state links, manifest ingestion including host-planned base states, integrity validation before mapping, same-site evidence, definition dispatch, direct-file handling, native-text and attribute-free Say classification, and GUI filtering. Real dry matrix: **273 blocked usages remain**; no apply-ready claim.
+- Character/alias registry: reserved narrator, conservative alias resolution, unresolved/ambiguous review records, and multi-character composite links. Real registry dry pass: **82 resolved aliases**, 0 unresolved/ambiguous aliases. Scene/dialogue model: execution-indexed scene instances, speaker resolution, narrator, deterministic maximum-three dialogue selection, and an execution-event timeline that does not carry scenes across changes.
 - Real-shard dry check with the new validator: **22 supplied bad states** would now be non-rendered — `ghXS1` 4, `ghXS2` 16, `q1cg3` 1, and the cross-branch `giXS1` chimera 1. No full engine run or output rewrite has yet regenerated artifacts under this policy.
 - Real-shard SQLite dry ingest: 642 definitions, 6,810 states, 26,906 usages, 35 characters, 2 errors, and 1 coverage frontier in **39.5 s**; database/foreign-key checks passed. This is a foundation measurement, not an optimized ingestion benchmark.
 
