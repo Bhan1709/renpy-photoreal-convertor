@@ -137,6 +137,37 @@ def _load_definitions(conn: sqlite3.Connection, run_id: str) -> dict[str, dict[s
     return definitions
 
 
+def output_aliases(conn: sqlite3.Connection, definition_id: str) -> dict[str, tuple[str, str]]:
+    """Map valid output-less states to an exact-visual rendered alias.
+
+    Aliases are permitted only inside one definition and one visual key. The
+    target must itself have passed integrity and have a rendered/cached output.
+    """
+    rows = conn.execute(
+        """
+        SELECT state_id, visual_key, status, integrity, output_path
+        FROM states WHERE definition_id = ?
+        """,
+        (definition_id,),
+    ).fetchall()
+    targets: dict[str, tuple[str, str]] = {}
+    for row in rows:
+        if (
+            row["output_path"]
+            and row["status"] in ("rendered", "cached")
+            and row["integrity"] in ("valid", "game-missing")
+        ):
+            targets.setdefault(str(row["visual_key"]), (str(row["output_path"]), str(row["state_id"])))
+    aliases: dict[str, tuple[str, str]] = {}
+    for row in rows:
+        if row["output_path"] or row["integrity"] not in ("valid", "game-missing"):
+            continue
+        target = targets.get(str(row["visual_key"]))
+        if target is not None:
+            aliases[str(row["state_id"])] = target
+    return aliases
+
+
 def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[str, Any]]]:
     by_definition: dict[str, list[dict[str, Any]]] = {}
     rows = conn.execute(
@@ -146,13 +177,25 @@ def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[s
         """,
         (run_id,),
     ).fetchall()
+    aliases_by_definition: dict[str, dict[str, tuple[str, str]]] = {}
     for row in rows:
+        definition_id = str(row["definition_id"])
+        state_id = str(row["state_id"])
         try:
             metadata = json.loads(row["metadata_json"] or "{}")
         except json.JSONDecodeError:
             metadata = {}
-        by_definition.setdefault(str(row["definition_id"]), []).append(
-            {"row": row, "metadata": metadata}
+        row_data = dict(row)
+        aliases = aliases_by_definition.setdefault(
+            definition_id, output_aliases(conn, definition_id)
+        )
+        alias = aliases.get(state_id)
+        if alias is not None:
+            row_data["output_path"], target_id = alias
+            row_data["status"] = "rendered"
+            metadata["output_alias_state_id"] = target_id
+        by_definition.setdefault(definition_id, []).append(
+            {"row": row_data, "metadata": metadata}
         )
     return by_definition
 
@@ -164,7 +207,7 @@ def _dispatch_ineligibility(
     """Return why the discovered states cannot form an exact dispatch."""
     if not state_rows:
         return "no discovered states"
-    prepared: list[tuple[sqlite3.Row, tuple[str, ...], dict[str, Any]]] = []
+    prepared: list[tuple[dict[str, Any], tuple[str, ...], dict[str, Any]]] = []
     for state in state_rows:
         row = state["row"]
         if (
@@ -193,15 +236,18 @@ def _dispatch_ineligibility(
         return "attribute dispatch on an explicit non-master layer is unsupported"
 
     if all(not overrides for _, _, overrides in prepared):
-        seen_attributes: set[tuple[str, ...]] = set()
+        seen_attributes: dict[tuple[str, ...], str] = {}
         for row, attributes, _ in prepared:
+            visual_key = str(row["visual_key"])
             if attributes in seen_attributes:
-                return f"state {row['state_id']} duplicates a static attribute outcome"
-            seen_attributes.add(attributes)
+                if seen_attributes[attributes] != visual_key:
+                    return f"state {row['state_id']} duplicates a static attribute outcome"
+                continue
+            seen_attributes[attributes] = visual_key
         return None
 
     dimensions: dict[tuple[str, ...], frozenset[str]] = {}
-    seen: set[tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = set()
+    seen: dict[tuple[tuple[str, ...], tuple[tuple[str, str], ...]], str] = {}
     for row, attributes, overrides in prepared:
         keys = frozenset(str(key) for key in overrides)
         if attributes in dimensions and keys != dimensions[attributes]:
@@ -209,9 +255,12 @@ def _dispatch_ineligibility(
         dimensions[attributes] = keys
         identity = tuple(sorted((str(key), str(value)) for key, value in overrides.items()))
         key = (attributes, identity)
+        visual_key = str(row["visual_key"])
         if key in seen:
-            return f"state {row['state_id']} duplicates another dispatch condition"
-        seen.add(key)
+            if seen[key] != visual_key:
+                return f"state {row['state_id']} duplicates another dispatch condition"
+            continue
+        seen[key] = visual_key
     return None
 
 
@@ -409,6 +458,11 @@ def refresh_substitution_matrix(
                     if status == "definition-dispatch"
                     else []
                 ),
+                "output_aliases": {
+                    str(state["row"]["state_id"]): str(state["metadata"]["output_alias_state_id"])
+                    for state in state_rows
+                    if state["metadata"].get("output_alias_state_id")
+                },
             }
             conn.execute(
                 """

@@ -21,7 +21,7 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
         raise ValueError("attribute dispatch requires one valid image tag")
     dynamic = any(state.overrides for state in states)
     dimensions: dict[tuple[str, ...], frozenset[str]] = {}
-    seen: set[tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = set()
+    seen: dict[tuple[tuple[str, ...], tuple[tuple[str, str], ...]], tuple[str | None, str]] = {}
     for state in states:
         attributes = _canonical(state)
         if any(
@@ -35,11 +35,14 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
         dimensions[attributes] = keys
         identity = tuple(sorted((str(key), str(value)) for key, value in state.overrides.items()))
         key = (attributes, identity)
+        outcome = (state.visual_key, state.output_path)
         if key in seen:
-            if dynamic:
-                raise ValueError(f"duplicate attribute dispatch state: {attributes or '(base)'}")
-            raise ValueError(f"duplicate static attribute state: {attributes or '(base)'}")
-        seen.add(key)
+            if seen[key] != outcome:
+                if dynamic:
+                    raise ValueError(f"duplicate attribute dispatch state: {attributes or '(base)'}")
+                raise ValueError(f"duplicate static attribute state: {attributes or '(base)'}")
+            continue
+        seen[key] = outcome
 
 
 def emit_attribute_dispatch(

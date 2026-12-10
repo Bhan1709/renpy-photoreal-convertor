@@ -14,12 +14,12 @@ from .characters import SpeakerResolution, resolve_speaker
 class SceneInput:
     scene_definition_id: str | None
     state_id: str | None = None
-    member_definition_ids: tuple[str, ...] = ()
     witness_id: str | None = None
     start_order: int = 0
     end_order: int | None = None
     role: str = "full-composite"
     metadata: dict[str, Any] = field(default_factory=dict)
+    member_definition_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

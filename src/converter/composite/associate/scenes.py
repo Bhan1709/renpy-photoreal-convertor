@@ -17,13 +17,13 @@ class SceneEvent:
     execution_order: int
     definition_id: str | None = None
     state_id: str | None = None
-    member_definition_ids: tuple[str, ...] = ()
     witness_id: str | None = None
     speaker: Any = None
     text: str | None = None
     site_id: str | None = None
     role: str = "full-composite"
     metadata: dict[str, Any] = field(default_factory=dict)
+    member_definition_ids: tuple[str, ...] = ()
 
 
 class SceneTimeline:

@@ -99,6 +99,19 @@ def test_definition_dispatch_maps_exact_states_without_cross_product(tmp_path: P
         callback(0, 0)
 
 
+def test_definition_states_use_exact_visual_output_aliases(tmp_path: Path) -> None:
+    conn = _database(tmp_path)
+    _insert_state(conn, "s1", "0")
+    _insert_state(conn, "s2", "1", status="pending", integrity="valid")
+    states = load_definition_states(conn, "def1")
+    assert len(states) == 2
+    assert states[0].output_path == states[1].output_path
+    assert states[1].output_state_id == "s1"
+    assert states[0].overrides != states[1].overrides
+    text = emit_definition_dispatch("ha", states)
+    assert "giXS1EmmaOutfit" in text
+
+
 def test_definition_dispatch_requires_complete_run_and_frontiers(tmp_path: Path) -> None:
     conn = _database(tmp_path, lifecycle="partial")
     _insert_state(conn, "s1", "0")

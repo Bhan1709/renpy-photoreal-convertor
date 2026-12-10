@@ -569,6 +569,47 @@ def test_valid_definition_without_same_site_output_uses_definition_dispatch(tmp_
     assert finalized.apply_ready is True
 
 
+def test_valid_pending_state_uses_exact_visual_output_alias(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first = records[1]["states"][0]
+    first["attrs"] = []
+    first["symbolic_overrides"] = {"outfit": "0"}
+    second = dict(first)
+    second["state_tag"] = "outfit1"
+    second["symbolic_overrides"] = {"outfit": "1"}
+    second["status"] = "pending"
+    second.pop("output_path")
+    records[1]["states"] = [first, second]
+    records[2]["attributes"] = []
+    records[2]["name"] = "ha"
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "alias.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    manifest = _manifest_for_valid_sample()
+    manifest_state = manifest["composites"][0]["states"][0]["state"]
+    manifest_state["attrs"] = []
+    manifest_state["symbolic_overrides"] = {"outfit": "0"}
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    ingest_composites_manifest(conn, "run", manifest_path)
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["output_path"] == "out/ha__hb1.webp"
+    assert row["reason"]["output_aliases"]
+    finalized = finalize_run(conn, "run", require_apply_ready=True)
+    assert finalized.apply_ready
+
+    from converter.composite.apply.dispatch import load_definition_states
+
+    states = load_definition_states(conn, row["definition_id"])
+    assert len(states) == 2
+    assert states[0].output_path == states[1].output_path
+    assert states[0].overrides != states[1].overrides
+
+
 def test_static_screen_uses_interaction_preserving_wrapper(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()

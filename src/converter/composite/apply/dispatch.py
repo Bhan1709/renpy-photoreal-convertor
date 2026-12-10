@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 from ..storage.db import stable_hash
+from ..storage.matrix import output_aliases
 
 
 @dataclass(frozen=True)
@@ -24,6 +25,8 @@ class DispatchState:
     overrides: dict[str, Any] = field(default_factory=dict)
     state_tag: str | None = None
     attributes: tuple[str, ...] = ()
+    visual_key: str | None = None
+    output_state_id: str | None = None
 
 
 def state_image_name(state: DispatchState) -> str:
@@ -71,18 +74,26 @@ def load_definition_states(
 
     rows = conn.execute(
         """
-        SELECT state_id, output_path, status, integrity, attrs_json, metadata_json
+        SELECT state_id, visual_key, output_path, status, integrity, attrs_json, metadata_json
         FROM states WHERE definition_id = ? ORDER BY state_key
         """,
         (definition_id,),
     ).fetchall()
+    aliases = output_aliases(conn, definition_id)
     states: list[DispatchState] = []
     for row in rows:
         state_id = str(row["state_id"])
+        output_path = row["output_path"]
+        output_state_id = None
+        status = row["status"]
+        alias = aliases.get(state_id)
+        if alias is not None:
+            output_path, output_state_id = alias
+            status = "rendered"
         if (
-            row["status"] not in ("rendered", "cached")
+            status not in ("rendered", "cached")
             or row["integrity"] not in ("valid", "game-missing")
-            or not row["output_path"]
+            or not output_path
         ):
             raise ValueError(
                 f"state {state_id} is not a valid rendered dispatch output "
@@ -98,13 +109,24 @@ def load_definition_states(
         states.append(
             DispatchState(
                 state_id=state_id,
-                output_path=str(row["output_path"]),
+                output_path=str(output_path),
                 overrides=dict(metadata.get("symbolic_overrides") or {}),
                 state_tag=metadata.get("state_tag"),
                 attributes=tuple(str(attribute) for attribute in attributes),
+                visual_key=str(row["visual_key"]),
+                output_state_id=output_state_id,
             )
         )
-    return tuple(states)
+    unique: dict[tuple[Any, ...], DispatchState] = {}
+    for state in states:
+        identity = (
+            state.attributes,
+            tuple(sorted((str(key), str(value)) for key, value in state.overrides.items())),
+            state.visual_key,
+            state.output_path,
+        )
+        unique.setdefault(identity, state)
+    return tuple(unique.values())
 
 
 def _condition(overrides: dict[str, Any]) -> str:
@@ -139,7 +161,7 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
         raise ValueError(f"invalid Ren'Py image name: {image_name!r}")
 
     dimensions: frozenset[str] | None = None
-    seen: set[tuple[tuple[str, str], ...]] = set()
+    seen: dict[tuple[tuple[str, str], ...], tuple[str | None, str]] = {}
     for state in states:
         if state.attributes:
             raise ValueError("attribute-bearing states require the attribute dispatch emitter")
@@ -154,9 +176,12 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
         elif keys != dimensions:
             raise ValueError("dispatch states use inconsistent symbolic dimensions")
         identity = tuple(sorted((str(key), str(value)) for key, value in state.overrides.items()))
+        outcome = (state.visual_key, state.output_path)
         if identity in seen:
-            raise ValueError(f"duplicate dispatch condition for state {state.state_id}")
-        seen.add(identity)
+            if seen[identity] != outcome:
+                raise ValueError(f"duplicate dispatch condition for state {state.state_id}")
+            continue
+        seen[identity] = outcome
 
 
 def emit_definition_dispatch(
