@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from ..storage.db import stable_hash
+from .attributes import emit_static_attribute_dispatch
 from .dispatch import (
     DispatchState,
     _relpath,
@@ -209,7 +210,12 @@ def apply_to_game(
             continue
         try:
             name = _definition_name(conn, definition_id)
-            content = emit_definition_dispatch(name, definition_states, game_folder=game_folder)
+            if all(not state.overrides for state in definition_states):
+                content = emit_static_attribute_dispatch(
+                    name, definition_states, game_folder=game_folder
+                )
+            else:
+                content = emit_definition_dispatch(name, definition_states, game_folder=game_folder)
         except (TypeError, ValueError) as exc:
             blockers.append(f"{definition_id}: {exc}")
             continue

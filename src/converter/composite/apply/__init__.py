@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from .attributes import emit_static_attribute_dispatch
 from .dispatch import (
     DispatchState,
     emit_definition_dispatch,
@@ -66,6 +67,7 @@ __all__ = [
     "emit_screen_wrapper",
     "emit_screen_wrapper_from_body",
     "emit_site_statement",
+    "emit_static_attribute_dispatch",
     "extract_interaction_body",
     "find_screen_definitions",
     "image_name",

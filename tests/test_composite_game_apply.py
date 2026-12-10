@@ -16,6 +16,7 @@ def _fixture(
     statement: str = "show",
     same_site: bool = True,
     symbolic_overrides: dict[str, str] | None = None,
+    attributes: tuple[str, ...] = (),
 ) -> tuple[sqlite3.Connection, Path, Path]:
     game = tmp_path / "game"
     game.mkdir()
@@ -59,10 +60,11 @@ def _fixture(
         INSERT INTO states(
             state_id, definition_id, state_key, visual_key, attrs_json, components_json,
             coverage, integrity, standalone_eligibility, status, output_path, metadata_json
-        ) VALUES ('s1', 'def1', 's1', 'visual', '[]', '[]', 'runtime-resolved',
+        ) VALUES ('s1', 'def1', 's1', 'visual', ?, '[]', 'runtime-resolved',
                   'valid', 'full-composite', 'rendered', ?, ?)
         """,
         (
+            json.dumps(attributes),
             str(output),
             json.dumps(
                 {
@@ -134,6 +136,21 @@ def test_multi_file_definition_dispatch_uses_generated_source(tmp_path: Path) ->
     assert applied.written
     assert source.read_text(encoding="utf-8") == original
     assert generated.path.read_text(encoding="utf-8") == generated.content
+
+
+def test_multi_file_static_attributes_use_guarded_dispatch(tmp_path: Path) -> None:
+    conn, game, _source = _fixture(
+        tmp_path,
+        same_site=False,
+        attributes=("yb1", "yb1"),
+    )
+    planned = apply_to_game(conn, "run", game)
+    assert planned.apply_ready, planned.blockers
+    assert len(planned.generated) == 1
+    content = planned.generated[0].content
+    assert "image ha yb1" in content
+    assert "renpy.config.adjust_attributes['ha']" in content
+    assert "_ce_unmapped" in content
 
 
 def test_multi_file_screen_application_keeps_call_site(tmp_path: Path) -> None:

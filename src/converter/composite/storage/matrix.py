@@ -157,12 +157,14 @@ def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[s
     return by_definition
 
 
-def _dispatch_ineligibility(state_rows: list[dict[str, Any]]) -> str | None:
+def _dispatch_ineligibility(
+    state_rows: list[dict[str, Any]],
+    usage: sqlite3.Row | None = None,
+) -> str | None:
     """Return why the discovered states cannot form an exact dispatch."""
     if not state_rows:
         return "no discovered states"
-    dimensions: frozenset[str] | None = None
-    seen: set[tuple[tuple[str, str], ...]] = set()
+    prepared: list[tuple[sqlite3.Row, tuple[str, ...], dict[str, Any]]] = []
     for state in state_rows:
         row = state["row"]
         if (
@@ -172,13 +174,40 @@ def _dispatch_ineligibility(state_rows: list[dict[str, Any]]) -> str | None:
         ):
             return f"state {row['state_id']} has no valid rendered dispatch output"
         try:
-            attributes = json.loads(row["attrs_json"] or "[]")
+            raw_attributes = json.loads(row["attrs_json"] or "[]")
         except json.JSONDecodeError:
             return f"state {row['state_id']} has invalid attribute metadata"
-        if attributes:
-            return f"state {row['state_id']} requires an attribute-aware dispatcher"
+        if not isinstance(raw_attributes, list):
+            return f"state {row['state_id']} has non-list attribute metadata"
+        attributes = tuple(sorted({str(value) for value in raw_attributes}))
         overrides = state["metadata"].get("symbolic_overrides") or {}
-        if not isinstance(overrides, dict) or not overrides:
+        if not isinstance(overrides, dict):
+            return f"state {row['state_id']} has invalid symbolic dimensions"
+        prepared.append((row, attributes, overrides))
+
+    if any(attributes for _, attributes, _ in prepared) and any(
+        overrides for _, _, overrides in prepared
+    ):
+        return "combined image attributes and symbolic dimensions require the combined adapter"
+
+    if all(not overrides for _, _, overrides in prepared):
+        if (
+            usage is not None
+            and usage["layer"] not in (None, "master")
+            and any(attributes for _, attributes, _ in prepared)
+        ):
+            return "static attribute dispatch on an explicit non-master layer is unsupported"
+        seen_attributes: set[tuple[str, ...]] = set()
+        for row, attributes, _ in prepared:
+            if attributes in seen_attributes:
+                return f"state {row['state_id']} duplicates a static attribute outcome"
+            seen_attributes.add(attributes)
+        return None
+
+    dimensions: frozenset[str] | None = None
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    for row, _attributes, overrides in prepared:
+        if not overrides:
             return f"state {row['state_id']} has no symbolic dispatch dimensions"
         keys = frozenset(str(key) for key in overrides)
         if dimensions is None:
@@ -314,7 +343,7 @@ def refresh_substitution_matrix(
                 # A screen definition is shared by its call/show sites. One
                 # same-site image cannot cover a multi-state screen; retain the
                 # interactions and dispatch the complete background instead.
-                dispatch_ineligibility = _dispatch_ineligibility(state_rows)
+                dispatch_ineligibility = _dispatch_ineligibility(state_rows, usage)
                 static = len(state_rows) == 1
                 if dispatch_ineligibility and not static:
                     status = "blocked-output"
@@ -344,7 +373,7 @@ def refresh_substitution_matrix(
                 # Never borrow one sibling output. A definition dispatch is
                 # eligible only when every discovered state has a valid output
                 # and participates in one exact, attribute-free dimension map.
-                dispatch_ineligibility = _dispatch_ineligibility(state_rows)
+                dispatch_ineligibility = _dispatch_ineligibility(state_rows, usage)
                 if dispatch_ineligibility:
                     status = "blocked-output"
                     strategy = "blocked-output"

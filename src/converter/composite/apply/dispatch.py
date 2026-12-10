@@ -1,8 +1,8 @@
 """Definition-level dynamic displayable dispatch for composite states.
 
-This first dispatcher deliberately supports variable-only definitions. States
-with image attributes need an attribute-aware adapter and are rejected here;
-falling back to a base image would silently drop those attributes.
+This dispatcher supports variable-only definitions. Static image attributes
+use ``attributes.py``; combined attribute/variable states remain explicit
+blockers until their combined adapter is available.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ class DispatchState:
     output_path: str
     overrides: dict[str, Any] = field(default_factory=dict)
     state_tag: str | None = None
+    attributes: tuple[str, ...] = ()
 
 
 def state_image_name(state: DispatchState) -> str:
@@ -91,11 +92,8 @@ def load_definition_states(
             attributes = json.loads(row["attrs_json"] or "[]")
         except json.JSONDecodeError as exc:
             raise ValueError(f"invalid attributes for dispatch state {state_id}") from exc
-        if attributes:
-            raise ValueError(
-                f"state {state_id} has image attributes; "
-                "an attribute-aware dispatcher is required"
-            )
+        if not isinstance(attributes, list):
+            raise TypeError(f"non-list attributes for dispatch state {state_id}")
         metadata = _json_object(row["metadata_json"], state_id=state_id)
         states.append(
             DispatchState(
@@ -103,7 +101,13 @@ def load_definition_states(
                 output_path=str(row["output_path"]),
                 overrides=dict(metadata.get("symbolic_overrides") or {}),
                 state_tag=metadata.get("state_tag"),
+                attributes=tuple(str(attribute) for attribute in attributes),
             )
+        )
+    if any(state.attributes for state in states) and any(state.overrides for state in states):
+        raise ValueError(
+            "combined image attributes and symbolic dimensions require "
+            "the combined dispatch adapter"
         )
     return tuple(states)
 
@@ -142,6 +146,8 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
     dimensions: frozenset[str] | None = None
     seen: set[tuple[tuple[str, str], ...]] = set()
     for state in states:
+        if state.attributes:
+            raise ValueError("attribute-bearing states require the attribute dispatch emitter")
         keys = frozenset(str(key) for key in state.overrides)
         if not keys:
             raise ValueError(

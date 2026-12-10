@@ -618,7 +618,7 @@ def test_multi_state_screen_requires_complete_background_dispatch(tmp_path: Path
     assert len(row["reason"]["dispatch_state_ids"]) == 2
 
 
-def test_attribute_states_cannot_use_variable_only_definition_dispatch(tmp_path: Path) -> None:
+def test_static_attribute_states_use_attribute_dispatch(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()
     records[1]["states"] = records[1]["states"][:1]
@@ -634,10 +634,43 @@ def test_attribute_states_cannot_use_variable_only_definition_dispatch(tmp_path:
 
     result = refresh_substitution_matrix(conn, "run")
     row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "definition-dispatch"
+    assert row["strategy"] == "definition-dispatch"
+    assert row["output_path"] == "out/ha__hb1.webp"
+
+    conn.execute("UPDATE definition_usages SET layer = 'overlay' WHERE usage_id = ?", (row["usage_id"],))
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 1
+    assert "explicit non-master layer" in row["reason"]["reason"]
+
+
+def test_combined_attribute_and_variable_states_remain_blocked(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records[1]["states"][0]["symbolic_overrides"] = {"outfit": "1"}
+    records = [record for record in records if record["type"] != "error"]
+    records[2]["line"] = 999
+    records[2]["source_file"] = "game/other.rpy"
+    records[2]["label"] = "other"
+    shard = _write_shard(tmp_path / "combined_dispatch.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    manifest = _manifest_for_valid_sample()
+    manifest["composites"][0]["states"][0]["state"]["symbolic_overrides"] = {
+        "outfit": "1"
+    }
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    ingest_composites_manifest(conn, "run", manifest_path)
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
     assert result.blocked_usages == 1
     assert row["status"] == "blocked-output"
     assert row["output_path"] is None
-    assert "attribute-aware dispatcher" in row["reason"]["reason"]
+    assert "combined image attributes" in row["reason"]["reason"]
 
 
 def test_direct_file_usage_resolves_without_registry_definition(tmp_path: Path) -> None:
