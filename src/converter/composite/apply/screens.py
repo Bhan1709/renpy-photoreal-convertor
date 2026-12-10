@@ -195,6 +195,18 @@ def _interaction_lines(interaction_body: str) -> list[str]:
     return lines
 
 
+def _validate_partial(states: tuple[DispatchState, ...]) -> None:
+    seen: dict[tuple[tuple[str, str], ...], tuple[str | None, str]] = {}
+    for state in states:
+        if not state.overrides:
+            raise ValueError(f"state {state.state_id} has no symbolic dispatch dimensions")
+        identity = tuple(sorted((str(key), str(value)) for key, value in state.overrides.items()))
+        outcome = (state.visual_key, state.output_path)
+        if identity in seen and seen[identity] != outcome:
+            raise ValueError(f"duplicate dispatch condition for state {state.state_id}")
+        seen[identity] = outcome
+
+
 def emit_screen_wrapper(
     screen_header: str,
     interaction_body: str,
@@ -216,18 +228,27 @@ def emit_screen_wrapper(
         raise ValueError(f"no valid rendered states for screen {screen_name}")
 
     static = len(states) == 1 and not states[0].overrides
+    partial = len({frozenset(state.overrides) for state in states}) > 1
     if not static:
-        _validate(screen_name, states)
+        if partial:
+            _validate_partial(states)
+        else:
+            _validate(screen_name, states)
     retained = _interaction_lines(interaction_body)
     interaction_name = f"ce_{screen_name}_interactions"
     error_function = "ce_unmapped_screen_" + stable_hash({"screen": screen_name})[:16]
+    ambiguous_function = "ce_ambiguous_screen_" + stable_hash({"screen": screen_name})[:16]
 
     lines = [
         f"image {state_image_name(state)} = {json.dumps(_relpath(state.output_path, game_folder))}"
         for state in states
     ]
     if not static:
-        dimensions = sorted(states[0].overrides)
+        dimensions = sorted(
+            set().union(*(state.overrides.keys() for state in states))
+            if partial
+            else states[0].overrides
+        )
         values = ", ".join(f"{name!r}: str({name})" for name in dimensions)
         message = f"Unmapped composite state for screen {screen_name}: %s"
         lines.extend(
@@ -238,10 +259,37 @@ def emit_screen_wrapper(
                 f"        raise Exception({message!r} % (values,))",
             ]
         )
+    if partial:
+        message = f"Ambiguous composite states for screen {screen_name}: %s"
+        lines.extend(
+            [
+                f"    def {ambiguous_function}(values):",
+                f"        raise Exception({message!r} % (values,))",
+            ]
+        )
 
     lines.extend(["", screen_header.strip()])
     if static:
         lines.append(f'    add "{state_image_name(states[0])}"')
+    elif partial:
+        matches = "ce_matches_" + stable_hash({"screen": screen_name})[:16]
+        selected = "ce_selected_" + stable_hash({"screen": screen_name})[:16]
+        lines.append(f"    $ {matches} = []")
+        ordered_states = sorted(states, key=lambda state: (-len(state.overrides), state.state_id))
+        for state in ordered_states:
+            lines.append(f"    if {_condition(state.overrides)}:")
+            lines.append(f'        $ {matches}.append("{state_image_name(state)}")')
+        lines.extend(
+            [
+                f"    if len({matches}) == 0:",
+                f"        $ {error_function}({{{values}}})",
+                f"    elif len({matches}) > 1:",
+                f"        $ {ambiguous_function}({matches})",
+                "    else:",
+                f"        $ {selected} = {matches}[0]",
+                f"        add {selected}",
+            ]
+        )
     else:
         for index, state in enumerate(states):
             keyword_ = "if" if index == 0 else "elif"

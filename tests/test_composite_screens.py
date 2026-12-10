@@ -52,6 +52,26 @@ def test_dynamic_screen_wrapper_preserves_signature_scope_and_interactions() -> 
     )
 
 
+def test_partial_screen_dimensions_evaluate_all_matches_without_default() -> None:
+    states = (
+        DispatchState("tab1", "out/tab1.webp", {"shopTab": "1"}),
+        DispatchState("sub1", "out/sub1.webp", {"shopTab": "2", "shopSubTab": "1"}),
+        DispatchState("sub2", "out/sub2.webp", {"shopTab": "2", "shopSubTab": "2"}),
+    )
+    text = emit_screen_wrapper("screen lakeShop:", "    pass", states)
+    assert "ce_matches_" in text
+    assert "len(ce_matches_" in text
+    assert "Ambiguous composite states" in text
+    assert text.index("shopSubTab") < text.index("str(shopTab) == '1'")
+    assert "add ce_selected_" in text
+    with pytest.raises(ValueError, match="no symbolic dispatch dimensions"):
+        emit_screen_wrapper(
+            "screen invalid:",
+            "    pass",
+            (DispatchState("default", "out/default.webp"), states[0]),
+        )
+
+
 def test_static_screen_wrapper_supports_one_grounded_output() -> None:
     state = DispatchState("static", "out/static.webp")
     text = emit_screen_wrapper(
@@ -237,6 +257,87 @@ def test_generated_screen_compiles_with_real_renpy(tmp_path: Path) -> None:
         runtime_base=config.runtime_base,
     )
     assert result.returncode == 0, result.output
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_ENGINE_SMOKE") != "1",
+    reason="engine-backed partial screen dispatch; set RUN_ENGINE_SMOKE=1 to run",
+)
+def test_partial_screen_dimensions_select_exact_background(tmp_path: Path) -> None:
+    import subprocess
+
+    from converter.composite.config import load_composite_config
+    from converter.composite.storage.db import stable_hash
+
+    config = load_composite_config()
+    assert config.runtime_executable is not None
+    game = tmp_path / "game"
+    composites = game / "composites"
+    composites.mkdir(parents=True)
+    from PIL import Image
+
+    states: list[DispatchState] = []
+    for state_id, overrides in (
+        ("tab1", {"shopTab": "1"}),
+        ("sub1", {"shopTab": "2", "shopSubTab": "1"}),
+        ("sub2", {"shopTab": "2", "shopSubTab": "2"}),
+    ):
+        output = composites / f"{state_id}.png"
+        Image.new("RGBA", (4, 4), (20, 40, 60, 255)).save(output)
+        states.append(DispatchState(state_id, str(output), overrides))
+    selected_name = "ce_selected_" + stable_hash({"screen": "lakeShop"})[:16]
+    body = (
+        f'on "show" action SetVariable("selected_bg", {selected_name})\n'
+        'timer 0.05 action Return("done")'
+    )
+    (game / "shop.rpy").write_text(
+        emit_screen_wrapper("screen lakeShop:", body, tuple(states), game_folder=game),
+        encoding="utf-8",
+    )
+    marker = tmp_path / "partial-ok.txt"
+    (game / "partial_test.rpy").write_text(
+        f"""
+default shopTab = 2
+default shopSubTab = 1
+default selected_bg = ""
+label start:
+    $ renpy.call_screen("lakeShop")
+    $ assert selected_bg == {state_image_name(states[1])!r}
+    $ open({str(marker)!r}, "w", encoding="utf-8").write(selected_bg)
+    $ renpy.quit()
+""",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env.update(
+        {
+            "SDL_AUDIODRIVER": "dummy",
+            "RENPY_LESS_UPDATES": "1",
+            "PYTHONIOENCODING": "utf-8",
+        }
+    )
+    result = subprocess.run(
+        [
+            str(config.runtime_executable),
+            str(config.runtime_base / config.launcher_name),
+            str(tmp_path),
+            "run",
+            "--savedir",
+            str(tmp_path / "saves"),
+        ],
+        cwd=config.runtime_base,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.output
+    assert marker.read_text(encoding="utf-8") == state_image_name(states[1]), result.output
 
 
 @pytest.mark.skipif(

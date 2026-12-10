@@ -569,6 +569,33 @@ def test_valid_definition_without_same_site_output_uses_definition_dispatch(tmp_
     assert finalized.apply_ready is True
 
 
+def test_screen_allows_exact_nonuniform_partial_dimensions(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first = records[1]["states"][0]
+    first["attrs"] = []
+    first["symbolic_overrides"] = {"shopTab": "1"}
+    second = dict(first)
+    second["state_tag"] = "sub1"
+    second["symbolic_overrides"] = {"shopTab": "2", "shopSubTab": "1"}
+    second["output_path"] = "out/sub1.webp"
+    records[1]["states"] = [first, second]
+    records[1]["kind"] = "screen"
+    records[1]["name"] = records[1]["tag"] = "lakeShop"
+    records[2]["statement"] = "show_screen"
+    records[2]["name"] = records[2]["tag"] = "lakeShop"
+    records[2]["attributes"] = []
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "partial_screen.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "definition-dispatch"
+    assert row["strategy"] == "screen-wrapper"
+
+
 def test_valid_pending_state_uses_exact_visual_output_alias(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()

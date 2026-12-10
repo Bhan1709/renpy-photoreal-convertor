@@ -233,6 +233,8 @@ def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[s
 def _dispatch_ineligibility(
     state_rows: list[dict[str, Any]],
     usage: sqlite3.Row | None = None,
+    *,
+    partial_dimensions: bool = False,
 ) -> str | None:
     """Return why the discovered states cannot form an exact dispatch."""
     if not state_rows:
@@ -280,7 +282,9 @@ def _dispatch_ineligibility(
     seen: dict[tuple[tuple[str, ...], tuple[tuple[str, str], ...]], str] = {}
     for row, attributes, overrides in prepared:
         keys = frozenset(str(key) for key in overrides)
-        if attributes in dimensions and keys != dimensions[attributes]:
+        if partial_dimensions and not keys:
+            return f"state {row['state_id']} has no symbolic dispatch dimensions"
+        if not partial_dimensions and attributes in dimensions and keys != dimensions[attributes]:
             return "dispatch states use inconsistent symbolic dimensions"
         dimensions[attributes] = keys
         identity = tuple(sorted((str(key), str(value)) for key, value in overrides.items()))
@@ -416,7 +420,11 @@ def refresh_substitution_matrix(
                 # A screen definition is shared by its call/show sites. One
                 # same-site image cannot cover a multi-state screen; retain the
                 # interactions and dispatch the complete background instead.
-                dispatch_ineligibility = _dispatch_ineligibility(state_rows, usage)
+                dispatch_ineligibility = _dispatch_ineligibility(
+                    state_rows,
+                    usage,
+                    partial_dimensions=True,
+                )
                 static = len(state_rows) == 1
                 if dispatch_ineligibility and not static:
                     status = "blocked-output"
