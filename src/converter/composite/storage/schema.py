@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 SCHEMA_SQL = r"""
 CREATE TABLE IF NOT EXISTS runs (
@@ -298,4 +298,39 @@ CREATE TABLE IF NOT EXISTS association_reviews (
     resolution_json TEXT
 );
 CREATE INDEX IF NOT EXISTS association_reviews_subject ON association_reviews(run_id, subject_type, subject_id, status);
+
+CREATE TABLE IF NOT EXISTS application_reports (
+    application_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(run_id) ON DELETE CASCADE,
+    game_folder TEXT NOT NULL,
+    apply_ready INTEGER NOT NULL CHECK (apply_ready IN (0, 1)),
+    written INTEGER NOT NULL CHECK (written IN (0, 1)),
+    matrix_json TEXT NOT NULL,
+    blockers_json TEXT NOT NULL,
+    unchanged_json TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS application_reports_run ON application_reports(run_id, created_at);
+
+CREATE TABLE IF NOT EXISTS application_source_results (
+    application_id TEXT NOT NULL REFERENCES application_reports(application_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    source_path TEXT NOT NULL,
+    source_hash_before TEXT NOT NULL,
+    source_hash_after TEXT NOT NULL,
+    edits_json TEXT NOT NULL,
+    blocked_json TEXT NOT NULL,
+    image_definitions_json TEXT NOT NULL,
+    PRIMARY KEY (application_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS application_sources_path ON application_source_results(source_path);
+
+CREATE TABLE IF NOT EXISTS application_generated_sources (
+    application_id TEXT NOT NULL REFERENCES application_reports(application_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    source_path TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    content TEXT NOT NULL,
+    PRIMARY KEY (application_id, ordinal)
+);
 """

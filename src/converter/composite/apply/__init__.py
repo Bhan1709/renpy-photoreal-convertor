@@ -24,6 +24,7 @@ from .renpy_emit import (
     image_name,
     output_relpath,
 )
+from .report import record_application_report
 from .rewrite import (
     RewriteResult,
     rewrite_file,
@@ -76,6 +77,7 @@ __all__ = [
     "load_definition_states",
     "missing_outputs",
     "output_relpath",
+    "record_application_report",
     "records_for_definition",
     "rewrite_file",
     "rewrite_screen_file",

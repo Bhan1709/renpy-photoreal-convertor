@@ -117,6 +117,13 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE definition_usages ADD COLUMN transition_expr TEXT")
         conn.execute("PRAGMA user_version = 3")
         conn.commit()
+        version = 3
+    if version < 4:
+        # v4 adds atomic dry-run/written application reports and generated
+        # source provenance. Existing run/source tables remain unchanged.
+        conn.executescript(SCHEMA_SQL)
+        conn.execute("PRAGMA user_version = 4")
+        conn.commit()
 
 
 @contextmanager

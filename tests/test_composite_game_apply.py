@@ -102,6 +102,20 @@ def test_multi_file_direct_application_is_atomic_and_idempotent(tmp_path: Path) 
     assert source.read_text(encoding="utf-8") == original
     assert "show ce_" in planned.sources[0].result.source
 
+    replanned = apply_to_game(conn, "run", game)
+    assert replanned.report_id == planned.report_id
+    assert conn.execute("SELECT COUNT(*) FROM application_reports").fetchone()[0] == 1
+    report = conn.execute(
+        "SELECT apply_ready, written FROM application_reports WHERE application_id = ?",
+        (planned.report_id,),
+    ).fetchone()
+    assert tuple(report) == (1, 0)
+    source_report = conn.execute(
+        "SELECT edits_json FROM application_source_results WHERE application_id = ?",
+        (planned.report_id,),
+    ).fetchone()
+    assert "show ce_" in source_report[0]
+
     applied = apply_to_game(conn, "run", game, write=True)
     assert applied.apply_ready, applied.blockers
     assert applied.written
@@ -136,6 +150,11 @@ def test_multi_file_definition_dispatch_uses_generated_source(tmp_path: Path) ->
     assert applied.written
     assert source.read_text(encoding="utf-8") == original
     assert generated.path.read_text(encoding="utf-8") == generated.content
+    stored = conn.execute(
+        "SELECT content FROM application_generated_sources WHERE application_id = ?",
+        (applied.report_id,),
+    ).fetchone()
+    assert stored[0] == generated.content
 
 
 def test_multi_file_static_attributes_use_guarded_dispatch(tmp_path: Path) -> None:
@@ -190,3 +209,9 @@ def test_missing_target_output_refuses_every_write(tmp_path: Path) -> None:
     assert any("missing target output" in blocker for blocker in result.blockers)
     assert source.read_text(encoding="utf-8") == original
     assert not source.with_name("a.rpy.bak").exists()
+    report = conn.execute(
+        "SELECT written, blockers_json FROM application_reports WHERE application_id = ?",
+        (result.report_id,),
+    ).fetchone()
+    assert report[0] == 0
+    assert "missing target output" in report[1]

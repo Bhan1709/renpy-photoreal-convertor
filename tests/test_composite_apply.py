@@ -245,4 +245,10 @@ def test_v1_database_is_migrated_with_usage_output_links(tmp_path: Path) -> None
     assert "at_list_json" in columns
     assert "dynamic_expression" in columns
     assert "transition_expr" in columns
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    tables = {
+        row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    assert "application_reports" in tables
+    assert "application_source_results" in tables
+    assert "application_generated_sources" in tables
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4

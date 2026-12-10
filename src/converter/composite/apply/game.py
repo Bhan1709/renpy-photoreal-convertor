@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 
 from ..storage.db import stable_hash
@@ -45,6 +45,7 @@ class GameApplication:
     unchanged: tuple[str, ...]
     apply_ready: bool
     written: bool
+    report_id: str | None = None
 
 
 def _source_path(game_folder: Path, source_file: str) -> Path:
@@ -122,6 +123,7 @@ def apply_to_game(
     game_folder: Path,
     *,
     write: bool = False,
+    record_report: bool = True,
 ) -> GameApplication:
     """Plan every edit, then write only when the complete application is ready."""
     game_folder = game_folder.resolve()
@@ -258,7 +260,7 @@ def apply_to_game(
         for item in generated:
             _atomic_text_write(item.path, item.content)
 
-    return GameApplication(
+    application = GameApplication(
         run_id=run_id,
         game_folder=game_folder,
         matrix=matrix,
@@ -269,3 +271,9 @@ def apply_to_game(
         apply_ready=ready,
         written=bool(write and ready),
     )
+    if not record_report:
+        return application
+    from .report import record_application_report
+
+    report_id = record_application_report(conn, application)
+    return replace(application, report_id=report_id)
