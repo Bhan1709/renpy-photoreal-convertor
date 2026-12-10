@@ -1115,7 +1115,15 @@ init 999 python hide:
                         if aa:
                             c2.setdefault("attribute", aa)
                         comps.append(c2)
-                return comps, assumed, active_conditions
+                # These are the values ACTUALLY present while the engine
+                # selected the layers, including unassigned store defaults.
+                # Sparse path overrides alone cannot drive an exact dispatcher.
+                effective_overrides = {}
+                for var in dims:
+                    value = renpy.store.__dict__.get(var, _CE_MISSING)
+                    if value is not _CE_MISSING and value is not _CE_UNKNOWN:
+                        effective_overrides[var] = value
+                return comps, assumed, active_conditions, effective_overrides
             finally:
                 for var, val in saved.items():
                     if val is _CE_MISSING:
@@ -1171,6 +1179,14 @@ init 999 python hide:
                       progress_gated=False, assumption_evidence=None,
                       grounding="defaults"):
             key = fp_of(comps)
+            if overrides:
+                # Pixel-identical states can still be distinct dispatch inputs.
+                # Preserve their effective variable mappings; renderer/cache
+                # dedupe remains a separate downstream concern.
+                key = (
+                    key,
+                    repr(sorted((str(var), str(val)) for var, val in overrides.items())),
+                )
             if renderable:
                 if key in seen_fp:
                     # Already emitted: do NOT count against the budget and do NOT
@@ -1249,45 +1265,9 @@ init 999 python hide:
             states.append(entry)
             return True
 
-        # Default state (ground truth for the completeness gate).
-        base_comps, base_assumed, _base_active = resolve_state((), None)
-        always_sources = {
-            c.get("source")
-            for c in base_comps
-            if isinstance(c.get("zorder"), int)
-            and c["zorder"] < len(layers_meta)
-            and layers_meta[c["zorder"]].get("layer_class") == "Always"
-        }
-        base_groups = {c.get("group") for c in base_comps if c.get("group")}
-        add_state([], base_comps, base_assumed)
-
-        # Observed cumulative attribute sets — UNCAPPED, longest first
-        # (P0.6: the old [:64] cap kept shortest-first and silently dropped
-        # the most specific 3-attribute outfits).
-        site_states_all = (site_states or {}).get(str(getattr(li, "name", "")), [])
-        ordered_sets = sorted(attr_sets, key=lambda t: (-len(t), t))
-        stats["attr_sets_in"] = len(ordered_sets)
-        locs_by_cum: dict = {}
-        for _c2, _s2, _loc2 in site_states_all:
-            locs_by_cum.setdefault(_c2, []).append(_loc2)
-        for attrs_tuple in ordered_sets:
-            if len(states) >= state_budget or not time_left():
-                stats["attr_sets_truncated"] = len(ordered_sets) - stats[
-                    "attr_sets_planned"
-                ]
-                break
-            comps, assumed, _active = resolve_state(attrs_tuple, None)
-            added = add_state(
-                [str(a) for a in attrs_tuple],
-                comps,
-                assumed,
-                produced_by=locs_by_cum.get(tuple(attrs_tuple), []),
-            )
-            if added is True:
-                stats["attr_sets_planned"] += 1
-
-        # Site-grounded variable combinations (per show/scene site, values
-        # the script holds on the path to that site).
+        # Condition dimensions are collected before ANY state is resolved so
+        # default, attribute, and site states all record the same effective
+        # store dimensions for downstream exact dispatch.
         dims = {}
         # (condition, literal) pairs per condition variable. Used to tell
         # whether a site's selected value actually got its layer.
@@ -1310,12 +1290,49 @@ init 999 python hide:
                     if cand is not None:
                         bucket[repr(cand)] = cand
                         dim_conditions.setdefault(var, []).append((cond, cand))
-                    # Bare truthiness conditions (`if haXS2Cor:`) have no
-                    # literal to extract, but the variable must still be in
-                    # dims or the site's grounded value (the game sets
-                    # haXS2Cor=True before every blow scene) is ignored and
-                    # the default branch renders.
+                    # Bare truthiness conditions have no literal to extract,
+                    # but the variable is still a required effective dim.
 
+        # Default state (ground truth for the completeness gate).
+        base_comps, base_assumed, _base_active, base_effective = resolve_state((), None)
+        always_sources = {
+            c.get("source")
+            for c in base_comps
+            if isinstance(c.get("zorder"), int)
+            and c["zorder"] < len(layers_meta)
+            and layers_meta[c["zorder"]].get("layer_class") == "Always"
+        }
+        base_groups = {c.get("group") for c in base_comps if c.get("group")}
+        add_state([], base_comps, base_assumed, overrides=base_effective)
+
+        # Observed cumulative attribute sets — UNCAPPED, longest first
+        # (P0.6: the old [:64] cap kept shortest-first and silently dropped
+        # the most specific 3-attribute outfits).
+        site_states_all = (site_states or {}).get(str(getattr(li, "name", "")), [])
+        ordered_sets = sorted(attr_sets, key=lambda t: (-len(t), t))
+        stats["attr_sets_in"] = len(ordered_sets)
+        locs_by_cum: dict = {}
+        for _c2, _s2, _loc2 in site_states_all:
+            locs_by_cum.setdefault(_c2, []).append(_loc2)
+        for attrs_tuple in ordered_sets:
+            if len(states) >= state_budget or not time_left():
+                stats["attr_sets_truncated"] = len(ordered_sets) - stats[
+                    "attr_sets_planned"
+                ]
+                break
+            comps, assumed, _active, effective = resolve_state(attrs_tuple, None)
+            added = add_state(
+                [str(a) for a in attrs_tuple],
+                comps,
+                assumed,
+                overrides=effective,
+                produced_by=locs_by_cum.get(tuple(attrs_tuple), []),
+            )
+            if added is True:
+                stats["attr_sets_planned"] += 1
+
+        # Site-grounded variable combinations (per show/scene site, values
+        # the script holds on the path to that site).
         stats["site_states_in"] = len(site_states_all)
         seen_ov = set()
         # Variant-coverage accounting: for every condition variable of this
@@ -1496,11 +1513,18 @@ init 999 python hide:
                     continue
                 seen_ov.add(okey)
                 try:
-                    comps, assumed, active_conditions = resolve_state(
+                    comps, assumed, active_conditions, effective = resolve_state(
                         site_attrs, combo
                     )
                 except Exception:
                     continue
+                # Prefer the complete effective store mapping. If a condition
+                # variable has no known value, retain the sparse path mapping;
+                # downstream consistency gates will keep that dispatch blocked
+                # instead of inventing a default.
+                dispatch_overrides = (
+                    effective if len(effective) == len(dims) else combo
+                )
                 suffix_src = "_".join(
                     f"{var}_{_ce_safe(str(val), 16)}"
                     for var, val in sorted(combo.items())
@@ -1586,7 +1610,7 @@ init 999 python hide:
                     [str(a) for a in site_attrs],
                     comps,
                     assumed,
-                    overrides=combo,
+                    overrides=dispatch_overrides,
                     state_tag=f"v_{suffix_src}" if suffix_src else "",
                     produced_by=[site_loc],
                     grounded_by=entry_gb,
@@ -1633,7 +1657,7 @@ init 999 python hide:
                     stats["unobserved_truncated"] += 1
                     continue
                 try:
-                    comps, assumed, _active = resolve_state(attrs_tuple, None)
+                    comps, assumed, _active, effective = resolve_state(attrs_tuple, None)
                 except Exception:
                     continue
                 added = add_state(
@@ -1641,6 +1665,7 @@ init 999 python hide:
                     comps,
                     assumed,
                     coverage="unobserved-constructible",
+                    overrides=effective,
                 )
                 if added is True:
                     stats["unobserved_planned"] += 1
