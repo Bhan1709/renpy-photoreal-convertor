@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 from dataclasses import dataclass, replace
@@ -104,6 +105,37 @@ def _atomic_text_write(path: Path, content: str) -> None:
     os.replace(temporary, path)
 
 
+def _stale_source_blockers(
+    conn: sqlite3.Connection,
+    run_id: str,
+    game_folder: Path,
+    texts: dict[Path, str],
+) -> list[str]:
+    blockers: list[str] = []
+    rows = conn.execute(
+        """
+        SELECT DISTINCT s.source_file, s.source_hash
+        FROM sites s JOIN definition_usages u ON u.site_id = s.site_id
+        WHERE u.run_id = ? AND s.source_hash IS NOT NULL
+        ORDER BY s.source_file
+        """,
+        (run_id,),
+    ).fetchall()
+    for row in rows:
+        try:
+            path = _source_path(game_folder, str(row["source_file"]))
+        except ValueError as exc:
+            blockers.append(str(exc))
+            continue
+        if path not in texts or not path.is_file():
+            blockers.append(f"missing source for recorded hash: {path}")
+            continue
+        actual = hashlib.sha256(texts[path].encode("utf-8")).hexdigest()
+        if actual != row["source_hash"]:
+            blockers.append(f"stale source hash: {path}")
+    return blockers
+
+
 def _check_state_outputs(
     game_folder: Path,
     definition_id: str,
@@ -178,6 +210,7 @@ def apply_to_game(
             continue
         if path not in texts:
             texts[path] = path.read_text(encoding="utf-8")
+    blockers.extend(_stale_source_blockers(conn, run_id, game_folder, texts))
 
     sources: list[SourceApplication] = []
     for path, records in sorted(direct.items(), key=lambda item: str(item[0])):

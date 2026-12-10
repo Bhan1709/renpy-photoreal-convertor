@@ -12,7 +12,7 @@ import hashlib
 import json
 import sqlite3
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .db import canonical_json, stable_hash, transaction
@@ -77,6 +77,7 @@ class _SiteRow:
     source_line: int
     label: str | None
     statement: str
+    source_hash: str | None = None
 
 
 def _sha256_file(path: Path) -> str:
@@ -335,18 +336,66 @@ def _site_from_provenance(provenance: Any) -> _SiteRow | None:
     )
 
 
+def _decompiled_source(source_file: str, source_root: Path) -> Path:
+    pure = PurePosixPath(source_file.replace("\\", "/"))
+    if pure.is_absolute() or ".." in pure.parts:
+        raise ValueError(f"unsafe usage source path: {source_file}")
+    parts = list(pure.parts)
+    if parts and parts[0].lower() == "game":
+        parts.pop(0)
+    if not parts:
+        raise ValueError(f"empty usage source path: {source_file}")
+    name = parts[-1]
+    for suffix in (".rpymc", ".rpyc"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)] + ".rpy"
+            break
+    parts[-1] = name
+    return source_root / Path(*parts)
+
+
+def _usage_source_hash(usage: dict[str, Any], source_root: Path | None) -> str | None:
+    supplied = usage.get("source_hash")
+    if supplied:
+        return str(supplied)
+    if source_root is None:
+        return None
+    path = _decompiled_source(str(usage.get("source_file") or "?"), source_root)
+    if not path.is_file() or path.suffix != ".rpy":
+        return None
+    return _sha256_file(path)
+
+
 def _upsert_site(conn: sqlite3.Connection, site: _SiteRow) -> None:
+    existing = conn.execute(
+        "SELECT source_hash FROM sites WHERE site_id = ?", (site.site_id,)
+    ).fetchone()
+    if (
+        existing is not None
+        and existing[0]
+        and site.source_hash
+        and existing[0] != site.source_hash
+    ):
+        raise ValueError(f"source hash changed for {site.source_file}")
     conn.execute(
         """
-        INSERT INTO sites(site_id, source_file, source_line, label, statement)
-        VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT(site_id) DO NOTHING
+        INSERT INTO sites(site_id, source_file, source_line, label, statement, source_hash)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(site_id) DO UPDATE SET
+            source_hash = COALESCE(sites.source_hash, excluded.source_hash)
         """,
-        (site.site_id, site.source_file, site.source_line, site.label, site.statement),
+        (
+            site.site_id,
+            site.source_file,
+            site.source_line,
+            site.label,
+            site.statement,
+            site.source_hash,
+        ),
     )
 
 
-def _usage_site(usage: dict[str, Any]) -> _SiteRow:
+def _usage_site(usage: dict[str, Any], source_root: Path | None = None) -> _SiteRow:
     statement = str(usage.get("statement") or "unknown")
     source_file = str(usage.get("source_file") or "?")
     line_value = usage.get("line")
@@ -363,6 +412,7 @@ def _usage_site(usage: dict[str, Any]) -> _SiteRow:
         source_line=line,
         label=label,
         statement=statement,
+        source_hash=_usage_source_hash(usage, source_root),
     )
 
 
@@ -441,8 +491,9 @@ def _upsert_usage(
     run_id: str,
     ordinal: int,
     usage: dict[str, Any],
+    source_root: Path | None,
 ) -> int:
-    site = _usage_site(usage)
+    site = _usage_site(usage, source_root)
     _upsert_site(conn, site)
     definition_id, candidates = _match_definition(conn, run_id, usage)
     raw_name = str(usage.get("name") or usage.get("tag") or "")
@@ -522,6 +573,7 @@ def _process_record(
     run_id: str,
     record: dict[str, Any],
     counts: dict[str, int],
+    source_root: Path | None,
 ) -> None:
     record_type = record.get("type")
     if record_type == "meta":
@@ -546,7 +598,13 @@ def _process_record(
                 "SELECT COUNT(*) FROM definition_usages WHERE run_id = ?", (run_id,)
             ).fetchone()[0]
         )
-        counts["usages"] += _upsert_usage(conn, run_id=run_id, ordinal=ordinal, usage=record)
+        counts["usages"] += _upsert_usage(
+            conn,
+            run_id=run_id,
+            ordinal=ordinal,
+            usage=record,
+            source_root=source_root,
+        )
         counts["usage"] = counts["usage"] + 1
     elif record_type == "character":
         _upsert_character(conn, run_id, record)
@@ -584,6 +642,7 @@ def ingest_shard(
     shard_path: Path,
     *,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    source_root: Path | None = None,
 ) -> IngestStats:
     """Ingest or resume one NDJSON shard in bounded transactions."""
     if batch_size < 1:
@@ -625,7 +684,13 @@ def ingest_shard(
             if len(batch) >= batch_size:
                 with transaction(conn):
                     for record in batch:
-                        _process_record(conn, run_id=run_id, record=record, counts=counts)
+                        _process_record(
+                            conn,
+                            run_id=run_id,
+                            record=record,
+                            counts=counts,
+                            source_root=source_root,
+                        )
                     conn.execute(
                         """
                         UPDATE ingest_sources
@@ -640,7 +705,13 @@ def ingest_shard(
     if batch:
         with transaction(conn):
             for record in batch:
-                _process_record(conn, run_id=run_id, record=record, counts=counts)
+                _process_record(
+                    conn,
+                    run_id=run_id,
+                    record=record,
+                    counts=counts,
+                    source_root=source_root,
+                )
             conn.execute(
                 """
                 UPDATE ingest_sources

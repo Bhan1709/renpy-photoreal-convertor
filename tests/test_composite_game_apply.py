@@ -215,3 +215,16 @@ def test_missing_target_output_refuses_every_write(tmp_path: Path) -> None:
     ).fetchone()
     assert report[0] == 0
     assert "missing target output" in report[1]
+
+
+def test_stale_source_hash_refuses_every_write(tmp_path: Path) -> None:
+    conn, game, source = _fixture(tmp_path)
+    original = source.read_text(encoding="utf-8")
+    conn.execute("UPDATE sites SET source_hash = 'outdated' WHERE site_id = 'site1'")
+
+    result = apply_to_game(conn, "run", game, write=True)
+    assert not result.apply_ready
+    assert not result.written
+    assert any("stale source hash" in blocker for blocker in result.blockers)
+    assert source.read_text(encoding="utf-8") == original
+    assert not source.with_name("a.rpy.bak").exists()

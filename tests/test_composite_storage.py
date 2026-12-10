@@ -712,6 +712,23 @@ def test_attribute_free_say_is_nonvisual_not_a_missing_output(tmp_path: Path) ->
     assert row["status"] == "non-visual-noop"
 
 
+def test_ingest_records_decompiled_source_hashes(tmp_path: Path) -> None:
+    import hashlib
+
+    conn = _new_db(tmp_path)
+    game = tmp_path / "game"
+    game.mkdir()
+    source = game / "a.rpy"
+    source.write_text("label start:\n    show ha hb1\n", encoding="utf-8")
+    shard = _write_shard(tmp_path / "hashed.ndjson", _sample_records())
+    stats = ingest_shard(conn, "run", shard, source_root=game)
+    assert stats.complete
+    recorded = conn.execute(
+        "SELECT source_hash FROM sites WHERE source_file = 'game/a.rpy'"
+    ).fetchone()[0]
+    assert recorded == hashlib.sha256(source.read_bytes()).hexdigest()
+
+
 def test_v1_database_is_migrated_with_usage_output_links(tmp_path: Path) -> None:
     conn = sqlite3.connect(":memory:")
     conn.executescript(

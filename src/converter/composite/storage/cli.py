@@ -25,6 +25,7 @@ def ingest(
     database: Path = typer.Option(..., "--database", help="SQLite run database path."),  # noqa: B008
     run_id: str | None = typer.Option(None, "--run-id", help="Reuse/create a stable run ID."),
     provider: str = typer.Option("runtime", "--provider"),
+    source_root: Path | None = typer.Option(None, "--source-root", exists=True, file_okay=False, dir_okay=True),  # noqa: B008
     finalize: bool = typer.Option(False, "--finalize/--no-finalize", help="Attempt finalization after ingest."),
     require_apply_ready: bool = typer.Option(
         False, "--require-apply-ready/--no-require-apply-ready"
@@ -35,7 +36,7 @@ def ingest(
 
     conn = connect(database)
     info = create_run(conn, provider=provider, run_id=run_id)
-    stats = ingest_shard(conn, info.run_id, shard)
+    stats = ingest_shard(conn, info.run_id, shard, source_root=source_root)
     checks = database_checks(conn)
     result = finalize_run(conn, info.run_id, require_apply_ready=require_apply_ready) if finalize else None
     payload = {
