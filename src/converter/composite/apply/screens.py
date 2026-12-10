@@ -28,6 +28,15 @@ class InteractionBody:
     removed_adds: int
 
 
+@dataclass(frozen=True)
+class ScreenDefinition:
+    name: str
+    header: str
+    body: str
+    start_line: int
+    end_line: int
+
+
 @dataclass
 class _BodyNode:
     text: str
@@ -129,6 +138,33 @@ def extract_interaction_body(source: str) -> InteractionBody:
     root = _parse_body(source)
     removed = _remove_baked_adds(root)
     return InteractionBody("\n".join(_render_body(root.children)) + "\n", removed)
+
+
+def find_screen_definitions(source: str, name: str | None = None) -> tuple[ScreenDefinition, ...]:
+    """Locate top-level, single-line screen definitions and their source spans."""
+    lines = source.splitlines(keepends=True)
+    starts: list[tuple[int, re.Match[str]]] = []
+    for index, line in enumerate(lines):
+        if line[:1].isspace():
+            continue
+        match = _SCREEN_HEADER.fullmatch(line.strip())
+        if match is not None and (name is None or match.group(1) == name):
+            starts.append((index, match))
+    definitions: list[ScreenDefinition] = []
+    for start, match in starts:
+        end = start + 1
+        while end < len(lines) and (not lines[end].strip() or lines[end][:1].isspace()):
+            end += 1
+        definitions.append(
+            ScreenDefinition(
+                name=match.group(1),
+                header=lines[start].strip(),
+                body="".join(lines[start + 1 : end]),
+                start_line=start,
+                end_line=end,
+            )
+        )
+    return tuple(definitions)
 
 
 def _condition(overrides: dict[str, object]) -> str:

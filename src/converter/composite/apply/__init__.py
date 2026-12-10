@@ -17,22 +17,39 @@ from .renpy_emit import (
     image_name,
     output_relpath,
 )
-from .rewrite import RewriteResult, rewrite_file, rewrite_source
+from .rewrite import (
+    RewriteResult,
+    rewrite_file,
+    rewrite_screen_file,
+    rewrite_screen_source,
+    rewrite_source,
+)
 from .screens import (
     InteractionBody,
+    ScreenDefinition,
     emit_screen_wrapper,
     emit_screen_wrapper_from_body,
     extract_interaction_body,
+    find_screen_definitions,
 )
-from .verify import missing_outputs, records_for_definition, verify_application_matrix
+from .verify import (
+    RenpyCompileResult,
+    compile_renpy_project,
+    missing_outputs,
+    records_for_definition,
+    verify_application_matrix,
+)
 
 __all__ = [
     "ApplicationMatrix",
     "DispatchState",
     "InteractionBody",
+    "RenpyCompileResult",
     "RewriteResult",
+    "ScreenDefinition",
     "SubstitutionRecord",
     "SubstitutionStatus",
+    "compile_renpy_project",
     "emit_definition_dispatch",
     "emit_direct_site",
     "emit_image_definition",
@@ -40,6 +57,7 @@ __all__ = [
     "emit_screen_wrapper_from_body",
     "emit_site_statement",
     "extract_interaction_body",
+    "find_screen_definitions",
     "image_name",
     "load_application_matrix",
     "load_definition_states",
@@ -47,6 +65,8 @@ __all__ = [
     "output_relpath",
     "records_for_definition",
     "rewrite_file",
+    "rewrite_screen_file",
+    "rewrite_screen_source",
     "rewrite_source",
     "state_image_name",
     "verify_application_matrix",

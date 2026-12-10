@@ -2,10 +2,79 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 from .matrix import ApplicationMatrix
 from .model import SubstitutionRecord
+
+
+@dataclass(frozen=True)
+class RenpyCompileResult:
+    returncode: int
+    output: str
+    command: tuple[str, ...]
+
+
+def compile_renpy_project(
+    project_dir: Path,
+    *,
+    runtime_python: Path,
+    launcher: Path,
+    runtime_base: Path,
+    savedir: Path | None = None,
+    timeout_s: float = 120.0,
+) -> RenpyCompileResult:
+    """Compile a disposable project with its real Ren'Py runtime.
+
+    ``project_dir`` contains a ``game`` directory and must not be the runtime's
+    own game. Compilation artifacts and isolated saves stay in that project.
+    """
+    project = project_dir.resolve()
+    base = runtime_base.resolve()
+    if project in (base, (base / "game").resolve()):
+        raise ValueError("refusing to compile into the runtime's own game directory")
+    if not (project / "game").is_dir():
+        raise ValueError(f"project has no game directory: {project}")
+    saves = (savedir or project / "saves").resolve()
+    command = (
+        str(runtime_python.resolve()),
+        str(launcher.resolve()),
+        str(project),
+        "compile",
+        "--savedir",
+        str(saves),
+    )
+    env = os.environ.copy()
+    env.update(
+        {
+            "SDL_AUDIODRIVER": "dummy",
+            "RENPY_LESS_UPDATES": "1",
+            "PYTHONIOENCODING": "utf-8",
+        }
+    )
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=base,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        output = exc.stdout or ""
+        if isinstance(output, bytes):
+            output = output.decode("utf-8", errors="replace")
+        return RenpyCompileResult(124, output, command)
+    return RenpyCompileResult(completed.returncode, completed.stdout, command)
 
 
 def missing_outputs(matrix: ApplicationMatrix, *, root: Path | None = None) -> tuple[str, ...]:

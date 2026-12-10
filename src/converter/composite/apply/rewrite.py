@@ -12,8 +12,10 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .dispatch import DispatchState
 from .model import SubstitutionRecord
 from .renpy_emit import emit_image_definition, emit_site_statement, image_name
+from .screens import emit_screen_wrapper_from_body, find_screen_definitions
 
 
 @dataclass(frozen=True)
@@ -106,6 +108,103 @@ def rewrite_source(
         source_hash_before=_sha(source),
         source_hash_after=_sha(new_source),
     )
+
+
+def rewrite_screen_source(
+    source: str,
+    *,
+    source_file: str,
+    screen_name: str,
+    states: tuple[DispatchState, ...],
+    game_folder: Path | None = None,
+) -> RewriteResult:
+    """Replace one screen definition while leaving all call/show sites intact."""
+    interaction_name = f"ce_{screen_name}_interactions"
+    if find_screen_definitions(source, interaction_name):
+        return RewriteResult(
+            source=source,
+            edits=(),
+            image_definitions=(),
+            source_hash_before=_sha(source),
+            source_hash_after=_sha(source),
+        )
+
+    definitions = find_screen_definitions(source, screen_name)
+    if len(definitions) != 1:
+        detail = "not found" if not definitions else "multiple definitions found"
+        return RewriteResult(
+            source=source,
+            edits=(),
+            image_definitions=(),
+            blocked=(f"{source_file}: screen {screen_name}: {detail}",),
+            source_hash_before=_sha(source),
+            source_hash_after=_sha(source),
+        )
+
+    definition = definitions[0]
+    try:
+        generated = emit_screen_wrapper_from_body(
+            definition.header,
+            definition.body,
+            states,
+            game_folder=game_folder,
+        )
+    except (TypeError, ValueError) as exc:
+        return RewriteResult(
+            source=source,
+            edits=(),
+            image_definitions=(),
+            blocked=(f"{source_file}:{definition.start_line + 1}: {exc}",),
+            source_hash_before=_sha(source),
+            source_hash_after=_sha(source),
+        )
+
+    lines = source.splitlines(keepends=True)
+    end = definition.end_line
+    while end > definition.start_line + 1 and not lines[end - 1].strip():
+        end -= 1
+    before = "".join(lines[definition.start_line : end])
+    after = generated
+    lines[definition.start_line : end] = after.splitlines(keepends=True)
+    new_source = "".join(lines)
+    edit = SourceEdit(source_file, definition.start_line + 1, before, after)
+    return RewriteResult(
+        source=new_source,
+        edits=(edit,),
+        image_definitions=tuple(
+            line for line in generated.splitlines() if line.startswith("image ")
+        ),
+        source_hash_before=_sha(source),
+        source_hash_after=_sha(new_source),
+    )
+
+
+def rewrite_screen_file(
+    path: Path,
+    *,
+    screen_name: str,
+    states: tuple[DispatchState, ...],
+    game_folder: Path | None = None,
+    write: bool = False,
+) -> RewriteResult:
+    """Atomically wrap one screen in a source file, retaining a backup."""
+    original = path.read_text(encoding="utf-8")
+    result = rewrite_screen_source(
+        original,
+        source_file=str(path),
+        screen_name=screen_name,
+        states=states,
+        game_folder=game_folder,
+    )
+    if not write or result.source == original:
+        return result
+    backup = path.with_name(path.name + ".bak")
+    if not backup.exists():
+        backup.write_text(original, encoding="utf-8", newline="\n")
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(result.source, encoding="utf-8", newline="\n")
+    os.replace(temporary, path)
+    return result
 
 
 def rewrite_file(

@@ -2,9 +2,13 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pytest
 
 from converter.composite.apply.dispatch import DispatchState, state_image_name
+from converter.composite.apply.rewrite import rewrite_screen_file, rewrite_screen_source
 from converter.composite.apply.screens import (
     emit_screen_wrapper,
     emit_screen_wrapper_from_body,
@@ -134,8 +138,102 @@ def test_interaction_extraction_removes_add_property_blocks() -> None:
     assert 'text "retained"' in extracted.source
 
 
+def test_screen_source_rewrite_is_idempotent_and_keeps_call_sites(tmp_path: Path) -> None:
+    original = (
+        "screen ghXS1:\n"
+        '    add "old/background.png"\n'
+        "    imagebutton:\n"
+        '        idle "gui/button.png"\n'
+        '        action SetVariable("frame", 1)\n'
+        "\n"
+        "label start:\n"
+        "    call screen ghXS1\n"
+    )
+    result = rewrite_screen_source(
+        original,
+        source_file="game/xxx.rpy",
+        screen_name="ghXS1",
+        states=_states(),
+    )
+    assert result.blocked == ()
+    assert len(result.edits) == 1
+    assert "old/background.png" not in result.source
+    assert "    call screen ghXS1\n" in result.source
+    assert "screen ce_ghXS1_interactions:" in result.source
+    assert 'action SetVariable("frame", 1)' in result.source
+
+    second = rewrite_screen_source(
+        result.source,
+        source_file="game/xxx.rpy",
+        screen_name="ghXS1",
+        states=_states(),
+    )
+    assert second.edits == ()
+    assert second.blocked == ()
+    assert second.source == result.source
+    assert second.source_hash_after == result.source_hash_after
+
+    path = tmp_path / "xxx.rpy"
+    path.write_text(original, encoding="utf-8")
+    written = rewrite_screen_file(path, screen_name="ghXS1", states=_states(), write=True)
+    assert path.read_text(encoding="utf-8") == written.source
+    assert path.with_name("xxx.rpy.bak").read_text(encoding="utf-8") == original
+    assert not path.with_name("xxx.rpy.tmp").exists()
+
+
+def test_screen_source_rewrite_blocks_unsafe_layout_without_changes() -> None:
+    original = (
+        "screen unsafe:\n"
+        "    vbox:\n"
+        '        add "old.png"\n'
+        '        text "keep"\n'
+    )
+    result = rewrite_screen_source(
+        original,
+        source_file="game/unsafe.rpy",
+        screen_name="unsafe",
+        states=_states(),
+    )
+    assert result.source == original
+    assert result.edits == ()
+    assert "inside a layout or interaction" in result.blocked[0]
+
+
 def test_screen_wrapper_requires_valid_header_and_retained_body() -> None:
     with pytest.raises(ValueError, match="invalid screen header"):
         emit_screen_wrapper("screen bad-name:", "    pass", _states())
     with pytest.raises(ValueError, match="non-empty retained body"):
         emit_screen_wrapper("screen empty:", "  \n", _states())
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_ENGINE_SMOKE") != "1",
+    reason="engine-backed screen compilation; set RUN_ENGINE_SMOKE=1 to run",
+)
+def test_generated_screen_compiles_with_real_renpy(tmp_path: Path) -> None:
+    from converter.composite.apply.verify import compile_renpy_project
+    from converter.composite.config import load_composite_config
+
+    config = load_composite_config()
+    assert config.runtime_executable is not None
+    game = tmp_path / "game"
+    game.mkdir()
+    generated = emit_screen_wrapper_from_body(
+        "screen ghXS1:",
+        'add "old.png"\n'
+        "imagebutton:\n"
+        '    idle "gui/button.png"\n'
+        '    action SetVariable("frame", 1)\n',
+        _states(),
+    )
+    (game / "screen_test.rpy").write_text(
+        generated + "\nlabel start:\n    call screen ghXS1\n",
+        encoding="utf-8",
+    )
+    result = compile_renpy_project(
+        tmp_path,
+        runtime_python=config.runtime_executable,
+        launcher=config.runtime_base / config.launcher_name,
+        runtime_base=config.runtime_base,
+    )
+    assert result.returncode == 0, result.output
