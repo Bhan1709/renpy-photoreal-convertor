@@ -20,7 +20,10 @@ run = "uv run pytest"
 
 [tasks.test-integration]
 description = "Run opt-in engine-backed smoke/integration tests"
-run = "RUN_ENGINE_SMOKE=1 uv run pytest tests/test_composite_playthrough_smoke.py tests/test_composite_explorer_spike.py tests/test_composite_explorer_vertical_slice.py -q"
+run = "uv run pytest tests/test_composite_playthrough_smoke.py tests/test_composite_explorer_spike.py tests/test_composite_explorer_vertical_slice.py -q"
+
+[tasks.test-integration.env]
+RUN_ENGINE_SMOKE = "1"
 
 [tasks.check]
 description = "Run tests, lint, and type checks"
