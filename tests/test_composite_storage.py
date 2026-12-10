@@ -733,6 +733,55 @@ def test_direct_file_usage_resolves_without_registry_definition(tmp_path: Path) 
     assert row["output_path"].endswith("a.png")
 
 
+def test_native_screen_without_visual_dependencies_is_nonvisual(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["kind"] = "screen"
+    records[1]["name"] = records[1]["tag"] = "nativeScreen"
+    records[1]["renderable"] = False
+    records[1]["gui"] = {"total_assets": 0}
+    records[1]["uses_images"] = []
+    records[1]["uses_images_static"] = []
+    records[1]["art_guards"] = []
+    records[1]["states"] = records[1]["states"][:1]
+    records[1]["states"][0]["status"] = "skipped"
+    records[1]["states"][0]["components"] = []
+    records[1]["states"][0].pop("output_path")
+    records[2]["statement"] = "show_screen"
+    records[2]["name"] = records[2]["tag"] = "nativeScreen"
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "native_screen.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "non-visual-noop"
+
+    conn.execute(
+        "UPDATE definitions SET metadata_json = json_set(metadata_json, '$.gui.total_assets', 1)"
+    )
+    result = refresh_substitution_matrix(conn, "run")
+    assert result.blocked_usages == 1
+
+    conn.execute(
+        "UPDATE definitions SET metadata_json = json_set(metadata_json, '$.gui.total_assets', 0)"
+    )
+    conn.execute(
+        "UPDATE states SET components_json = '[{\"source\": \"story.png\"}]'"
+    )
+    result = refresh_substitution_matrix(conn, "run")
+    assert result.blocked_usages == 1
+
+    conn.execute("UPDATE definitions SET kind = 'layeredimage'")
+    conn.execute("UPDATE sites SET statement = 'show'")
+    conn.execute("UPDATE states SET components_json = '[]'")
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "non-visual-noop"
+
+
 def test_attribute_free_say_is_nonvisual_not_a_missing_output(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()

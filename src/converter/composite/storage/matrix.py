@@ -87,6 +87,36 @@ def _is_nonvisual_usage(usage: sqlite3.Row, definition: dict[str, Any]) -> bool:
     return False
 
 
+def _is_empty_nonvisual_definition(
+    usage: sqlite3.Row,
+    definition: dict[str, Any],
+) -> bool:
+    """Empty definitions and native text/button-only screens need no composite."""
+    if usage["statement"] not in ("show", "scene", "show_screen"):
+        return False
+    row = definition.get("row")
+    metadata = definition.get("metadata") or {}
+    if row is None or metadata.get("renderable") is not False:
+        return False
+    gui = metadata.get("gui") or {}
+    if gui.get("total_assets") not in (None, 0):
+        return False
+    if (
+        metadata.get("uses_images")
+        or metadata.get("uses_images_static")
+        or metadata.get("art_guards")
+    ):
+        return False
+    for state in definition.get("states") or []:
+        try:
+            components = json.loads(state["row"]["components_json"] or "[]")
+        except json.JSONDecodeError:
+            return False
+        if any(component.get("source") for component in components if isinstance(component, dict)):
+            return False
+    return True
+
+
 def _direct_asset_result(
     usage: sqlite3.Row,
     game_folder: Any,
@@ -326,7 +356,7 @@ def refresh_substitution_matrix(
                 status = "gui-filtered"
                 strategy = "gui-filtered"
                 gui_filtered += 1
-            elif _is_nonvisual_usage(usage, definition):
+            elif _is_empty_nonvisual_definition(usage, definition) or _is_nonvisual_usage(usage, definition):
                 status = "non-visual-noop"
                 strategy = "non-visual-noop"
                 non_visual += 1
