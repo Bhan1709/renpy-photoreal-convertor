@@ -13,6 +13,8 @@ Record types (every record carries ``type`` and ``protocol``):
 
 - ``meta``            run lifecycle (started/done) with counts, timing, RSS
 - ``route_event``     one dispatched canonical event group (capture + replay)
+- ``scene_event``     actual master-layer open/change/close with ordered evidence
+- ``say_event``       actual executed Say node, speaker, text, and source site
 - ``decision``        execution observation at the interactUI decision
 - ``child``           execution observation at the post-action child state
 - ``checkpoint``      in-memory checkpoint evidence (freeze/dump + aux)
@@ -53,6 +55,8 @@ from .models import (
 REQUIRED_FIELDS: Mapping[str, tuple[str, ...]] = MappingProxyType({
     "meta": ("event",),
     "route_event": ("ordinal", "kind", "guard", "events"),
+    "scene_event": ("kind", "order", "components"),
+    "say_event": ("order", "speaker", "text", "site"),
     "decision": ("exec", "situation"),
     "child": ("exec", "situation"),
     "checkpoint": ("n", "bytes", "at"),
@@ -155,6 +159,13 @@ def validate_record(rec: dict[str, Any]) -> str | None:
             for key in ("reason", "counts"):
                 if key not in rec:
                     return f"meta done missing {key!r}"
+    if rtype == "scene_event":
+        if rec.get("kind") not in ("scene-open", "scene-change", "scene-close"):
+            return "scene_event kind must be open/change/close"
+        if not isinstance(rec.get("order"), int) or not isinstance(rec.get("components"), list):
+            return "scene_event order/components must be int/list"
+    if rtype == "say_event" and not isinstance(rec.get("order"), int):
+        return "say_event order must be an int"
     if rtype == "visual_state":
         if rec.get("at") not in VISUAL_AT:
             return f"visual_state at must be one of {VISUAL_AT}"

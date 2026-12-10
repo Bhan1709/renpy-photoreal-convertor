@@ -19,10 +19,12 @@ from .dialogues import (
     create_scene_instance,
     select_scene_dialogues,
 )
+from .ingest import AssociationIngestStats, ingest_association_shard
 from .scenes import SceneEvent, SceneTimeline, apply_scene_events
 
 __all__ = [
     "AssociateDefinitionInput",
+    "AssociationIngestStats",
     "CharacterInput",
     "DialogueInput",
     "SceneEvent",
@@ -34,6 +36,7 @@ __all__ = [
     "associate_definition_characters",
     "association_coverage",
     "create_scene_instance",
+    "ingest_association_shard",
     "normalize_alias",
     "register_character",
     "resolve_speaker",

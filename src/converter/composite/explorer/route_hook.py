@@ -130,6 +130,10 @@ init 999 python:
     _RS.cooldown = 0
     _RS.wait_ticks = 0
     _RS.attempts = {}
+    _RS.assoc_order = 0
+    _RS.assoc_scene_key = None
+    _RS.assoc_last_say = None
+    _RS.pending_say = None
     _RS.groups = []                # witness event groups (capture)
     _RS.replay_groups = []         # witness groups to replay
     _RS.replay_idx = 0
@@ -672,6 +676,75 @@ init 999 python:
         }
         _RS.timing["obs_s"].append(time.time() - t0)
         return obs
+
+    def _rts_assoc_next_order():
+        _RS.assoc_order += 1
+        return _RS.assoc_order
+
+    def _rts_assoc_node_site(node):
+        context = renpy.game.context()
+        label_obj = getattr(context, "current_label", None)
+        label = getattr(label_obj, "name", None)
+        if label is None and isinstance(label_obj, _str):
+            label = label_obj
+        return {
+            "file": _rts_safe_str(getattr(node, "filename", "?")),
+            "line": getattr(node, "linenumber", 0),
+            "label": label,
+        }
+
+    def _rts_association_observe():
+        if _RS.shard is None:
+            return
+        raw_components = _rts_layer_components("master")
+        components = []
+        for component in raw_components:
+            components.append({
+                key: component.get(key)
+                for key in ("layer", "index", "tag", "name", "kind", "source", "screen")
+                if component.get(key) is not None
+            })
+        scene_key = json.dumps(components, sort_keys=True, default=str)
+        if components and scene_key != _RS.assoc_scene_key:
+            kind = "scene-open" if _RS.assoc_scene_key is None else "scene-change"
+            _rts_emit({
+                "type": "scene_event",
+                "kind": kind,
+                "order": _rts_assoc_next_order(),
+                "components": components,
+                "site": _rts_assoc_node_site(renpy.game.context().current),
+            })
+            _RS.assoc_scene_key = scene_key
+        elif not components and _RS.assoc_scene_key is not None:
+            _rts_emit({
+                "type": "scene_event",
+                "kind": "scene-close",
+                "order": _rts_assoc_next_order(),
+                "components": [],
+            })
+            _RS.assoc_scene_key = None
+
+        pending = _RS.pending_say
+        if not isinstance(pending, _dict):
+            _RS.assoc_last_say = None
+            return
+        speaker_raw = pending.get("speaker")
+        text = _rts_safe_str(pending.get("text") or "")
+        site = pending.get("site") or {}
+        say_key = (site.get("file"), site.get("line"), speaker_raw, text)
+        if say_key == _RS.assoc_last_say:
+            return
+        _RS.assoc_last_say = say_key
+        _rts_emit({
+            "type": "say_event",
+            "order": _rts_assoc_next_order(),
+            "speaker": speaker_raw,
+            "speaker_resolved": pending.get("speaker_resolved"),
+            "text": pending.get("text") or text,
+            "site": site,
+            "attributes": pending.get("attributes") or [],
+        })
+        _RS.pending_say = None
 
     def _rts_situation():
         c = renpy.game.context()
@@ -1426,6 +1499,14 @@ init 999 python:
             "witness_groups": _len(_RS.groups),
             "replay_groups_done": _RS.replay_idx,
         }
+        if _RS.mode == "capture" and _RS.assoc_scene_key is not None:
+            _rts_emit({
+                "type": "scene_event",
+                "kind": "scene-close",
+                "order": _rts_assoc_next_order(),
+                "components": [],
+            })
+            _RS.assoc_scene_key = None
         _rts_emit({
             "type": "meta",
             "event": "done",
@@ -1521,6 +1602,8 @@ init 999 python:
         st.interactions += 1
         st.last_interaction_at = time.time()
         try:
+            if st.mode == "capture" and st.phase != "boot":
+                _rts_association_observe()
             if st.phase == "boot":
                 if renpy.get_screen("main_menu"):
                     _rts_open_shard()
@@ -1759,6 +1842,48 @@ init 999 python:
                 "phase": st.phase,
                 "error": traceback.format_exc()[-900:],
             })
+
+    # Capture the executed Say node before it enters its interaction. During
+    # the interaction context.current is not reliably that node, which made a
+    # context-only observer miss every dialogue line in the real slice.
+    _rts_original_say_execute = renpy.ast.Say.execute
+
+    def _rts_say_execute_with_evidence(self):
+        if _RS.mode == "capture":
+            speaker_raw = getattr(self, "who", None)
+            resolved = None
+            try:
+                who = renpy.ast.eval_who(speaker_raw, getattr(self, "who_fast", False))
+                if isinstance(who, _str):
+                    resolved = who
+                elif who is not None:
+                    resolved = (
+                        getattr(who, "name", None)
+                        or getattr(who, "who", None)
+                        or _rts_safe_str(who)
+                    )
+            except Exception:
+                resolved = None
+            text = getattr(self, "what", "") or ""
+            if renpy.config.say_menu_text_filter:
+                text = renpy.config.say_menu_text_filter(text)
+            _RS.pending_say = {
+                "speaker": speaker_raw,
+                "speaker_resolved": resolved,
+                "text": text,
+                "site": _rts_assoc_node_site(self),
+                "attributes": _list(getattr(self, "attributes", None) or []),
+            }
+        completed = False
+        try:
+            result = _rts_original_say_execute(self)
+            completed = True
+            return result
+        finally:
+            if _RS.mode == "capture" and completed and not getattr(self, "interact", True):
+                _rts_association_observe()
+
+    renpy.ast.Say.execute = _rts_say_execute_with_evidence
 
     config.interact_callbacks.append(_rts_interact_cb)
     config.periodic_callbacks.append(_rts_periodic_cb)

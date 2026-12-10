@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from pathlib import Path
 
@@ -21,6 +22,7 @@ from converter.composite.associate.dialogues import (
     create_scene_instance,
     select_scene_dialogues,
 )
+from converter.composite.associate.ingest import ingest_association_shard
 from converter.composite.associate.scenes import SceneEvent, apply_scene_events
 from converter.composite.storage import connect, create_run
 
@@ -206,6 +208,114 @@ def test_scene_timeline_does_not_carry_dialogue_across_scene_changes(tmp_path: P
         row["reason"] for row in conn.execute("SELECT reason FROM association_reviews")
     }
     assert "orphaned-dialogue" in reasons
+
+
+def test_actual_event_shard_ingests_scene_dialogues_idempotently(tmp_path: Path) -> None:
+    conn = _db(tmp_path)
+    amber = register_character(conn, "run", CharacterInput("a", "Amber", "am"))
+    conn.execute(
+        """
+        INSERT INTO definitions(
+            definition_id, definition_key, run_id, name, tag, kind, standalone_role, raw_json
+        ) VALUES ('bg1', 'bg1', 'run', 'bgHome', 'bgHome', 'layeredimage', 'full-composite', '{}')
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO states(
+            state_id, definition_id, state_key, visual_key, components_json,
+            coverage, integrity, standalone_eligibility, status, output_path
+        ) VALUES ('s1', 'bg1', 's1', 'visual', '[]', 'runtime-resolved',
+                  'valid', 'full-composite', 'rendered', 'out/bg.webp')
+        """
+    )
+    records = [
+        {
+            "type": "scene_event",
+            "kind": "scene-open",
+            "order": 1,
+            "components": [{"tag": "bgHome", "name": "bgHome", "source": "bg.jpg"}],
+            "site": {"file": "game/a.rpyc", "line": 1, "label": "start"},
+        },
+        {
+            "type": "say_event",
+            "order": 2,
+            "speaker": "a",
+            "speaker_resolved": "Amber",
+            "text": "Actual line",
+            "site": {"file": "game/a.rpyc", "line": 2, "label": "start"},
+        },
+        {
+            "type": "say_event",
+            "order": 3,
+            "speaker": None,
+            "speaker_resolved": None,
+            "text": "Actual narration",
+            "site": {"file": "game/a.rpyc", "line": 3, "label": "start"},
+        },
+        {"type": "scene_event", "kind": "scene-close", "order": 4, "components": []},
+        {
+            "type": "say_event",
+            "order": 5,
+            "speaker": "a",
+            "text": "Orphan",
+            "site": {"file": "game/a.rpyc", "line": 4, "label": "start"},
+        },
+    ]
+    shard = tmp_path / "association.ndjson"
+    shard.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+
+    stats = ingest_association_shard(conn, "run", shard)
+    assert (stats.scene_events, stats.say_events, stats.scenes, stats.dialogues) == (2, 3, 1, 2)
+    assert stats.open_reviews == 1
+    scene = conn.execute("SELECT definition_id, state_id FROM scenes").fetchone()
+    assert tuple(scene) == ("bg1", "s1")
+    resolved = conn.execute(
+        "SELECT character_id FROM dialogues WHERE text = 'Actual line'"
+    ).fetchone()
+    assert resolved[0] == amber
+    assert conn.execute(
+        "SELECT is_narrator FROM dialogues WHERE text = 'Actual narration'"
+    ).fetchone()[0] == 1
+
+    repeated = ingest_association_shard(conn, "run", shard)
+    assert repeated.dialogues == 2
+    assert repeated.open_reviews == 1
+    assert conn.execute("SELECT COUNT(*) FROM scene_instances").fetchone()[0] == 1
+
+
+def test_ambiguous_actual_scene_creates_review_instead_of_borrowing(tmp_path: Path) -> None:
+    conn = _db(tmp_path)
+    conn.execute(
+        """
+        INSERT INTO definitions(
+            definition_id, definition_key, run_id, name, tag, kind, standalone_role, raw_json
+        ) VALUES ('bg1', 'bg1', 'run', 'bgA', 'bg', 'layeredimage', 'full-composite', '{}'),
+                 ('bg2', 'bg2', 'run', 'bgB', 'bg', 'layeredimage', 'full-composite', '{}')
+        """
+    )
+    shard = tmp_path / "ambiguous.ndjson"
+    records = [
+        {
+            "type": "scene_event",
+            "kind": "scene-open",
+            "order": 1,
+            "components": [{"tag": "bg", "name": "bg"}],
+        },
+        {
+            "type": "say_event",
+            "order": 2,
+            "speaker": None,
+            "text": "Unassociated",
+            "site": {"file": "game/a.rpyc", "line": 2, "label": "start"},
+        },
+    ]
+    shard.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
+    stats = ingest_association_shard(conn, "run", shard)
+    assert stats.scenes == 0
+    assert stats.dialogues == 0
+    reasons = {row[0] for row in conn.execute("SELECT reason FROM association_reviews")}
+    assert reasons == {"ambiguous-scene", "orphaned-dialogue"}
 
 
 def test_unknown_character_association_is_rejected(tmp_path: Path) -> None:

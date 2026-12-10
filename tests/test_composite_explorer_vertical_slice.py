@@ -809,6 +809,19 @@ def test_vertical_slice_capture_replay_on_real_game(tmp_path) -> None:
         f"{detail} tail={result.replay.log_tail[-1500:] if result.replay else ''}"
     )
 
+    scene_events = [r for r in result.capture.records if r.get("type") == "scene_event"]
+    say_events = [r for r in result.capture.records if r.get("type") == "say_event"]
+    assert scene_events, "actual master-layer scene events are missing"
+    assert say_events, "executed Say events are missing"
+    orders = [
+        r["order"]
+        for r in result.capture.records
+        if r.get("type") in ("scene_event", "say_event")
+    ]
+    assert orders == sorted(set(orders)), "association execution order is not strictly increasing"
+    assert any(r.get("speaker") for r in say_events)
+    assert any(r.get("speaker") is None for r in say_events)
+
     # Route evidence: witness file with semantic actions AND canonical events.
     assert result.witness_path is not None and result.witness_path.exists()
     witness = json.loads(result.witness_path.read_text(encoding="utf-8"))
