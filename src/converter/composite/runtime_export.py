@@ -4863,11 +4863,14 @@ init 999 python hide:
         # and a global bound: interactUI alone jumps to ~70 click-only labels
         # from 90 sites, and every site's store would be a faithful seed. The
         # caps keep the walk bounded; exceeding them is counted, not silent.
-        _CE_CARRIED_SITE_CAP = 12
+        _CE_CARRIED_SITE_CAP = int(os.environ.get("RENPY_EXPORT_CARRIED_SITE_CAP", "12"))
         # 16000: the grounded second pass seeds the same pairs again with
         # grounded projections (each now distinguished by the grounding
-        # marker) — 8000 left later screens' pairs starved.
-        _CE_CARRIED_TOTAL_CAP = 16000
+        # marker) — 8000 left later screens' pairs starved. Larger finite
+        # budgets are explicit operator decisions and remain visible in coverage.
+        _CE_CARRIED_TOTAL_CAP = int(os.environ.get("RENPY_EXPORT_CARRIED_TOTAL_CAP", "16000"))
+        if _CE_CARRIED_SITE_CAP < 1 or _CE_CARRIED_TOTAL_CAP < 1:
+            raise ValueError("carried seed caps must be positive")
 
         _ce_label_assign_cache: dict = {}
 
