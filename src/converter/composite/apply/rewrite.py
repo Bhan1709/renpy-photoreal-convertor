@@ -65,6 +65,12 @@ def rewrite_source(
         by_line[record.source_line] = record
 
     for record in by_line.values():
+        name = image_name(record)
+        if any(name in line for line in lines):
+            # Our own declarations may have shifted the original source line.
+            # Stable generated identity makes repeated application a no-op.
+            definitions[name] = emit_image_definition(record, game_folder=game_folder)
+            continue
         index = record.source_line - 1
         if index < 0 or index >= len(lines):
             blocked.append(f"{record.source_file}:{record.source_line}: source line out of range")
@@ -80,11 +86,6 @@ def rewrite_source(
                 f"{record.source_file}:{record.source_line}: statement mismatch "
                 f"({statement} != {record.statement})"
             )
-            continue
-        name = image_name(record)
-        if name in before:
-            # Already rewritten: idempotent no-op, but keep the declaration.
-            definitions[name] = emit_image_definition(record, game_folder=game_folder)
             continue
         after = before[: len(before) - len(stripped)] + emit_site_statement(record) + (
             "\n" if before.endswith("\n") else ""

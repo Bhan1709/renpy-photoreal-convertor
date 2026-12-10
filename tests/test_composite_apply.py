@@ -198,6 +198,7 @@ def test_direct_rewrite_is_idempotent_and_preserves_other_statements(tmp_path: P
 
     second = rewrite_source(result.source, [record])
     assert second.edits == ()
+    assert second.blocked == ()
     assert second.source.count("show ce_") == 1
 
 

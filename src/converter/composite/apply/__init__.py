@@ -8,6 +8,12 @@ from .dispatch import (
     load_definition_states,
     state_image_name,
 )
+from .game import (
+    GameApplication,
+    GeneratedSource,
+    SourceApplication,
+    apply_to_game,
+)
 from .matrix import ApplicationMatrix, load_application_matrix
 from .model import SubstitutionRecord, SubstitutionStatus
 from .renpy_emit import (
@@ -43,12 +49,16 @@ from .verify import (
 __all__ = [
     "ApplicationMatrix",
     "DispatchState",
+    "GameApplication",
+    "GeneratedSource",
     "InteractionBody",
     "RenpyCompileResult",
     "RewriteResult",
     "ScreenDefinition",
+    "SourceApplication",
     "SubstitutionRecord",
     "SubstitutionStatus",
+    "apply_to_game",
     "compile_renpy_project",
     "emit_definition_dispatch",
     "emit_direct_site",

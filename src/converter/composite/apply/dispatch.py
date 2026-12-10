@@ -190,7 +190,8 @@ def emit_definition_dispatch(
     lines.extend(
         [
             f"        raise Exception({message!r} % ({{{values}}},))",
-            f"image {image_name} = DynamicDisplayable({function_name})",
+            "init 1000:",
+            f"    image {image_name} = DynamicDisplayable({function_name})",
         ]
     )
     return "\n".join(lines) + "\n"

@@ -1,0 +1,265 @@
+"""Dry-run-first application of a SQLite substitution matrix to a game copy."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
+
+from ..storage.db import stable_hash
+from .dispatch import (
+    DispatchState,
+    _relpath,
+    emit_definition_dispatch,
+    load_definition_states,
+)
+from .matrix import ApplicationMatrix, load_application_matrix
+from .model import SubstitutionRecord
+from .renpy_emit import output_relpath
+from .rewrite import RewriteResult, rewrite_screen_source, rewrite_source
+from .screens import find_screen_definitions
+
+
+@dataclass(frozen=True)
+class SourceApplication:
+    path: Path
+    result: RewriteResult
+
+
+@dataclass(frozen=True)
+class GeneratedSource:
+    path: Path
+    content: str
+
+
+@dataclass(frozen=True)
+class GameApplication:
+    run_id: str
+    game_folder: Path
+    matrix: ApplicationMatrix
+    sources: tuple[SourceApplication, ...]
+    generated: tuple[GeneratedSource, ...]
+    blockers: tuple[str, ...]
+    unchanged: tuple[str, ...]
+    apply_ready: bool
+    written: bool
+
+
+def _source_path(game_folder: Path, source_file: str) -> Path:
+    normalized = source_file.replace("\\", "/")
+    pure = PurePosixPath(normalized)
+    if pure.is_absolute() or ".." in pure.parts:
+        raise ValueError(f"unsafe source path: {source_file}")
+    parts = list(pure.parts)
+    if parts and parts[0].lower() == "game":
+        parts.pop(0)
+    if not parts:
+        raise ValueError(f"empty source path: {source_file}")
+    name = parts[-1]
+    for suffix in (".rpymc", ".rpyc"):
+        if name.endswith(suffix):
+            name = name[: -len(suffix)] + ".rpy"
+            break
+    parts[-1] = name
+    if not name.endswith(".rpy"):
+        raise ValueError(f"source is not a decompiled .rpy file: {source_file}")
+    path = (game_folder / Path(*parts)).resolve()
+    try:
+        path.relative_to(game_folder.resolve())
+    except ValueError as exc:
+        raise ValueError(f"source escapes game folder: {source_file}") from exc
+    return path
+
+
+def _target_output(game_folder: Path, relpath: str) -> Path:
+    path = (game_folder / relpath).resolve()
+    try:
+        path.relative_to(game_folder.resolve())
+    except ValueError as exc:
+        raise ValueError(f"output escapes game folder: {relpath}") from exc
+    return path
+
+
+def _definition_name(conn: sqlite3.Connection, definition_id: str) -> str:
+    row = conn.execute(
+        "SELECT name FROM definitions WHERE definition_id = ?", (definition_id,)
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"unknown definition: {definition_id}")
+    return str(row[0])
+
+
+def _atomic_text_write(path: Path, content: str) -> None:
+    if path.exists() and path.read_text(encoding="utf-8") == content:
+        return
+    if path.exists():
+        backup = path.with_name(path.name + ".bak")
+        if not backup.exists():
+            backup.write_text(path.read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+    temporary = path.with_name(path.name + ".tmp")
+    temporary.write_text(content, encoding="utf-8", newline="\n")
+    os.replace(temporary, path)
+
+
+def _check_state_outputs(
+    game_folder: Path,
+    definition_id: str,
+    states: tuple[DispatchState, ...],
+) -> list[str]:
+    blockers: list[str] = []
+    for state in states:
+        target = _target_output(game_folder, _relpath(state.output_path, game_folder))
+        if not target.is_file():
+            blockers.append(f"{definition_id}: missing target output for {state.state_id}: {target}")
+    return blockers
+
+
+def apply_to_game(
+    conn: sqlite3.Connection,
+    run_id: str,
+    game_folder: Path,
+    *,
+    write: bool = False,
+) -> GameApplication:
+    """Plan every edit, then write only when the complete application is ready."""
+    game_folder = game_folder.resolve()
+    matrix = load_application_matrix(conn, run_id, game_folder=game_folder)
+    blockers = list(matrix.blockers)
+    if not matrix.apply_ready:
+        blockers.append("run or substitution matrix is not apply-ready")
+    unchanged: list[str] = []
+    direct: dict[Path, list[SubstitutionRecord]] = {}
+    dispatch_definitions: set[str] = set()
+    screen_definitions: set[str] = set()
+
+    for record in matrix.records:
+        if record.status in ("non-visual-noop", "gui-filtered", "direct-file", "nested-parent"):
+            unchanged.append(f"{record.usage_id}: {record.status}")
+            continue
+        if not record.apply_eligible:
+            continue
+        if record.strategy == "screen-wrapper" and record.definition_id:
+            screen_definitions.add(record.definition_id)
+        elif record.status == "definition-dispatch" and record.definition_id:
+            if record.statement not in ("show", "scene"):
+                blockers.append(
+                    f"{record.source_file}:{record.source_line}: "
+                    f"{record.statement} needs a dedicated dispatch adapter"
+                )
+            else:
+                dispatch_definitions.add(record.definition_id)
+        elif (
+            record.strategy == "site-image"
+            and record.status in ("covered", "game-missing")
+            and record.statement in ("show", "scene")
+        ):
+            try:
+                path = _source_path(game_folder, record.source_file)
+            except ValueError as exc:
+                blockers.append(str(exc))
+                continue
+            direct.setdefault(path, []).append(record)
+        else:
+            blockers.append(
+                f"{record.source_file}:{record.source_line}: "
+                f"unsupported application strategy {record.strategy}/{record.statement}"
+            )
+
+    texts: dict[Path, str] = {}
+    for path in sorted(game_folder.glob("*.rpy")):
+        texts[path.resolve()] = path.read_text(encoding="utf-8")
+    for path in direct:
+        if not path.is_file():
+            blockers.append(f"missing decompiled source: {path}")
+            continue
+        if path not in texts:
+            texts[path] = path.read_text(encoding="utf-8")
+
+    sources: list[SourceApplication] = []
+    for path, records in sorted(direct.items(), key=lambda item: str(item[0])):
+        if path not in texts:
+            continue
+        for record in records:
+            assert record.output_path is not None  # narrowed by apply_eligible
+            target = _target_output(
+                game_folder, output_relpath(record, game_folder=game_folder)
+            )
+            if not target.is_file():
+                blockers.append(f"{record.usage_id}: missing target output: {target}")
+        result = rewrite_source(texts[path], records, game_folder=game_folder)
+        texts[path] = result.source
+        blockers.extend(result.blocked)
+        sources.append(SourceApplication(path, result))
+
+    generated: list[GeneratedSource] = []
+    states_cache: dict[str, tuple[DispatchState, ...]] = {}
+    for definition_id in sorted(dispatch_definitions | screen_definitions):
+        try:
+            states = load_definition_states(conn, definition_id)
+        except (TypeError, ValueError) as exc:
+            blockers.append(f"{definition_id}: {exc}")
+            continue
+        states_cache[definition_id] = states
+        blockers.extend(_check_state_outputs(game_folder, definition_id, states))
+
+    for definition_id in sorted(dispatch_definitions):
+        definition_states = states_cache.get(definition_id)
+        if definition_states is None:
+            continue
+        try:
+            name = _definition_name(conn, definition_id)
+            content = emit_definition_dispatch(name, definition_states, game_folder=game_folder)
+        except (TypeError, ValueError) as exc:
+            blockers.append(f"{definition_id}: {exc}")
+            continue
+        filename = "zzzz_ce_" + stable_hash({"definition": definition_id})[:16] + ".rpy"
+        generated.append(GeneratedSource(game_folder / filename, content))
+
+    for definition_id in sorted(screen_definitions):
+        definition_states = states_cache.get(definition_id)
+        if definition_states is None:
+            continue
+        try:
+            name = _definition_name(conn, definition_id)
+        except ValueError as exc:
+            blockers.append(str(exc))
+            continue
+        locations = [path for path, text in texts.items() if find_screen_definitions(text, name)]
+        if len(locations) != 1:
+            blockers.append(
+                f"{name}: expected one decompiled screen definition, found {len(locations)}"
+            )
+            continue
+        path = locations[0]
+        result = rewrite_screen_source(
+            texts[path],
+            source_file=str(path),
+            screen_name=name,
+            states=definition_states,
+            game_folder=game_folder,
+        )
+        texts[path] = result.source
+        blockers.extend(result.blocked)
+        sources.append(SourceApplication(path, result))
+
+    blockers = list(dict.fromkeys(blockers))
+    ready = matrix.apply_ready and not blockers
+    if write and ready:
+        for source in sources:
+            if source.result.source_hash_before != source.result.source_hash_after:
+                _atomic_text_write(source.path, source.result.source)
+        for item in generated:
+            _atomic_text_write(item.path, item.content)
+
+    return GameApplication(
+        run_id=run_id,
+        game_folder=game_folder,
+        matrix=matrix,
+        sources=tuple(sources),
+        generated=tuple(generated),
+        blockers=tuple(blockers),
+        unchanged=tuple(unchanged),
+        apply_ready=ready,
+        written=bool(write and ready),
+    )

@@ -1,0 +1,160 @@
+"""Multi-file SQLite-to-Ren'Py application tests."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from pathlib import Path
+
+from converter.composite.apply.game import apply_to_game
+from converter.composite.storage import connect, create_run
+
+
+def _fixture(
+    tmp_path: Path,
+    *,
+    statement: str = "show",
+    same_site: bool = True,
+    symbolic_overrides: dict[str, str] | None = None,
+) -> tuple[sqlite3.Connection, Path, Path]:
+    game = tmp_path / "game"
+    game.mkdir()
+    composites = game / "composites"
+    composites.mkdir()
+    output = composites / "out.webp"
+    output.write_bytes(b"image")
+    screen = statement == "show_screen"
+    name = "inventory" if screen else "ha"
+    if screen:
+        original = (
+            "screen inventory:\n"
+            '    add "old.png"\n'
+            '    key "game_menu" action Return("done")\n'
+            "label start:\n"
+            "    call screen inventory\n"
+        )
+        line = 5
+    else:
+        original = "label start:\n    show ha\n"
+        line = 2
+    source = game / "a.rpy"
+    source.write_text(original, encoding="utf-8")
+
+    conn = connect(tmp_path / "run.sqlite")
+    create_run(conn, provider="test", run_id="run")
+    conn.execute("UPDATE runs SET lifecycle = 'complete' WHERE run_id = 'run'")
+    conn.execute(
+        """
+        INSERT INTO definitions(
+            definition_id, definition_key, run_id, name, tag, kind, standalone_role, raw_json
+        ) VALUES ('def1', 'key1', 'run', ?, ?, ?, 'full-composite', '{}')
+        """,
+        (name, name, "screen" if screen else "layeredimage"),
+    )
+    produced_by = (
+        [{"file": "game/a.rpyc", "line": line, "label": "start"}] if same_site else []
+    )
+    conn.execute(
+        """
+        INSERT INTO states(
+            state_id, definition_id, state_key, visual_key, attrs_json, components_json,
+            coverage, integrity, standalone_eligibility, status, output_path, metadata_json
+        ) VALUES ('s1', 'def1', 's1', 'visual', '[]', '[]', 'runtime-resolved',
+                  'valid', 'full-composite', 'rendered', ?, ?)
+        """,
+        (
+            str(output),
+            json.dumps(
+                {
+                    "produced_by": produced_by,
+                    "symbolic_overrides": symbolic_overrides or {},
+                }
+            ),
+        ),
+    )
+    conn.execute(
+        """
+        INSERT INTO sites(site_id, source_file, source_line, label, statement)
+        VALUES ('site1', 'game/a.rpy', ?, 'start', ?)
+        """,
+        (line, statement),
+    )
+    conn.execute(
+        """
+        INSERT INTO definition_usages(
+            usage_id, run_id, definition_id, site_id, raw_name, status
+        ) VALUES ('u1', 'run', 'def1', 'site1', ?, 'pending')
+        """,
+        (name,),
+    )
+    return conn, game, source
+
+
+def test_multi_file_direct_application_is_atomic_and_idempotent(tmp_path: Path) -> None:
+    conn, game, source = _fixture(tmp_path)
+    original = source.read_text(encoding="utf-8")
+
+    planned = apply_to_game(conn, "run", game)
+    assert planned.apply_ready, planned.blockers
+    assert not planned.written
+    assert source.read_text(encoding="utf-8") == original
+    assert "show ce_" in planned.sources[0].result.source
+
+    applied = apply_to_game(conn, "run", game, write=True)
+    assert applied.apply_ready, applied.blockers
+    assert applied.written
+    assert "show ce_" in source.read_text(encoding="utf-8")
+    assert source.with_name("a.rpy.bak").read_text(encoding="utf-8") == original
+
+    repeated = apply_to_game(conn, "run", game, write=True)
+    assert repeated.apply_ready, repeated.blockers
+    assert all(
+        item.result.source_hash_before == item.result.source_hash_after
+        for item in repeated.sources
+    )
+
+
+def test_multi_file_definition_dispatch_uses_generated_source(tmp_path: Path) -> None:
+    conn, game, source = _fixture(
+        tmp_path,
+        same_site=False,
+        symbolic_overrides={"outfit": "0"},
+    )
+    original = source.read_text(encoding="utf-8")
+
+    planned = apply_to_game(conn, "run", game)
+    assert planned.apply_ready, planned.blockers
+    assert len(planned.generated) == 1
+    generated = planned.generated[0]
+    assert generated.path.name.startswith("zzzz_ce_")
+    assert "init 1000:\n    image ha = DynamicDisplayable(" in generated.content
+    assert planned.sources == ()
+
+    applied = apply_to_game(conn, "run", game, write=True)
+    assert applied.written
+    assert source.read_text(encoding="utf-8") == original
+    assert generated.path.read_text(encoding="utf-8") == generated.content
+
+
+def test_multi_file_screen_application_keeps_call_site(tmp_path: Path) -> None:
+    conn, game, _source = _fixture(tmp_path, statement="show_screen")
+    planned = apply_to_game(conn, "run", game)
+    assert planned.apply_ready, planned.blockers
+    final_source = planned.sources[-1].result.source
+    assert "screen ce_inventory_interactions:" in final_source
+    assert "    call screen inventory\n" in final_source
+    assert 'key "game_menu" action Return("done")' in final_source
+    assert 'add "old.png"' not in final_source
+
+
+def test_missing_target_output_refuses_every_write(tmp_path: Path) -> None:
+    conn, game, source = _fixture(tmp_path)
+    original = source.read_text(encoding="utf-8")
+    (game / "composites" / "out.webp").unlink()
+
+    result = apply_to_game(conn, "run", game, write=True)
+    assert not result.apply_ready
+    assert not result.written
+    assert any("missing target output" in blocker for blocker in result.blockers)
+    assert source.read_text(encoding="utf-8") == original
+    assert not source.with_name("a.rpy.bak").exists()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import textwrap
 from pathlib import Path
 from types import SimpleNamespace
@@ -84,8 +85,9 @@ def test_definition_dispatch_maps_exact_states_without_cross_product(tmp_path: P
     assert "raise Exception" in text
     assert "if True" not in text
     assert text.count("DynamicDisplayable") == 1
+    assert "init 1000:\n    image ha = DynamicDisplayable(" in text
 
-    callback_source = text.split("init python:\n", 1)[1].rsplit("\nimage ha =", 1)[0]
+    callback_source = text.split("init python:\n", 1)[1].rsplit("\ninit 1000:", 1)[0]
     namespace = {
         "renpy": SimpleNamespace(store=SimpleNamespace(giXS1EmmaOutfit=1))
     }
@@ -151,3 +153,33 @@ def test_state_image_name_is_stable() -> None:
     state = DispatchState(state_id="s1", output_path="out/a.webp")
     assert state_image_name(state) == state_image_name(state)
     assert state_image_name(state).startswith("ce_state_")
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_ENGINE_SMOKE") != "1",
+    reason="engine-backed dispatch compilation; set RUN_ENGINE_SMOKE=1 to run",
+)
+def test_priority_definition_dispatch_compiles_with_real_renpy(tmp_path: Path) -> None:
+    from converter.composite.apply.verify import compile_renpy_project
+    from converter.composite.config import load_composite_config
+
+    config = load_composite_config()
+    assert config.runtime_executable is not None
+    game = tmp_path / "game"
+    game.mkdir()
+    states = (
+        DispatchState("s0", "out/ha0.webp", {"outfit": "0"}),
+        DispatchState("s1", "out/ha1.webp", {"outfit": "1"}),
+    )
+    generated = emit_definition_dispatch("ha", states)
+    (game / "dispatch_test.rpy").write_text(
+        'image ha = "old.png"\n' + generated + "\nlabel start:\n    show ha\n",
+        encoding="utf-8",
+    )
+    result = compile_renpy_project(
+        tmp_path,
+        runtime_python=config.runtime_executable,
+        launcher=config.runtime_base / config.launcher_name,
+        runtime_base=config.runtime_base,
+    )
+    assert result.returncode == 0, result.output
