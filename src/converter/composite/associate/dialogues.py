@@ -12,8 +12,9 @@ from .characters import SpeakerResolution, resolve_speaker
 
 @dataclass(frozen=True)
 class SceneInput:
-    scene_definition_id: str
+    scene_definition_id: str | None
     state_id: str | None = None
+    member_definition_ids: tuple[str, ...] = ()
     witness_id: str | None = None
     start_order: int = 0
     end_order: int | None = None
@@ -33,13 +34,27 @@ class DialogueInput:
 
 def create_scene_instance(conn: sqlite3.Connection, run_id: str, scene: SceneInput) -> tuple[str, str]:
     """Register a scene and one actual execution interval."""
-    scene_id = "scene:" + stable_hash(
-        {
-            "run_id": run_id,
-            "definition_id": scene.scene_definition_id,
-            "state_id": scene.state_id,
-        }
-    )
+    members = tuple(sorted(set(scene.member_definition_ids)))
+    if members and scene.scene_definition_id is not None:
+        raise ValueError("a scene group cannot also have a single definition")
+    if members:
+        scene_id = "scene-group:" + stable_hash(
+            {"run_id": run_id, "member_definition_ids": members}
+        )
+        definition_id = None
+        state_id = None
+    else:
+        if scene.scene_definition_id is None:
+            raise ValueError("a single scene requires a definition")
+        scene_id = "scene:" + stable_hash(
+            {
+                "run_id": run_id,
+                "definition_id": scene.scene_definition_id,
+                "state_id": scene.state_id,
+            }
+        )
+        definition_id = scene.scene_definition_id
+        state_id = scene.state_id
     scene_instance_id = "scene-instance:" + stable_hash(
         {
             "scene_id": scene_id,
@@ -57,7 +72,7 @@ def create_scene_instance(conn: sqlite3.Connection, run_id: str, scene: SceneInp
             VALUES (?, ?, ?, ?, ?, ?)
             ON CONFLICT(scene_id) DO UPDATE SET metadata_json = excluded.metadata_json
             """,
-            (scene_id, run_id, scene.scene_definition_id, scene.state_id, status, canonical_json(metadata)),
+            (scene_id, run_id, definition_id, state_id, status, canonical_json(metadata)),
         )
         conn.execute(
             """
@@ -76,6 +91,22 @@ def create_scene_instance(conn: sqlite3.Connection, run_id: str, scene: SceneInp
                 canonical_json(scene.metadata),
             ),
         )
+        if members:
+            conn.execute("DELETE FROM scene_members WHERE scene_id = ?", (scene_id,))
+            evidence_by_definition = scene.metadata.get("member_evidence") or {}
+            for ordinal, member_id in enumerate(members):
+                conn.execute(
+                    """
+                    INSERT INTO scene_members(scene_id, definition_id, ordinal, evidence_json)
+                    VALUES (?, ?, ?, ?)
+                    """,
+                    (
+                        scene_id,
+                        member_id,
+                        ordinal,
+                        canonical_json(evidence_by_definition.get(member_id) or {}),
+                    ),
+                )
     return scene_id, scene_instance_id
 
 

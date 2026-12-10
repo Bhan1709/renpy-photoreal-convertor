@@ -124,6 +124,12 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         conn.executescript(SCHEMA_SQL)
         conn.execute("PRAGMA user_version = 4")
         conn.commit()
+        version = 4
+    if version < 5:
+        # v5 adds deterministic multi-definition scene-group membership.
+        conn.executescript(SCHEMA_SQL)
+        conn.execute("PRAGMA user_version = 5")
+        conn.commit()
 
 
 @contextmanager

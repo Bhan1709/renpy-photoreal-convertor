@@ -17,6 +17,7 @@ class SceneEvent:
     execution_order: int
     definition_id: str | None = None
     state_id: str | None = None
+    member_definition_ids: tuple[str, ...] = ()
     witness_id: str | None = None
     speaker: Any = None
     text: str | None = None
@@ -46,7 +47,7 @@ class SceneTimeline:
 
     def _open(self, event: SceneEvent) -> None:
         self._close(event.execution_order)
-        if event.definition_id is None:
+        if event.definition_id is None and not event.member_definition_ids:
             return
         self.active = create_scene_instance(
             self.conn,
@@ -54,6 +55,7 @@ class SceneTimeline:
             SceneInput(
                 scene_definition_id=event.definition_id,
                 state_id=event.state_id,
+                member_definition_ids=event.member_definition_ids,
                 witness_id=event.witness_id,
                 start_order=event.execution_order,
                 role=event.role,

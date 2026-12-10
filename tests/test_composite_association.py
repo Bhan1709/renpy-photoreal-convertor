@@ -284,7 +284,7 @@ def test_actual_event_shard_ingests_scene_dialogues_idempotently(tmp_path: Path)
     assert conn.execute("SELECT COUNT(*) FROM scene_instances").fetchone()[0] == 1
 
 
-def test_ambiguous_actual_scene_creates_review_instead_of_borrowing(tmp_path: Path) -> None:
+def test_multi_definition_actual_scene_becomes_deterministic_group(tmp_path: Path) -> None:
     conn = _db(tmp_path)
     conn.execute(
         """
@@ -312,10 +312,18 @@ def test_ambiguous_actual_scene_creates_review_instead_of_borrowing(tmp_path: Pa
     ]
     shard.write_text("\n".join(json.dumps(record) for record in records) + "\n", encoding="utf-8")
     stats = ingest_association_shard(conn, "run", shard)
-    assert stats.scenes == 0
-    assert stats.dialogues == 0
-    reasons = {row[0] for row in conn.execute("SELECT reason FROM association_reviews")}
-    assert reasons == {"ambiguous-scene", "orphaned-dialogue"}
+    assert stats.scenes == 1
+    assert stats.dialogues == 1
+    assert stats.open_reviews == 0
+    scene = conn.execute("SELECT scene_id, definition_id, state_id FROM scenes").fetchone()
+    assert scene["definition_id"] is None
+    assert scene["state_id"] is None
+    members = conn.execute(
+        "SELECT definition_id FROM scene_members WHERE scene_id = ? ORDER BY ordinal",
+        (scene["scene_id"],),
+    ).fetchall()
+    assert [row[0] for row in members] == ["bg1", "bg2"]
+    assert conn.execute("SELECT is_narrator FROM dialogues").fetchone()[0] == 1
 
 
 def test_unknown_character_association_is_rejected(tmp_path: Path) -> None:

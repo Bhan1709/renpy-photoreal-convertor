@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 SCHEMA_SQL = r"""
 CREATE TABLE IF NOT EXISTS runs (
@@ -261,6 +261,16 @@ CREATE TABLE IF NOT EXISTS scene_instances (
     end_order INTEGER,
     metadata_json TEXT NOT NULL DEFAULT '{}'
 );
+
+CREATE TABLE IF NOT EXISTS scene_members (
+    scene_id TEXT NOT NULL REFERENCES scenes(scene_id) ON DELETE CASCADE,
+    definition_id TEXT NOT NULL REFERENCES definitions(definition_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    role TEXT NOT NULL DEFAULT 'constituent',
+    evidence_json TEXT NOT NULL DEFAULT '{}',
+    PRIMARY KEY (scene_id, definition_id)
+);
+CREATE INDEX IF NOT EXISTS scene_members_definition ON scene_members(definition_id, scene_id);
 
 CREATE TABLE IF NOT EXISTS dialogues (
     dialogue_id TEXT PRIMARY KEY,

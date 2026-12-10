@@ -739,7 +739,7 @@ def test_v1_database_is_migrated_with_usage_output_links(tmp_path: Path) -> None
     }
     assert "state_id" in columns
     assert "output_path" in columns
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
 
 
 def test_storage_cli_ingests_exports_and_finalizes(tmp_path: Path) -> None:

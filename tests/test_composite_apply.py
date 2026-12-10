@@ -251,4 +251,5 @@ def test_v1_database_is_migrated_with_usage_output_links(tmp_path: Path) -> None
     assert "application_reports" in tables
     assert "application_source_results" in tables
     assert "application_generated_sources" in tables
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert "scene_members" in tables
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5

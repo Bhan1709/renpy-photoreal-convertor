@@ -27,7 +27,7 @@ def _scene_definition(
     conn: sqlite3.Connection,
     run_id: str,
     record: dict[str, Any],
-) -> tuple[str | None, str | None]:
+) -> tuple[str | None, str | None, tuple[str, ...]]:
     candidates: set[str] = set()
     for component in record.get("components") or []:
         if not isinstance(component, dict):
@@ -48,22 +48,26 @@ def _scene_definition(
             ).fetchall()
             candidates.update(str(row[0]) for row in rows)
     order = int(record["order"])
-    if len(candidates) != 1:
-        reason = "ambiguous-scene" if candidates else "unresolved-scene"
+    if not candidates:
         _review(
             conn,
             run_id,
             subject_type="scene",
             subject_id=f"order:{order}",
-            reason=reason,
-            candidates=sorted(candidates),
+            reason="unresolved-scene",
+            candidates=[],
             evidence={
                 "execution_order": order,
                 "components": record.get("components") or [],
                 "site": record.get("site"),
             },
         )
-        return None, None
+        return None, None, ()
+    if len(candidates) > 1:
+        # Every member is directly named by the live master-layer evidence.
+        # Keep the complete deterministic group instead of choosing one or
+        # dropping the following dialogue into an orphan review.
+        return None, None, tuple(sorted(candidates))
     definition_id = next(iter(candidates))
     states = conn.execute(
         """
@@ -74,7 +78,7 @@ def _scene_definition(
         (definition_id,),
     ).fetchall()
     state_id = str(states[0][0]) if len(states) == 1 else None
-    return definition_id, state_id
+    return definition_id, state_id, ()
 
 
 def _say_site(conn: sqlite3.Connection, site: dict[str, Any]) -> str:
@@ -112,14 +116,18 @@ def ingest_association_shard(
             scene_count += 1
             kind = str(record["kind"])
             definition_id = state_id = None
+            member_definition_ids: tuple[str, ...] = ()
             if kind in ("scene-open", "scene-change"):
-                definition_id, state_id = _scene_definition(conn, run_id, record)
+                definition_id, state_id, member_definition_ids = _scene_definition(
+                    conn, run_id, record
+                )
             events.append(
                 SceneEvent(
                     kind=kind,
                     execution_order=int(record["order"]),
                     definition_id=definition_id,
                     state_id=state_id,
+                    member_definition_ids=member_definition_ids,
                     metadata={
                         "components": record.get("components") or [],
                         "site": record.get("site"),
