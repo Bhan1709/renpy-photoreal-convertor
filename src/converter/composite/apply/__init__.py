@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from .attributes import emit_static_attribute_dispatch
+from .attributes import emit_attribute_dispatch, emit_static_attribute_dispatch
 from .dispatch import (
     DispatchState,
     emit_definition_dispatch,
@@ -61,6 +61,7 @@ __all__ = [
     "SubstitutionStatus",
     "apply_to_game",
     "compile_renpy_project",
+    "emit_attribute_dispatch",
     "emit_definition_dispatch",
     "emit_direct_site",
     "emit_image_definition",

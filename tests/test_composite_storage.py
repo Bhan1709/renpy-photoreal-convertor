@@ -646,7 +646,7 @@ def test_static_attribute_states_use_attribute_dispatch(tmp_path: Path) -> None:
     assert "explicit non-master layer" in row["reason"]["reason"]
 
 
-def test_combined_attribute_and_variable_states_remain_blocked(tmp_path: Path) -> None:
+def test_combined_attribute_and_variable_states_use_exact_dispatch(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()
     records[1]["states"] = records[1]["states"][:1]
@@ -667,10 +667,9 @@ def test_combined_attribute_and_variable_states_remain_blocked(tmp_path: Path) -
 
     result = refresh_substitution_matrix(conn, "run")
     row = substitution_matrix(conn, "run")[0]
-    assert result.blocked_usages == 1
-    assert row["status"] == "blocked-output"
-    assert row["output_path"] is None
-    assert "combined image attributes" in row["reason"]["reason"]
+    assert result.blocked_usages == 0
+    assert row["status"] == "definition-dispatch"
+    assert row["output_path"] == "out/ha__hb1.webp"
 
 
 def test_direct_file_usage_resolves_without_registry_definition(tmp_path: Path) -> None:

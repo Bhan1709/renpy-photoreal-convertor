@@ -1,4 +1,4 @@
-"""Static Ren'Py image-attribute dispatch with explicit unknown-state errors."""
+"""Ren'Py attribute and combined-state dispatch with explicit errors."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import keyword
 from pathlib import Path
 
 from ..storage.db import stable_hash
-from .dispatch import DispatchState, _relpath, state_image_name
+from .dispatch import DispatchState, _condition, _relpath, state_image_name
 
 
 def _canonical(state: DispatchState) -> tuple[str, ...]:
@@ -18,23 +18,31 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
     if not states:
         raise ValueError(f"no valid rendered states for {image_name}")
     if not image_name.isidentifier() or keyword.iskeyword(image_name):
-        raise ValueError("static attribute dispatch requires one valid image tag")
-    seen: set[tuple[str, ...]] = set()
+        raise ValueError("attribute dispatch requires one valid image tag")
+    dynamic = any(state.overrides for state in states)
+    dimensions: dict[tuple[str, ...], frozenset[str]] = {}
+    seen: set[tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = set()
     for state in states:
-        if state.overrides:
-            raise ValueError("combined attributes and symbolic dimensions require a combined adapter")
         attributes = _canonical(state)
         if any(
             not attribute.isidentifier() or keyword.iskeyword(attribute)
             for attribute in attributes
         ):
             raise ValueError(f"invalid image attribute in state {state.state_id}")
-        if attributes in seen:
+        keys = frozenset(str(key) for key in state.overrides)
+        if attributes in dimensions and keys != dimensions[attributes]:
+            raise ValueError("dispatch states use inconsistent symbolic dimensions")
+        dimensions[attributes] = keys
+        identity = tuple(sorted((str(key), str(value)) for key, value in state.overrides.items()))
+        key = (attributes, identity)
+        if key in seen:
+            if dynamic:
+                raise ValueError(f"duplicate attribute dispatch state: {attributes or '(base)'}")
             raise ValueError(f"duplicate static attribute state: {attributes or '(base)'}")
-        seen.add(attributes)
+        seen.add(key)
 
 
-def emit_static_attribute_dispatch(
+def emit_attribute_dispatch(
     image_name: str,
     states: tuple[DispatchState, ...],
     *,
@@ -59,6 +67,31 @@ def emit_static_attribute_dispatch(
     error_function = f"ce_unmapped_attrs_{prefix}"
     adjust_function = f"ce_adjust_attrs_{prefix}"
     tag = image_name
+    groups: dict[tuple[str, ...], list[DispatchState]] = {}
+    for state in states:
+        groups.setdefault(_canonical(state), []).append(state)
+
+    callback_names: dict[tuple[str, ...], str] = {}
+    callback_lines: list[str] = []
+    for attributes, group_states in groups.items():
+        if not group_states[0].overrides:
+            continue
+        callback_name = "ce_attr_state_" + stable_hash(
+            {"image": tag, "attributes": attributes}
+        )[:16]
+        callback_names[attributes] = callback_name
+        callback_lines.append(f"    def {callback_name}(st, at):")
+        for index, state in enumerate(group_states):
+            keyword_ = "if" if index == 0 else "elif"
+            callback_lines.append(f"        {keyword_} {_condition(state.overrides)}:")
+            callback_lines.append(f'            return "{state_image_name(state)}", None')
+        dimensions = sorted(group_states[0].overrides)
+        values = ", ".join(
+            f"{name!r}: str(getattr(renpy.store, {name!r}))" for name in dimensions
+        )
+        message = f"Unmapped composite state for {tag} {attributes}: %s"
+        callback_lines.append(f"        raise Exception({message!r} % ({{{values}}},))")
+        callback_lines.append("")
 
     lines = [
         f"image {state_image_name(state)} = {json.dumps(_relpath(state.output_path, game_folder))}"
@@ -71,6 +104,7 @@ def emit_static_attribute_dispatch(
             f"    def {error_function}(st, at):",
             f'        raise Exception("Unmapped composite attributes for {tag}")',
             "",
+            *callback_lines,
             f"    def {choose_function}(tag, required, optional, exception_name):",
             "        max_len = -1",
             "        matches = None",
@@ -112,14 +146,17 @@ def emit_static_attribute_dispatch(
             "init 1000:",
         ]
     )
-    for state in states:
-        attributes = _canonical(state)
+    for attributes, group_states in groups.items():
         suffix = " " + " ".join(attributes) if attributes else ""
-        lines.append(f'    image {tag}{suffix} = "{state_image_name(state)}"')
+        callback = callback_names.get(attributes)
+        if callback is not None:
+            lines.append(f"    image {tag}{suffix} = DynamicDisplayable({callback})")
+        else:
+            lines.append(f'    image {tag}{suffix} = "{state_image_name(group_states[0])}"')
+    if () not in groups:
+        lines.append(f"    image {tag} = DynamicDisplayable({error_function})")
 
-    known_items = ", ".join(
-        f"{_canonical(state)!r}: {_canonical(state)!r}" for state in states
-    )
+    known_items = ", ".join(f"{attributes!r}: {attributes!r}" for attributes in groups)
     lines.extend(
         [
             "",
@@ -176,3 +213,15 @@ def emit_static_attribute_dispatch(
         ]
     )
     return "\n".join(lines) + "\n"
+
+
+def emit_static_attribute_dispatch(
+    image_name: str,
+    states: tuple[DispatchState, ...],
+    *,
+    game_folder: Path | None = None,
+) -> str:
+    """Compatibility wrapper for fully static attribute definitions."""
+    if any(state.overrides for state in states):
+        raise ValueError("combined attributes and symbolic dimensions require a combined adapter")
+    return emit_attribute_dispatch(image_name, states, game_folder=game_folder)

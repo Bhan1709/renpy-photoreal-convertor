@@ -185,18 +185,14 @@ def _dispatch_ineligibility(
             return f"state {row['state_id']} has invalid symbolic dimensions"
         prepared.append((row, attributes, overrides))
 
-    if any(attributes for _, attributes, _ in prepared) and any(
-        overrides for _, _, overrides in prepared
+    if (
+        usage is not None
+        and usage["layer"] not in (None, "master")
+        and any(attributes for _, attributes, _ in prepared)
     ):
-        return "combined image attributes and symbolic dimensions require the combined adapter"
+        return "attribute dispatch on an explicit non-master layer is unsupported"
 
     if all(not overrides for _, _, overrides in prepared):
-        if (
-            usage is not None
-            and usage["layer"] not in (None, "master")
-            and any(attributes for _, attributes, _ in prepared)
-        ):
-            return "static attribute dispatch on an explicit non-master layer is unsupported"
         seen_attributes: set[tuple[str, ...]] = set()
         for row, attributes, _ in prepared:
             if attributes in seen_attributes:
@@ -204,20 +200,18 @@ def _dispatch_ineligibility(
             seen_attributes.add(attributes)
         return None
 
-    dimensions: frozenset[str] | None = None
-    seen: set[tuple[tuple[str, str], ...]] = set()
-    for row, _attributes, overrides in prepared:
-        if not overrides:
-            return f"state {row['state_id']} has no symbolic dispatch dimensions"
+    dimensions: dict[tuple[str, ...], frozenset[str]] = {}
+    seen: set[tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = set()
+    for row, attributes, overrides in prepared:
         keys = frozenset(str(key) for key in overrides)
-        if dimensions is None:
-            dimensions = keys
-        elif keys != dimensions:
+        if attributes in dimensions and keys != dimensions[attributes]:
             return "dispatch states use inconsistent symbolic dimensions"
+        dimensions[attributes] = keys
         identity = tuple(sorted((str(key), str(value)) for key, value in overrides.items()))
-        if identity in seen:
+        key = (attributes, identity)
+        if key in seen:
             return f"state {row['state_id']} duplicates another dispatch condition"
-        seen.add(identity)
+        seen.add(key)
     return None
 
 

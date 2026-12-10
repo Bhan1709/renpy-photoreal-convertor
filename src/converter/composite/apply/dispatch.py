@@ -1,8 +1,8 @@
 """Definition-level dynamic displayable dispatch for composite states.
 
-This dispatcher supports variable-only definitions. Static image attributes
-use ``attributes.py``; combined attribute/variable states remain explicit
-blockers until their combined adapter is available.
+This dispatcher supports variable-only definitions. Static and combined
+image-attribute states use ``attributes.py`` so Ren'Py's cumulative attribute
+resolution remains intact.
 """
 
 from __future__ import annotations
@@ -103,11 +103,6 @@ def load_definition_states(
                 state_tag=metadata.get("state_tag"),
                 attributes=tuple(str(attribute) for attribute in attributes),
             )
-        )
-    if any(state.attributes for state in states) and any(state.overrides for state in states):
-        raise ValueError(
-            "combined image attributes and symbolic dimensions require "
-            "the combined dispatch adapter"
         )
     return tuple(states)
 

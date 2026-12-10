@@ -153,6 +153,21 @@ def test_multi_file_static_attributes_use_guarded_dispatch(tmp_path: Path) -> No
     assert "_ce_unmapped" in content
 
 
+def test_multi_file_combined_states_use_attribute_dispatch(tmp_path: Path) -> None:
+    conn, game, _source = _fixture(
+        tmp_path,
+        same_site=False,
+        symbolic_overrides={"outfit": "1"},
+        attributes=("yb1",),
+    )
+    planned = apply_to_game(conn, "run", game)
+    assert planned.apply_ready, planned.blockers
+    assert len(planned.generated) == 1
+    content = planned.generated[0].content
+    assert "image ha yb1 = DynamicDisplayable(" in content
+    assert "str(getattr(renpy.store, 'outfit')) == '1'" in content
+
+
 def test_multi_file_screen_application_keeps_call_site(tmp_path: Path) -> None:
     conn, game, _source = _fixture(tmp_path, statement="show_screen")
     planned = apply_to_game(conn, "run", game)

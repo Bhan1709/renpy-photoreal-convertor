@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
 from ..storage.db import stable_hash
-from .attributes import emit_static_attribute_dispatch
+from .attributes import emit_attribute_dispatch
 from .dispatch import (
     DispatchState,
     _relpath,
@@ -210,10 +210,10 @@ def apply_to_game(
             continue
         try:
             name = _definition_name(conn, definition_id)
-            if all(not state.overrides for state in definition_states):
-                content = emit_static_attribute_dispatch(
-                    name, definition_states, game_folder=game_folder
-                )
+            if any(state.attributes for state in definition_states) or all(
+                not state.overrides for state in definition_states
+            ):
+                content = emit_attribute_dispatch(name, definition_states, game_folder=game_folder)
             else:
                 content = emit_definition_dispatch(name, definition_states, game_folder=game_folder)
         except (TypeError, ValueError) as exc:

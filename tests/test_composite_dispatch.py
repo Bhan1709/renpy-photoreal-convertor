@@ -124,11 +124,12 @@ def test_definition_dispatch_rejects_unrendered_states(tmp_path: Path) -> None:
         load_definition_states(conn, "def1")
 
 
-def test_definition_dispatch_rejects_combined_attributes_and_variables(tmp_path: Path) -> None:
+def test_definition_states_preserve_combined_attributes_and_variables(tmp_path: Path) -> None:
     conn = _database(tmp_path)
     _insert_state(conn, "s1", "0", attributes=("hb1",))
-    with pytest.raises(ValueError, match="combined image attributes and symbolic dimensions"):
-        load_definition_states(conn, "def1")
+    states = load_definition_states(conn, "def1")
+    assert states[0].attributes == ("hb1",)
+    assert states[0].overrides == {"giXS1EmmaOutfit": "0"}
 
 
 def test_definition_dispatch_rejects_catchall_duplicate_and_mixed_dimensions() -> None:
