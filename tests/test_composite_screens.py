@@ -237,3 +237,113 @@ def test_generated_screen_compiles_with_real_renpy(tmp_path: Path) -> None:
         runtime_base=config.runtime_base,
     )
     assert result.returncode == 0, result.output
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_ENGINE_SMOKE") != "1",
+    reason="engine-backed screen interaction; set RUN_ENGINE_SMOKE=1 to run",
+)
+def test_screen_wrapper_preserves_sdl_click_hover_timer_and_return(tmp_path: Path) -> None:
+    import subprocess
+
+    from converter.composite.config import load_composite_config
+
+    config = load_composite_config()
+    assert config.runtime_executable is not None
+    game = tmp_path / "game"
+    composites = game / "composites"
+    composites.mkdir(parents=True)
+    from PIL import Image
+
+    output = composites / "background.png"
+    Image.new("RGBA", (4, 4), (20, 40, 60, 255)).save(output)
+    state = DispatchState("background", str(output))
+    button_body = """
+        add "old.png"
+        imagebutton:
+            idle "gui/idle.png"
+            hover "gui/hover.png"
+            hovered SetVariable("hovered", True)
+            action Return("clicked")
+        timer 2.0 action Return("wrong-timer")
+    """
+    timer_body = """
+        add "old.png"
+        timer 0.05 action Return("timer")
+    """
+    (game / "screens.rpy").write_text(
+        emit_screen_wrapper_from_body("screen ghXS1:", button_body, (state,), game_folder=game)
+        + "\n"
+        + emit_screen_wrapper_from_body("screen timerScreen:", timer_body, (state,), game_folder=game),
+        encoding="utf-8",
+    )
+    gui = game / "gui"
+    gui.mkdir()
+    for name in ("idle.png", "hover.png"):
+        Image.new("RGBA", (100, 100), (255, 255, 255, 255)).save(gui / name)
+    marker = tmp_path / "interaction-ok.txt"
+    (game / "interaction_test.rpy").write_text(
+        f"""
+default hovered = False
+init python:
+    ce_driver_ticks = 0
+    ce_driver_pressed = False
+    def ce_drive_interaction():
+        global ce_driver_ticks, ce_driver_pressed
+        ce_driver_ticks += 1
+        import renpy.test.testmouse as testmouse
+        surface = pygame_sdl2.display.get_surface()
+        if surface is None:
+            return
+        width, height = surface.get_size()
+        x = int(50 * width / renpy.config.screen_width)
+        y = int(50 * height / renpy.config.screen_height)
+        if ce_driver_ticks == 5:
+            testmouse.move_mouse(x, y)
+        elif ce_driver_ticks == 8 and not ce_driver_pressed:
+            testmouse.press_mouse(1)
+            ce_driver_pressed = True
+        elif ce_driver_ticks == 10 and ce_driver_pressed:
+            testmouse.release_mouse(1)
+    config.periodic_callbacks.append(ce_drive_interaction)
+label start:
+    $ clicked = renpy.call_screen("ghXS1")
+    $ timed = renpy.call_screen("timerScreen")
+    $ assert clicked == "clicked"
+    $ assert timed == "timer"
+    $ assert hovered
+    $ open({str(marker)!r}, "w", encoding="utf-8").write(clicked + ":" + timed)
+    $ renpy.quit()
+""",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env.update(
+        {
+            "SDL_AUDIODRIVER": "dummy",
+            "RENPY_LESS_UPDATES": "1",
+            "PYTHONIOENCODING": "utf-8",
+        }
+    )
+    result = subprocess.run(
+        [
+            str(config.runtime_executable),
+            str(config.runtime_base / config.launcher_name),
+            str(tmp_path),
+            "run",
+            "--savedir",
+            str(tmp_path / "saves"),
+        ],
+        cwd=config.runtime_base,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.output
+    assert marker.read_text(encoding="utf-8") == "clicked:timer", result.output
