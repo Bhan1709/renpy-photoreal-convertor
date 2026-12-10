@@ -1,0 +1,234 @@
+"""Interaction-preserving Ren'Py screen wrapper emission.
+
+The source applicator must supply an interaction-only body with the original
+baked ``add`` statements removed. This module never turns a call/show-screen
+site into a plain image and rejects leftover adds rather than risking a
+chimeric original-plus-composite render.
+"""
+
+from __future__ import annotations
+
+import json
+import keyword
+import re
+import textwrap
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from ..storage.db import stable_hash
+from .dispatch import DispatchState, _relpath, _validate, state_image_name
+
+_SCREEN_HEADER = re.compile(r"screen\s+([A-Za-z_]\w*)\s*(\(.*\))?\s*:")
+_CONTROL_FLOW = frozenset({"if", "elif", "else", "for", "while"})
+
+
+@dataclass(frozen=True)
+class InteractionBody:
+    source: str
+    removed_adds: int
+
+
+@dataclass
+class _BodyNode:
+    text: str
+    indent: int
+    line: int
+    children: list[_BodyNode] = field(default_factory=list)
+
+    @property
+    def comment(self) -> bool:
+        return self.text.lstrip().startswith("#")
+
+    @property
+    def blank(self) -> bool:
+        return not self.text.strip()
+
+    @property
+    def block(self) -> bool:
+        return bool(self.text.strip()) and not self.comment and self.text.rstrip().endswith(":")
+
+    @property
+    def keyword(self) -> str:
+        return self.text.strip().split(None, 1)[0].rstrip(":")
+
+    @property
+    def add(self) -> bool:
+        stripped = self.text.strip()
+        return stripped == "add" or stripped.startswith("add ")
+
+
+def _parse_body(source: str) -> _BodyNode:
+    root = _BodyNode("", -1, 0)
+    stack = [root]
+    for line_number, raw in enumerate(textwrap.dedent(source).splitlines(), 1):
+        leading = raw[: len(raw) - len(raw.lstrip())]
+        if "\t" in leading:
+            raise ValueError(f"tab indentation is unsupported at body line {line_number}")
+        indent = len(leading)
+        if not raw.strip():
+            stack[-1].children.append(_BodyNode("", indent, line_number))
+            continue
+        while len(stack) > 1 and indent <= stack[-1].indent:
+            stack.pop()
+        node = _BodyNode(raw[indent:], indent, line_number)
+        stack[-1].children.append(node)
+        if node.block:
+            stack.append(node)
+    return root
+
+
+def _has_code(nodes: list[_BodyNode]) -> bool:
+    return any(not node.blank and not node.comment for node in nodes)
+
+
+def _count_adds(nodes: list[_BodyNode]) -> int:
+    return sum(int(node.add) + _count_adds(node.children) for node in nodes)
+
+
+def _remove_baked_adds(
+    node: _BodyNode,
+    ancestors: tuple[str, ...] = (),
+) -> int:
+    retained: list[_BodyNode] = []
+    removed = 0
+    for child in node.children:
+        if child.add:
+            if any(keyword not in _CONTROL_FLOW for keyword in ancestors):
+                raise ValueError(
+                    f"add at body line {child.line} is inside a layout or interaction; "
+                    "removing it could change layout or behavior"
+                )
+            removed += 1 + _count_adds(child.children)
+            continue
+        if child.blank or child.comment:
+            retained.append(child)
+            continue
+        next_ancestors = ancestors + (child.keyword,) if child.block else ancestors
+        removed += _remove_baked_adds(child, next_ancestors)
+        if child.block and not _has_code(child.children):
+            child.children.append(_BodyNode("pass", child.indent + 4, child.line))
+        retained.append(child)
+    node.children = retained
+    return removed
+
+
+def _render_body(nodes: list[_BodyNode]) -> list[str]:
+    lines: list[str] = []
+    for node in nodes:
+        lines.append("" if node.blank else " " * node.indent + node.text)
+        lines.extend(_render_body(node.children))
+    return lines
+
+
+def extract_interaction_body(source: str) -> InteractionBody:
+    """Remove only root/control-flow artwork from a screen body.
+
+    A mixed layout containing both baked artwork and retained displayables is
+    rejected: deleting an add there could change the layout of buttons or text.
+    """
+    root = _parse_body(source)
+    removed = _remove_baked_adds(root)
+    return InteractionBody("\n".join(_render_body(root.children)) + "\n", removed)
+
+
+def _condition(overrides: dict[str, object]) -> str:
+    terms: list[str] = []
+    for name, value in sorted(overrides.items()):
+        if not name.isidentifier() or keyword.iskeyword(name):
+            raise ValueError(f"invalid screen dispatch variable: {name!r}")
+        # Screen scope is intentionally used directly: it includes both store
+        # variables and the public wrapper's arguments.
+        terms.append(f"str({name}) == {str(value)!r}")
+    return " and ".join(terms)
+
+
+def _interaction_lines(interaction_body: str) -> list[str]:
+    if not interaction_body.strip():
+        raise ValueError("an interaction wrapper requires a non-empty retained body")
+    body = textwrap.dedent(interaction_body).strip("\n")
+    if not any(line.strip() and not line.lstrip().startswith("#") for line in body.splitlines()):
+        raise ValueError("an interaction wrapper requires retained executable statements")
+    lines: list[str] = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped == "add" or stripped.startswith("add "):
+            raise ValueError("interaction body contains a baked add statement")
+        if stripped.startswith("screen "):
+            raise ValueError("nested screen definitions are not valid interaction bodies")
+        lines.append("    " + line if line.strip() else "")
+    return lines
+
+
+def emit_screen_wrapper(
+    screen_header: str,
+    interaction_body: str,
+    states: tuple[DispatchState, ...],
+    *,
+    game_folder: Path | None = None,
+) -> str:
+    """Wrap a dynamic/static composite behind retained screen interactions.
+
+    ``screen_header`` retains the public name and complete parameter list. The
+    internal screen deliberately has no parameters so Ren'Py ``use`` inherits
+    the wrapper scope without evaluating argument defaults a second time.
+    """
+    match = _SCREEN_HEADER.fullmatch(screen_header.strip())
+    if match is None:
+        raise ValueError(f"invalid screen header: {screen_header!r}")
+    screen_name = match.group(1)
+    if not states:
+        raise ValueError(f"no valid rendered states for screen {screen_name}")
+
+    static = len(states) == 1 and not states[0].overrides
+    if not static:
+        _validate(screen_name, states)
+    retained = _interaction_lines(interaction_body)
+    interaction_name = f"ce_{screen_name}_interactions"
+    error_function = "ce_unmapped_screen_" + stable_hash({"screen": screen_name})[:16]
+
+    lines = [
+        f"image {state_image_name(state)} = {json.dumps(_relpath(state.output_path, game_folder))}"
+        for state in states
+    ]
+    if not static:
+        dimensions = sorted(states[0].overrides)
+        values = ", ".join(f"{name!r}: str({name})" for name in dimensions)
+        message = f"Unmapped composite state for screen {screen_name}: %s"
+        lines.extend(
+            [
+                "",
+                "init python:",
+                f"    def {error_function}(values):",
+                f"        raise Exception({message!r} % (values,))",
+            ]
+        )
+
+    lines.extend(["", screen_header.strip()])
+    if static:
+        lines.append(f'    add "{state_image_name(states[0])}"')
+    else:
+        for index, state in enumerate(states):
+            keyword_ = "if" if index == 0 else "elif"
+            lines.append(f"    {keyword_} {_condition(state.overrides)}:")
+            lines.append(f'        add "{state_image_name(state)}"')
+        lines.extend(["    else:", f"        $ {error_function}({{{values}}})"])
+    lines.extend([f"    use {interaction_name}", "", f"screen {interaction_name}:"])
+    lines.extend(retained)
+    return "\n".join(lines) + "\n"
+
+
+def emit_screen_wrapper_from_body(
+    screen_header: str,
+    original_body: str,
+    states: tuple[DispatchState, ...],
+    *,
+    game_folder: Path | None = None,
+) -> str:
+    """Extract safe interaction statements and emit a complete screen wrapper."""
+    interaction = extract_interaction_body(original_body)
+    return emit_screen_wrapper(
+        screen_header,
+        interaction.source,
+        states,
+        game_folder=game_folder,
+    )

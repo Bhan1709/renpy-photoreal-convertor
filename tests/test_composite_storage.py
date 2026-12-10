@@ -569,6 +569,55 @@ def test_valid_definition_without_same_site_output_uses_definition_dispatch(tmp_
     assert finalized.apply_ready is True
 
 
+def test_static_screen_uses_interaction_preserving_wrapper(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records[1]["states"][0]["attrs"] = []
+    records[1]["kind"] = "screen"
+    records[1]["name"] = records[1]["tag"] = "inventory"
+    records[2]["statement"] = "show_screen"
+    records[2]["name"] = records[2]["tag"] = "inventory"
+    records[2]["attributes"] = []
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "static_screen.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "covered"
+    assert row["strategy"] == "screen-wrapper"
+
+
+def test_multi_state_screen_requires_complete_background_dispatch(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first = records[1]["states"][0]
+    first["attrs"] = []
+    first["symbolic_overrides"] = {"frame": "0"}
+    second = dict(first)
+    second["state_tag"] = "frame1"
+    second["symbolic_overrides"] = {"frame": "1"}
+    second["output_path"] = "out/frame1.webp"
+    records[1]["states"] = [first, second]
+    records[1]["kind"] = "screen"
+    records[1]["name"] = records[1]["tag"] = "ghXS1"
+    records[2]["statement"] = "show_screen"
+    records[2]["name"] = records[2]["tag"] = "ghXS1"
+    records[2]["attributes"] = []
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "dynamic_screen.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "definition-dispatch"
+    assert row["strategy"] == "screen-wrapper"
+    assert len(row["reason"]["dispatch_state_ids"]) == 2
+
+
 def test_attribute_states_cannot_use_variable_only_definition_dispatch(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()

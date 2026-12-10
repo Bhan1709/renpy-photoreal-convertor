@@ -159,6 +159,8 @@ def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[s
 
 def _dispatch_ineligibility(state_rows: list[dict[str, Any]]) -> str | None:
     """Return why the discovered states cannot form an exact dispatch."""
+    if not state_rows:
+        return "no discovered states"
     dimensions: frozenset[str] | None = None
     seen: set[tuple[tuple[str, str], ...]] = set()
     for state in state_rows:
@@ -290,7 +292,7 @@ def refresh_substitution_matrix(
                                 reason = None
                                 break
             elif invalid_matches:
-                if same_site_rendered:
+                if same_site_rendered and usage["statement"] != "show_screen":
                     chosen = same_site_rendered[0]
                     output_path = chosen["row"]["output_path"]
                     state_id = chosen["row"]["state_id"]
@@ -299,11 +301,39 @@ def refresh_substitution_matrix(
                 else:
                     status = "blocked-state"
                     strategy = "blocked-state"
-                    reason = "site has suppressed invalid state(s) and no valid same-site output"
+                    reason = (
+                        "screen has suppressed invalid state(s); a partial background dispatch is forbidden"
+                        if usage["statement"] == "show_screen"
+                        else "site has suppressed invalid state(s) and no valid same-site output"
+                    )
             elif unknown_matches:
                 status = "blocked-integrity"
                 strategy = "blocked-integrity"
                 reason = "state has not passed the integrity validator"
+            elif usage["statement"] == "show_screen" and rendered:
+                # A screen definition is shared by its call/show sites. One
+                # same-site image cannot cover a multi-state screen; retain the
+                # interactions and dispatch the complete background instead.
+                dispatch_ineligibility = _dispatch_ineligibility(state_rows)
+                static = len(state_rows) == 1
+                if dispatch_ineligibility and not static:
+                    status = "blocked-output"
+                    strategy = "blocked-output"
+                    reason = dispatch_ineligibility
+                else:
+                    chosen = rendered[0]
+                    output_path = chosen["row"]["output_path"]
+                    state_id = chosen["row"]["state_id"]
+                    strategy = "screen-wrapper"
+                    if static:
+                        status = (
+                            "game-missing"
+                            if chosen["row"]["integrity"] == "game-missing"
+                            else "covered"
+                        )
+                    else:
+                        status = "definition-dispatch"
+                        reason = "use the screen's complete state dispatch behind its interactions"
             elif same_site_rendered:
                 chosen = same_site_rendered[0]
                 output_path = chosen["row"]["output_path"]
