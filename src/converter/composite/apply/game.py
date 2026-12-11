@@ -130,7 +130,7 @@ def _stale_source_blockers(
         if path not in texts or not path.is_file():
             blockers.append(f"missing source for recorded hash: {path}")
             continue
-        actual = hashlib.sha256(texts[path].encode("utf-8")).hexdigest()
+        actual = hashlib.sha256(path.read_bytes()).hexdigest()
         if actual != row["source_hash"]:
             blockers.append(f"stale source hash: {path}")
     return blockers
