@@ -35,13 +35,13 @@ def _state_identity(state: dict[str, Any]) -> str:
     """
     return stable_hash(
         {
-            "assumed_dims": state.get("assumed_dims"),
-            "assumptions": state.get("assumptions"),
+            "assumed_dims": state.get("assumed_dims") or [],
+            "assumptions": state.get("assumptions") or 0,
             "attrs": state.get("attrs") or [],
             "coverage": state.get("coverage"),
             "renderable": state.get("renderable", True),
             "state_tag": state.get("state_tag"),
-            "symbolic_overrides": state.get("symbolic_overrides"),
+            "symbolic_overrides": state.get("symbolic_overrides") or {},
         }
     )
 

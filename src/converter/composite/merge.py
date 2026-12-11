@@ -955,6 +955,7 @@ def plan_composites(
             action_classes=image_def.get("action_classes") or (),
             gui_screen_names=gui_screen_names,
             fallback_sources=static,
+            control_sources=image_def.get("control_assets") or (),
             mode=gui_filter,
         )
 

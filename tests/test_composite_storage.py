@@ -760,6 +760,169 @@ def test_direct_file_usage_resolves_without_registry_definition(tmp_path: Path) 
     assert row["output_path"].endswith("a.png")
 
 
+def test_gui_stripped_screen_is_filtered_not_missing_output(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["kind"] = "screen"
+    records[1]["name"] = records[1]["tag"] = "interactUI"
+    records[1]["renderable"] = False
+    records[1]["states"] = records[1]["states"][:1]
+    records[1]["states"][0]["attrs"] = []
+    records[1]["states"][0]["status"] = "skipped"
+    records[1]["states"][0]["error"] = "every component is a gui/ asset: stripped by policy"
+    records[1]["states"][0]["components"] = [{"source": "gui/top.png", "kind": "file"}]
+    records[1]["states"][0].pop("output_path")
+    future = dict(records[1]["states"][0])
+    future["state_tag"] = "future"
+    future["status"] = "pending"
+    future["error"] = None
+    future["components"] = [{"source": "gui/future.png", "kind": "file"}]
+    records[1]["states"].append(future)
+    records[2]["statement"] = "show_screen"
+    records[2]["name"] = records[2]["tag"] = "interactUI"
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "gui_stripped.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    manifest = _manifest_for_valid_sample()
+    manifest_record = manifest["composites"][0]
+    manifest_record["name"] = manifest_record["tag"] = "interactUI"
+    manifest_state = manifest_record["states"][0]
+    manifest_state["state"]["attrs"] = []
+    manifest_state["status"] = "skipped"
+    manifest_state["error"] = "every component is a gui/ asset: stripped by policy"
+    manifest_state["output_path"] = None
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    stats = ingest_composites_manifest(conn, "run", manifest_path)
+    assert stats.states_matched == 1
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert result.gui_filtered_usages == 1
+    assert row["status"] == "gui-filtered"
+    assert "native interactions" in row["reason"]["reason"]
+
+    metadata = json.loads(conn.execute(
+        "SELECT metadata_json FROM definitions WHERE name = 'interactUI'"
+    ).fetchone()[0])
+    metadata["art_guards"] = [{"file": "story/background.png"}]
+    conn.execute(
+        "UPDATE definitions SET metadata_json = ? WHERE name = 'interactUI'",
+        (json.dumps(metadata),),
+    )
+    result = refresh_substitution_matrix(conn, "run")
+    assert result.blocked_usages == 1
+
+    metadata["art_guards"] = []
+    metadata["gui"] = {"reason": "all resolved components are GUI art, but widget actions advance the story"}
+    conn.execute(
+        "UPDATE definitions SET metadata_json = ? WHERE name = 'interactUI'",
+        (json.dumps(metadata),),
+    )
+    result = refresh_substitution_matrix(conn, "run")
+    assert result.blocked_usages == 0
+    assert result.gui_filtered_usages == 1
+
+
+def test_nested_gui_filtered_part_does_not_block_parent(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["kind"] = "layeredimage"
+    records[1]["name"] = records[1]["tag"] = "dndPartyIdle"
+    records[1]["gui_components_stripped"] = 7
+    records[1]["states"] = records[1]["states"][:1]
+    records[1]["states"][0]["status"] = "skipped"
+    records[1]["states"][0]["error"] = "no renderable placements"
+    records[1]["states"][0]["components"] = [
+        {"source": "dndPartyIdle_amber_unroped", "kind": "image"}
+    ]
+    records[1]["states"][0].pop("output_path")
+    records[2]["name"] = records[2]["tag"] = "dndPartyIdle"
+    records.append(
+        {
+            "type": "image_def",
+            "name": "dndPartyIdle_amber_unroped",
+            "tag": "dndPartyIdle_amber_unroped",
+            "kind": "displayable",
+            "components": [],
+            "states": [],
+            "gui_filtered": True,
+        }
+    )
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "nested_gui.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert result.gui_filtered_usages == 1
+    assert row["status"] == "gui-filtered"
+
+
+def test_direct_component_and_art_guard_outputs(tmp_path: Path) -> None:
+    game = tmp_path / "game"
+    (game / "bgs/museum").mkdir(parents=True)
+    (game / "bgs/museum/bgMuseum.jpg").write_bytes(b"fake")
+    (game / "bgs/forest").mkdir(parents=True)
+    (game / "bgs/forest/bg.png").write_bytes(b"fake")
+
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records[1]["states"][0]["components"] = [
+        {"source": "bgs/museum/bgMuseum.jpg", "kind": "file"}
+    ]
+    records[1]["states"][0].pop("output_path")
+    records[2]["name"] = records[2]["tag"] = "bgMuseum"
+    records[1]["name"] = records[1]["tag"] = "bgMuseum"
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "direct_component.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    result = refresh_substitution_matrix(conn, "run", game_folder=game)
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "direct-file"
+    assert row["output_path"].endswith("bgMuseum.jpg")
+
+    conn.execute("UPDATE definitions SET kind = 'screen'")
+    guard = [{"file": "bgs/forest/bg.png"}]
+    conn.execute("UPDATE definitions SET metadata_json = json_set(metadata_json, '$.art_guards', json(?))", (json.dumps(guard),))
+    conn.execute("UPDATE definitions SET metadata_json = json_set(metadata_json, '$.gui.reason', 'all resolved components are GUI art')")
+    conn.execute("UPDATE sites SET statement = 'show_screen'")
+    conn.execute("UPDATE states SET components_json = '[{\"source\": \"gui/top.png\"}]', error = 'every component is a gui/ asset'")
+    result = refresh_substitution_matrix(conn, "run", game_folder=game)
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "direct-file"
+    assert row["strategy"] == "screen-wrapper"
+    assert row["output_path"].endswith("bg.png")
+
+
+def test_zero_state_gui_navigation_is_filtered(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["kind"] = "screen"
+    records[1]["name"] = records[1]["tag"] = "interactUIDND"
+    records[1]["renderable"] = False
+    records[1]["states"] = []
+    records[1]["uses_images"] = ["dndCabins1", "dndCenter"]
+    records[1]["control_assets"] = ["gui/nav/right.png", "gui/nav/right-hover.png"]
+    records[1]["gui"] = {"reason": "all resolved components are GUI art, but widget actions advance the story"}
+    records[2]["statement"] = "show_screen"
+    records[2]["name"] = records[2]["tag"] = "interactUIDND"
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "gui_navigation.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert result.gui_filtered_usages == 1
+    assert row["status"] == "gui-filtered"
+
+
 def test_native_screen_without_visual_dependencies_is_nonvisual(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()

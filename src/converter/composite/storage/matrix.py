@@ -105,6 +105,7 @@ def _is_empty_nonvisual_definition(
         metadata.get("uses_images")
         or metadata.get("uses_images_static")
         or metadata.get("art_guards")
+        or metadata.get("control_assets")
     ):
         return False
     for state in definition.get("states") or []:
@@ -115,6 +116,119 @@ def _is_empty_nonvisual_definition(
         if any(component.get("source") for component in components if isinstance(component, dict)):
             return False
     return True
+
+
+def _is_gui_stripped_only(
+    definition: dict[str, Any],
+    definitions: dict[str, dict[str, Any]],
+    *,
+    allow_direct_art_guards: bool = False,
+) -> bool:
+    """All visual states were stripped by the declared GUI component filter."""
+    saw_component = False
+    saw_gui_strip = False
+    metadata = definition.get("metadata") or {}
+    gui = metadata.get("gui") or {}
+    all_gui_evidence = (
+        str(gui.get("reason") or "").startswith("all resolved components are GUI art")
+        or bool(metadata.get("gui_components_stripped"))
+    )
+    for source in metadata.get("control_assets") or []:
+        saw_component = True
+        if not is_gui_asset(str(source)):
+            return False
+    for guard in metadata.get("art_guards") or []:
+        source = str(guard.get("file") or "")
+        if ("/" in source or "." in source) and not is_gui_asset(source) and not allow_direct_art_guards:
+            return False
+    for state in definition.get("states") or []:
+        row = state["row"]
+        try:
+            components = json.loads(row["components_json"] or "[]")
+        except json.JSONDecodeError:
+            return False
+        for component in components:
+            if not isinstance(component, dict) or not component.get("source"):
+                continue
+            saw_component = True
+            source = str(component["source"])
+            nested = next(
+                (
+                    candidate
+                    for candidate in definitions.values()
+                    if candidate["row"]["name"] == source
+                ),
+                None,
+            )
+            nested_metadata = (nested or {}).get("metadata") or {}
+            nested_gui = nested_metadata.get("gui") or {}
+            if nested and (nested_metadata.get("gui_filtered") or nested_gui.get("filtered")):
+                continue
+            if not is_gui_asset(source):
+                return False
+        error = str(row["error"] or "")
+        if error.startswith("every component is a gui/ asset"):
+            saw_gui_strip = True
+    return saw_component and (saw_gui_strip or all_gui_evidence)
+
+
+def _all_states_valid(definition: dict[str, Any]) -> bool:
+    states = definition.get("states") or []
+    return bool(states) and all(
+        state["row"]["integrity"] in ("valid", "game-missing") for state in states
+    )
+
+
+def _direct_art_guard_result(
+    definition: dict[str, Any],
+    definitions: dict[str, dict[str, Any]],
+    game_folder: Any,
+) -> tuple[str, str, str | None, str | None] | None:
+    if game_folder is None or not _all_states_valid(definition):
+        return None
+    if not _is_gui_stripped_only(
+        definition,
+        definitions,
+        allow_direct_art_guards=True,
+    ):
+        return None
+    metadata = definition.get("metadata") or {}
+    paths = [
+        str(guard.get("file") or "")
+        for guard in metadata.get("art_guards") or []
+        if guard.get("file") and not is_gui_asset(str(guard.get("file")))
+    ]
+    if not paths:
+        return None
+    resolved = resolve_component_path(paths[0], game_folder)
+    if resolved is None:
+        return "blocked-asset", "blocked-asset", None, f"direct art-guard asset not found: {paths[0]}"
+    return "direct-file", "screen-wrapper", str(resolved), None
+
+
+def _direct_component_result(
+    definition: dict[str, Any],
+    game_folder: Any,
+) -> tuple[str, str, str | None, str | None] | None:
+    """One valid state built from one direct file needs no generated composite."""
+    if game_folder is None or not _all_states_valid(definition):
+        return None
+    states = definition.get("states") or []
+    if len(states) != 1:
+        return None
+    try:
+        components = json.loads(states[0]["row"]["components_json"] or "[]")
+    except json.JSONDecodeError:
+        return None
+    if len(components) != 1:
+        return None
+    source = str(components[0].get("source") or "")
+    if not source or is_gui_asset(source) or not _is_image_file(source):
+        return None
+    resolved = resolve_component_path(source, game_folder)
+    if resolved is None:
+        return "blocked-asset", "blocked-asset", None, f"direct component not found: {source}"
+    return "direct-file", "site-image", str(resolved), None
 
 
 def _direct_asset_result(
@@ -482,6 +596,15 @@ def refresh_substitution_matrix(
                     status = "definition-dispatch"
                     strategy = "definition-dispatch"
                     reason = "no exact same-site output; use the definition's complete state dispatch"
+            elif (direct_component := _direct_component_result(definition, game_folder)) is not None:
+                status, strategy, output_path, reason = direct_component
+            elif (direct_guard := _direct_art_guard_result(definition, definitions, game_folder)) is not None:
+                status, strategy, output_path, reason = direct_guard
+            elif _is_gui_stripped_only(definition, definitions):
+                status = "gui-filtered"
+                strategy = "gui-filtered"
+                reason = "all visual components were declared GUI; native interactions are retained"
+                gui_filtered += 1
             else:
                 direct = _direct_asset_result(usage, game_folder)
                 if direct is not None:

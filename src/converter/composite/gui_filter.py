@@ -255,6 +255,7 @@ def classify_composite(
     action_classes: Iterable[str] = (),
     gui_screen_names: Iterable[str] = (),
     fallback_sources: Iterable[Any] = (),
+    control_sources: Iterable[Any] = (),
 ) -> GuiVerdict:
     """Classify one composite without deciding whether to filter it yet.
 
@@ -270,6 +271,12 @@ def classify_composite(
     resolved = {normalize_source(s) for s in sources if str(s or "").strip()}
     static = {normalize_source(s) for s in fallback_sources if str(s or "").strip()}
     normalized = sorted(resolved | static)
+    control = {normalize_source(s) for s in control_sources if str(s or "").strip()}
+    if not resolved and control and all(is_gui_asset(s) for s in control):
+        # Imagebutton assets are interaction evidence, not background image
+        # names used by Jump actions. Pure GUI navigation must not borrow
+        # those background tags and become an unresolved composite.
+        normalized = sorted(control)
     gui_sources = [s for s in normalized if is_gui_asset(s)]
     story_actions = tuple(sorted(set(map(str, action_classes)) & STORY_ACTIONS))
     render_actions = tuple(sorted(set(map(str, action_classes)) & RENDER_ACTIONS))
@@ -371,6 +378,7 @@ def classify_and_filter(
     action_classes: Iterable[str] = (),
     gui_screen_names: Iterable[str] = (),
     fallback_sources: Iterable[Any] = (),
+    control_sources: Iterable[Any] = (),
     mode: str = "off",
 ) -> GuiVerdict:
     """Classify a composite and mark whether ``mode`` drops it."""
@@ -382,6 +390,7 @@ def classify_and_filter(
         action_classes=action_classes,
         gui_screen_names=gui_screen_names,
         fallback_sources=fallback_sources,
+        control_sources=control_sources,
     )
     filtered = should_filter(verdict, mode, kind=kind)
     if not filtered:

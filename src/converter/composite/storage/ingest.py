@@ -98,14 +98,14 @@ def _definition_id(run_id: str, definition_key: str) -> str:
 
 def _state_payload(state: dict[str, Any]) -> dict[str, Any]:
     return {
-        "assumed_dims": state.get("assumed_dims"),
-        "assumptions": state.get("assumptions"),
+        "assumed_dims": state.get("assumed_dims") or [],
+        "assumptions": state.get("assumptions") or 0,
         "attrs": state.get("attrs"),
         "components": state.get("components"),
         "coverage": state.get("coverage"),
         "renderable": state.get("renderable"),
         "state_tag": state.get("state_tag"),
-        "symbolic_overrides": state.get("symbolic_overrides"),
+        "symbolic_overrides": state.get("symbolic_overrides") or {},
     }
 
 
