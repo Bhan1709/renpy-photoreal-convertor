@@ -557,7 +557,21 @@ def refresh_substitution_matrix(
             state_id = None
             reason: str | None = None
             direct_cache_key = str(definition_id or usage["usage_id"])
-            if metadata.get("gui_filtered"):
+            unreachable_matches = [
+                state
+                for state in state_rows
+                if state["row"]["integrity"] == "invalid-unreachable"
+                and _matches_usage(state, usage, usage_source, usage_label)
+            ]
+            incomplete_matches = [
+                state for state in invalid_matches if state["row"]["integrity"] != "invalid-unreachable"
+            ]
+            if unreachable_matches and not incomplete_matches:
+                status = "non-visual-noop"
+                strategy = "non-visual-noop"
+                reason = "explicitly unreachable branch needs no substitution"
+                non_visual += 1
+            elif metadata.get("gui_filtered"):
                 status = "gui-filtered"
                 strategy = "gui-filtered"
                 gui_filtered += 1

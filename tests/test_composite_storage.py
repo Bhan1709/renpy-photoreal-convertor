@@ -430,6 +430,38 @@ def test_rendered_invalid_manifest_state_is_suppressed(tmp_path: Path) -> None:
     assert state["output_path"] is None
 
 
+def test_explicitly_unreachable_branch_is_nonvisual_not_a_substitution(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["name"] = records[1]["tag"] = "giXS1"
+    records[1]["states"] = [
+        {
+            "attrs": [],
+            "state_tag": "third-meeting-values",
+            "coverage": "runtime-resolved",
+            "integrity": "invalid-unreachable",
+            "status": "suppressed-unreachable",
+            "components": [{"source": "xxx/gibbly/scene1/bg.jpg", "kind": "file"}],
+            "produced_by": [
+                {"file": "game/eventReplays.rpyc", "line": 1440, "label": "emGibblySex"}
+            ],
+        }
+    ]
+    records[2]["name"] = records[2]["tag"] = "giXS1"
+    records[2]["source_file"] = "game/eventReplays.rpy"
+    records[2]["line"] = 1440
+    records[2]["label"] = "emGibblySex"
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "unreachable.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "non-visual-noop"
+    assert "unreachable branch" in row["reason"]["reason"]
+
+
 def test_invalid_site_cannot_borrow_another_sites_output(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()
