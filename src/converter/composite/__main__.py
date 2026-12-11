@@ -48,6 +48,11 @@ def main(
     ),
     max_interactions: int = typer.Option(20000, "--max-interactions", help="Playthrough interaction budget."),
     playtime: float = typer.Option(1500, "--playtime", help="Playthrough wall-clock budget in seconds."),
+    target_labels: list[str] = typer.Option(  # noqa: B008
+        [],
+        "--target-label",
+        help="Optional label to witness; repeat for independent full-store captures.",
+    ),
     quality: int = typer.Option(
         75,
         "--quality",
@@ -124,6 +129,7 @@ def main(
             playthrough_strict=playthrough_strict,
             max_interactions=max_interactions,
             playthrough_timeout=playtime,
+            playthrough_targets=tuple(target_labels or ()) or None,
             quality=quality,
             effort=effort,
             enumerate_unobserved=enumerate_unobserved,

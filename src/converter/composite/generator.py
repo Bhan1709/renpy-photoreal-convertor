@@ -54,7 +54,7 @@ from .playthrough import (
     DEFAULT_MAX_INTERACTIONS,
     DEFAULT_PLAYTHROUGH_TIMEOUT_S,
     read_playthrough_shard,
-    run_playthrough,
+    run_playthrough_targets,
 )
 from .renderer import (
     RenderResult,
@@ -339,6 +339,7 @@ class CompositeGenerator:
         bench: int = 0,
         allow_static_fallback: bool = False,
         gui_filter: str = "off",
+        playthrough_targets: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         """Generate composites.
 
@@ -399,6 +400,7 @@ class CompositeGenerator:
                 enumerate_unobserved=enumerate_unobserved,
                 bench=bench,
                 gui_filter=gui_filter,
+                playthrough_targets=playthrough_targets,
             )
             if summary.get("engine") == "runtime":
                 return summary
@@ -452,6 +454,7 @@ class CompositeGenerator:
         enumerate_unobserved: bool = False,
         bench: int = 0,
         gui_filter: str = "off",
+        playthrough_targets: tuple[str, ...] | None = None,
     ) -> dict[str, Any]:
         cfg = self.config
         fmt = output_format.lower().lstrip(".")
@@ -534,54 +537,57 @@ class CompositeGenerator:
         if playthrough:
             pt_t0 = time.monotonic()
             with loading("Running playthrough capture (headless, fast-skip)"):
-                pt = run_playthrough(
+                target_results = run_playthrough_targets(
                     cfg,
                     cfg.report_dir / "shards",
+                    playthrough_targets or ("start",),
                     max_interactions=max_interactions,
                     timeout=playthrough_timeout,
-                    capture_store=True,
                 )
             timings["playthrough_s"] = round(time.monotonic() - pt_t0, 2)
-            if pt.ok and pt.shard_path is not None:
-                pt_states, _pt_meta, _pt_errors = read_playthrough_shard(pt.shard_path)
-                added = merge_playthrough_states(composites, pt_states)
-                playthrough_info = {
-                    "enabled": True,
-                    "ok": True,
+            added = 0
+            target_infos: list[dict[str, Any]] = []
+            for pt in target_results:
+                target_info: dict[str, Any] = {
+                    "ok": pt.ok,
                     "done_reason": pt.done_reason,
-                    "interactions": pt.interactions,
-                    "states": pt.states,
-                    "added": added,
-                    # Capture errors (e.g. hook exceptions): a green run that
-                    # swallowed 10 capture errors is not a clean capture.
+                    "timed_out": pt.timed_out,
+                    "returncode": pt.returncode,
                     "errors": pt.errors,
+                    "states": pt.states,
+                    "interactions": pt.interactions,
                 }
-                kv("Playthrough states added", str(added))
-                if pt.errors:
+                if pt.ok and pt.shard_path is not None:
+                    pt_states, _pt_meta, _pt_errors = read_playthrough_shard(pt.shard_path)
+                    added += merge_playthrough_states(composites, pt_states)
+                else:
                     warning(
-                        f"Playthrough captured {pt.states} states with "
-                        f"{pt.errors} capture errors (see the playthrough shard)."
+                        f"Playthrough capture did not complete ({pt.done_reason or 'no states'}); "
+                        "continuing with static states."
                     )
-            else:
-                playthrough_info.update(
-                    {
-                        "ok": False,
-                        "done_reason": pt.done_reason,
-                        "timed_out": pt.timed_out,
-                        "returncode": pt.returncode,
-                        "errors": pt.errors,
-                        "states": pt.states,
-                    }
-                )
+                target_infos.append(target_info)
+            overall_ok = bool(target_results) and all(pt.ok for pt in target_results)
+            playthrough_info.update(
+                {
+                    "ok": overall_ok,
+                    "targets": target_infos,
+                    "added": added,
+                    "errors": sum(pt.errors for pt in target_results),
+                    "states": sum(pt.states for pt in target_results),
+                    "interactions": sum(pt.interactions for pt in target_results),
+                }
+            )
+            kv("Playthrough states added", str(added))
+            if playthrough_info["errors"]:
                 warning(
-                    f"Playthrough capture did not complete ({pt.done_reason or 'no states'}); "
-                    "continuing with static states."
+                    f"Playthrough captured {playthrough_info['states']} states with "
+                    f"{playthrough_info['errors']} capture errors (see the playthrough shards)."
                 )
-            if playthrough_strict and not playthrough_info.get("ok"):
+            if playthrough_strict and not overall_ok:
+                failed = next((pt.done_reason for pt in target_results if not pt.ok), "no states")
                 error(
                     "Playthrough capture failed (strict mode): "
-                    f"{playthrough_info.get('done_reason') or 'no states'} "
-                    f"with {playthrough_info.get('errors', 0)} capture errors — "
+                    f"{failed} with {playthrough_info['errors']} capture errors — "
                     "the run is not complete."
                 )
                 _pt_strict_failed = True

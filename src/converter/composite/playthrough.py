@@ -1001,3 +1001,28 @@ def run_playthrough(
         returncode=returncode,
         worker_log_tail=_log_tail(log_path),
     )
+
+
+def run_playthrough_targets(
+    config: CompositeConfig,
+    out_dir: Path,
+    labels: tuple[str, ...],
+    *,
+    max_interactions: int = DEFAULT_MAX_INTERACTIONS,
+    timeout: float = DEFAULT_PLAYTHROUGH_TIMEOUT_S,
+) -> list[PlaythroughResult]:
+    """Capture independent, full-store witnesses for a sequence of labels."""
+    results: list[PlaythroughResult] = []
+    for index, label in enumerate(labels, start=1):
+        safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in label)
+        results.append(
+            run_playthrough(
+                config,
+                out_dir / f"target_{index:02d}_{safe}",
+                max_interactions=max_interactions,
+                timeout=timeout,
+                target_label=label,
+                capture_store=True,
+            )
+        )
+    return results

@@ -70,3 +70,25 @@ def test_target_label_captures_effective_store(tmp_path) -> None:
         == "dndAdventure1"
         for state in states
     ), "effective dndCurrentAdventure was not captured at a visual site"
+
+
+def test_playthrough_targets_runs_each_label_with_full_store(tmp_path, monkeypatch) -> None:
+    from converter.composite.config import load_composite_config
+    from converter.composite.playthrough import run_playthrough_targets
+
+    cfg = load_composite_config()
+    calls = []
+
+    def fake_run(_config, out_dir, **kwargs):
+        calls.append((out_dir, kwargs))
+        return object()
+
+    monkeypatch.setattr(
+        "converter.composite.playthrough.run_playthrough",
+        fake_run,
+    )
+    results = run_playthrough_targets(cfg, tmp_path, ("first", "second"))
+    assert len(results) == 2
+    assert [call[1]["target_label"] for call in calls] == ["first", "second"]
+    assert all(call[1]["capture_store"] for call in calls)
+    assert calls[0][0] != calls[1][0]
