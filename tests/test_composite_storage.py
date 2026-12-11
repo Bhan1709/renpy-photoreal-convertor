@@ -462,6 +462,41 @@ def test_explicitly_unreachable_branch_is_nonvisual_not_a_substitution(tmp_path:
     assert "unreachable branch" in row["reason"]["reason"]
 
 
+def test_incomplete_scene_is_retained_natively_without_borrowing(tmp_path: Path) -> None:
+    game = tmp_path / "game"
+    (game / "xxx/glory").mkdir(parents=True)
+    (game / "xxx/glory/bg.jpg").write_bytes(b"fake")
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["name"] = records[1]["tag"] = "ghXS2"
+    records[1]["states"] = [
+        {
+            "attrs": [],
+            "state_tag": "head-without-body",
+            "coverage": "runtime-resolved",
+            "integrity": "invalid-incomplete",
+            "status": "suppressed-incomplete",
+            "components": [
+                {"source": "xxx/glory/bg.jpg", "kind": "file"},
+                {"source": "xxx/glory/slave/head1.png", "kind": "file"},
+            ],
+            "produced_by": [{"file": "game/a.rpyc", "line": 10, "label": "start"}],
+        }
+    ]
+    records[2]["name"] = records[2]["tag"] = "ghXS2"
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "native_incomplete.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run", game_folder=game)
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "direct-file"
+    assert row["strategy"] == "scene-group"
+    assert row["output_path"].endswith("bg.jpg")
+    assert "standalone composite is incomplete" in row["reason"]["reason"]
+
+
 def test_invalid_site_cannot_borrow_another_sites_output(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()

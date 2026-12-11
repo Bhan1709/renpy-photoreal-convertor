@@ -286,6 +286,40 @@ def _native_animation_result(
     )
 
 
+def _native_incomplete_scene_result(
+    definition: dict[str, Any],
+    game_folder: Any,
+) -> tuple[str, str, str | None, str | None] | None:
+    """Retain an original scene when its standalone composite is incomplete."""
+    if game_folder is None:
+        return None
+    states = definition.get("states") or []
+    if not any(
+        state["row"]["integrity"] == "invalid-incomplete" for state in states
+    ):
+        return None
+    for state in states:
+        try:
+            components = json.loads(state["row"]["components_json"] or "[]")
+        except json.JSONDecodeError:
+            continue
+        for component in components:
+            if not isinstance(component, dict):
+                continue
+            source = str(component.get("source") or "")
+            if not _is_image_file(source):
+                continue
+            resolved = resolve_component_path(source, game_folder)
+            if resolved is not None:
+                return (
+                    "direct-file",
+                    "scene-group",
+                    str(resolved),
+                    "native scene retained because the standalone composite is incomplete",
+                )
+    return None
+
+
 def _direct_asset_result(
     usage: sqlite3.Row,
     game_folder: Any,
@@ -626,13 +660,17 @@ def refresh_substitution_matrix(
                     status = "covered"
                     strategy = "site-image"
                 else:
-                    status = "blocked-state"
-                    strategy = "blocked-state"
-                    reason = (
-                        "screen has suppressed invalid state(s); a partial background dispatch is forbidden"
-                        if usage["statement"] == "show_screen"
-                        else "site has suppressed invalid state(s) and no valid same-site output"
-                    )
+                    native_scene = _native_incomplete_scene_result(definition, game_folder)
+                    if native_scene is not None:
+                        status, strategy, output_path, reason = native_scene
+                    else:
+                        status = "blocked-state"
+                        strategy = "blocked-state"
+                        reason = (
+                            "screen has suppressed invalid state(s); a partial background dispatch is forbidden"
+                            if usage["statement"] == "show_screen"
+                            else "site has suppressed invalid state(s) and no valid same-site output"
+                        )
             elif unknown_matches:
                 status = "blocked-integrity"
                 strategy = "blocked-integrity"
@@ -643,9 +681,13 @@ def refresh_substitution_matrix(
                 # definition, not the speaker/text/interaction statement.
                 dispatch_ineligibility = dispatch_reason(str(definition_id or usage["usage_id"]), state_rows, usage)
                 if dispatch_ineligibility:
-                    status = "blocked-output"
-                    strategy = "blocked-output"
-                    reason = dispatch_ineligibility
+                    native_scene = _native_incomplete_scene_result(definition, game_folder)
+                    if native_scene is not None:
+                        status, strategy, output_path, reason = native_scene
+                    else:
+                        status = "blocked-output"
+                        strategy = "blocked-output"
+                        reason = dispatch_ineligibility
                 else:
                     chosen = rendered[0]
                     output_path = chosen["row"]["output_path"]
@@ -665,9 +707,13 @@ def refresh_substitution_matrix(
                 )
                 static = len(state_rows) == 1
                 if dispatch_ineligibility and not static:
-                    status = "blocked-output"
-                    strategy = "blocked-output"
-                    reason = dispatch_ineligibility
+                    native_scene = _native_incomplete_scene_result(definition, game_folder)
+                    if native_scene is not None:
+                        status, strategy, output_path, reason = native_scene
+                    else:
+                        status = "blocked-output"
+                        strategy = "blocked-output"
+                        reason = dispatch_ineligibility
                 else:
                     chosen = rendered[0]
                     output_path = chosen["row"]["output_path"]
@@ -694,9 +740,13 @@ def refresh_substitution_matrix(
                 # and participates in one exact, attribute-free dimension map.
                 dispatch_ineligibility = dispatch_reason(str(definition_id or usage["usage_id"]), state_rows, usage)
                 if dispatch_ineligibility:
-                    status = "blocked-output"
-                    strategy = "blocked-output"
-                    reason = dispatch_ineligibility
+                    native_scene = _native_incomplete_scene_result(definition, game_folder)
+                    if native_scene is not None:
+                        status, strategy, output_path, reason = native_scene
+                    else:
+                        status = "blocked-output"
+                        strategy = "blocked-output"
+                        reason = dispatch_ineligibility
                 else:
                     chosen = rendered[0]
                     output_path = chosen["row"]["output_path"]
