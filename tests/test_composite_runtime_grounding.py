@@ -47,6 +47,7 @@ layeredimage you:
         "face.png"
 label start:
     show you
+    call screen _image_attributes
     $ outfit = 1
     $ mood = 1
     show you
@@ -69,6 +70,9 @@ label start:
     )
     result = run_introspection(config, tmp_path / "shard", timeout=60.0)
     assert result.ok, f"errors={result.errors}\nlog={result.worker_log_tail}"
+    assert not any(
+        error.startswith("screen-eval:_image_attributes") for error in result.errors
+    ), result.errors
 
     records = [
         json.loads(line)

@@ -2128,7 +2128,7 @@ init 999 python hide:
             scene_lists = renpy.game.context().scene_lists
             missing_layers = [
                 layer
-                for layer in tuple(renpy.config.layers) + ("bottom",)
+                for layer in tuple(renpy.config.layers) + ("top", "bottom")
                 if layer not in scene_lists.layers
             ]
             for layer in missing_layers:
