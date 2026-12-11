@@ -177,7 +177,7 @@ def apply_to_game(
         if record.strategy == "screen-wrapper" and record.definition_id:
             screen_definitions.add(record.definition_id)
         elif record.status == "definition-dispatch" and record.definition_id:
-            if record.statement not in ("show", "scene"):
+            if record.statement not in ("show", "scene", "say"):
                 blockers.append(
                     f"{record.source_file}:{record.source_line}: "
                     f"{record.statement} needs a dedicated dispatch adapter"

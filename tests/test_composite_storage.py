@@ -809,6 +809,26 @@ def test_native_screen_without_visual_dependencies_is_nonvisual(tmp_path: Path) 
     assert row["status"] == "non-visual-noop"
 
 
+def test_say_with_attributes_uses_definition_dispatch(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records[2]["statement"] = "say"
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "say_attributes.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(_manifest_for_valid_sample()), encoding="utf-8")
+    ingest_composites_manifest(conn, "run", manifest_path)
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "definition-dispatch"
+    assert row["strategy"] == "definition-dispatch"
+    assert "say-with-attributes" in row["reason"]["reason"]
+
+
 def test_attribute_free_say_is_nonvisual_not_a_missing_output(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()

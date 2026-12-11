@@ -35,6 +35,9 @@ def _fixture(
             "    call screen inventory\n"
         )
         line = 5
+    elif statement == "say":
+        original = 'label start:\n    y hb1 "Hello"\n'
+        line = 2
     else:
         original = "label start:\n    show ha\n"
         line = 2
@@ -84,10 +87,10 @@ def _fixture(
     conn.execute(
         """
         INSERT INTO definition_usages(
-            usage_id, run_id, definition_id, site_id, raw_name, status
-        ) VALUES ('u1', 'run', 'def1', 'site1', ?, 'pending')
+            usage_id, run_id, definition_id, site_id, raw_name, attributes_json, status
+        ) VALUES ('u1', 'run', 'def1', 'site1', ?, ?, 'pending')
         """,
-        (name,),
+        (name, json.dumps(attributes)),
     )
     return conn, game, source
 
@@ -185,6 +188,21 @@ def test_multi_file_combined_states_use_attribute_dispatch(tmp_path: Path) -> No
     content = planned.generated[0].content
     assert "image ha yb1 = DynamicDisplayable(" in content
     assert "str(getattr(renpy.store, 'outfit')) == '1'" in content
+
+
+def test_say_with_attributes_keeps_dialogue_source_unchanged(tmp_path: Path) -> None:
+    conn, game, source = _fixture(
+        tmp_path,
+        statement="say",
+        attributes=("hb1",),
+    )
+    original = source.read_text(encoding="utf-8")
+    planned = apply_to_game(conn, "run", game)
+    assert planned.apply_ready, planned.blockers
+    assert len(planned.generated) == 1
+    assert "image ha hb1" in planned.generated[0].content
+    assert planned.sources == ()
+    assert source.read_text(encoding="utf-8") == original
 
 
 def test_multi_file_screen_application_keeps_call_site(tmp_path: Path) -> None:

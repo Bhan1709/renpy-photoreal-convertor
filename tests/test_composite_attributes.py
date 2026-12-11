@@ -204,6 +204,7 @@ def test_combined_attribute_and_variable_dispatch_in_real_renpy(tmp_path: Path) 
     generated = emit_attribute_dispatch("you", tuple(states), game_folder=game)
     original = """
 default outfit = 0
+define y = Character("You", image="you")
 layeredimage you:
     group body:
         attribute yb1:
@@ -229,7 +230,8 @@ label start:
     $ renpy.show("you yb1")
     $ selected = renpy.game.context().images.apply_attributes("master", "you", ("you", "yb1"))
     $ assert renpy.display.image.images[selected].function(0, 0)[0] == {state_image_name(states[1])!r}
-    $ renpy.show("you ye3")
+    y ye3 "hello" nointeract
+    $ assert _last_say_what == "hello"
     $ selected = renpy.game.context().images.apply_attributes("master", "you", ("you", "ye3"))
     $ assert selected == ("you", "yb1", "ye3")
     $ assert renpy.display.image.images[selected].function(0, 0)[0] == {state_image_name(states[2])!r}

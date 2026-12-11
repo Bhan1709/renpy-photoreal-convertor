@@ -416,6 +416,22 @@ def refresh_substitution_matrix(
                 status = "blocked-integrity"
                 strategy = "blocked-integrity"
                 reason = "state has not passed the integrity validator"
+            elif usage["statement"] == "say" and rendered:
+                # Say-with-attributes reaches renpy.show() inside Character.
+                # Keep the dialogue node intact and replace the complete image
+                # definition, not the speaker/text/interaction statement.
+                dispatch_ineligibility = _dispatch_ineligibility(state_rows, usage)
+                if dispatch_ineligibility:
+                    status = "blocked-output"
+                    strategy = "blocked-output"
+                    reason = dispatch_ineligibility
+                else:
+                    chosen = rendered[0]
+                    output_path = chosen["row"]["output_path"]
+                    state_id = chosen["row"]["state_id"]
+                    status = "definition-dispatch"
+                    strategy = "definition-dispatch"
+                    reason = "use the complete definition dispatch for say-with-attributes"
             elif usage["statement"] == "show_screen" and rendered:
                 # A screen definition is shared by its call/show sites. One
                 # same-site image cannot cover a multi-state screen; retain the
