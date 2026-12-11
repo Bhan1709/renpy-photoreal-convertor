@@ -2121,6 +2121,18 @@ init 999 python hide:
             sm.push_current_screen(fake)
             old_ui_screen = getattr(renpy.ui, "screen", None)
             renpy.ui.screen = fake
+            # Detached screen evaluation still runs engine APIs such as
+            # get_showing_tags("bottom"). The live scene-list container may
+            # not have created that layer yet; provide empty layers for the
+            # duration instead of turning a harness KeyError into a worker error.
+            scene_lists = renpy.game.context().scene_lists
+            missing_layers = [
+                layer
+                for layer in tuple(renpy.config.layers) + ("bottom",)
+                if layer not in scene_lists.layers
+            ]
+            for layer in missing_layers:
+                scene_lists.layers[layer] = []
             try:
                 renpy.ui.detached()
                 child = renpy.ui.default_fixed(focus="_screen_" + str(name))
@@ -2138,6 +2150,8 @@ init 999 python hide:
                 sm.pop_current_screen()
                 while len(renpy.ui.stack) > stack_len:
                     renpy.ui.stack.pop()
+                for layer in missing_layers:
+                    scene_lists.layers.pop(layer, None)
         except Exception:
             return None
 
@@ -2184,6 +2198,33 @@ init 999 python hide:
         for entry in getattr(node, "entries", None) or []:
             if isinstance(entry, _CE_TUPLE) and len(entry) == 2:
                 _ce_scan_screen_images(entry[1], out, depth + 1)
+
+    def _ce_scan_control_assets(node, out, depth=0):
+        """Collect imagebutton idle/hover assets, excluding jump targets."""
+        if node is None or depth > 32:
+            return
+        displayable = getattr(node, "displayable", None)
+        node_name = str(
+            getattr(node, "name", "")
+            or getattr(displayable, "__name__", "")
+        )
+        if node_name in ("imagebutton", "image_button"):
+            for pair in getattr(node, "keyword", None) or []:
+                if not isinstance(pair, _CE_TUPLE) or len(pair) != 2:
+                    continue
+                if pair[0] in (
+                    "idle",
+                    "hover",
+                    "selected_idle",
+                    "selected_hover",
+                    "insensitive",
+                ):
+                    _ce_art_literal(pair[1], out)
+        for ch in getattr(node, "children", None) or []:
+            _ce_scan_control_assets(ch, out, depth + 1)
+        for entry in getattr(node, "entries", None) or []:
+            if isinstance(entry, _CE_TUPLE) and len(entry) == 2:
+                _ce_scan_control_assets(entry[1], out, depth + 1)
 
     def _ce_art_literal(expr, out):
         """The art reference an `add`/`image` statement draws.
@@ -6266,6 +6307,28 @@ init 999 python hide:
                             "missed: %s"
                             % sorted(ext_vars - set(_own_vars)),
                         )
+                    if not states:
+                        _error_text = _ce_screen_eval_errors.get(_snm, "")
+                        _missing_names = sorted(
+                            set(re.findall(r"name '([A-Za-z_]\w*)' is not defined", _error_text))
+                        )
+                        if _missing_names:
+                            # A no-default dependency is an unresolved state,
+                            # not a worker crash and not permission to invent
+                            # a default or enumerate ungrounded alternatives.
+                            states = [
+                                {
+                                    "attrs": [],
+                                    "components": [],
+                                    "assumptions": 0,
+                                    "coverage": "unresolved",
+                                    "renderable": False,
+                                    "assumed_dims": _missing_names,
+                                    "produced_by": [_sites[0][2]] if _sites else [],
+                                }
+                            ]
+                            rec["unresolved_dimensions"] = _missing_names
+                            _ce_screen_eval_errors.pop(_snm, None)
                     if states:
                         states, _pg_dropped = progress_gate_filter(states)
                         if _pg_dropped:
@@ -6281,6 +6344,9 @@ init 999 python hide:
                     except Exception:
                         out.error("screen:%s" % _snm, traceback.format_exc())
                     static_images &= _registry_names
+                    control_assets: set = set()
+                    _ce_scan_control_assets(getattr(_scr, "ast", None), control_assets)
+                    rec["control_assets"] = sorted(control_assets)
                     # Static condition-structure scan: which art file sits
                     # behind which if/showif guard. The host-side review
                     # uses it to flag states whose dim value has art the
