@@ -363,7 +363,7 @@ def output_aliases(conn: sqlite3.Connection, definition_id: str) -> dict[str, tu
             targets.setdefault(str(row["visual_key"]), (str(row["output_path"]), str(row["state_id"])))
     aliases: dict[str, tuple[str, str]] = {}
     for row in rows:
-        if row["output_path"] or row["integrity"] not in ("valid", "game-missing"):
+        if row["output_path"] or row["integrity"] not in ("valid", "game-missing", "unresolved"):
             continue
         target = targets.get(str(row["visual_key"]))
         if target is not None:

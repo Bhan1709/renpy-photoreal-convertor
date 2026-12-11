@@ -606,6 +606,7 @@ def test_valid_pending_state_uses_exact_visual_output_alias(tmp_path: Path) -> N
     second["state_tag"] = "outfit1"
     second["symbolic_overrides"] = {"outfit": "1"}
     second["status"] = "pending"
+    second["integrity"] = "unresolved"
     second.pop("output_path")
     records[1]["states"] = [first, second]
     records[2]["attributes"] = []

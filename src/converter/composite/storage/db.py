@@ -220,6 +220,14 @@ def finalize_run(conn: sqlite3.Connection, run_id: str, *, require_apply_ready: 
         SELECT COUNT(*) FROM states s
         JOIN definitions d ON d.definition_id = s.definition_id
         WHERE d.run_id = ? AND s.integrity IN ('unknown', 'unresolved', 'unsupported')
+          AND NOT EXISTS (
+              SELECT 1 FROM states twin
+              WHERE twin.definition_id = s.definition_id
+                AND twin.visual_key = s.visual_key
+                AND twin.status IN ('rendered', 'cached')
+                AND twin.integrity IN ('valid', 'game-missing')
+                AND twin.output_path IS NOT NULL
+          )
         """,
         (run_id,),
     ).fetchone()[0]

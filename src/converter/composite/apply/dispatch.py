@@ -92,7 +92,7 @@ def load_definition_states(
             status = "rendered"
         if (
             status not in ("rendered", "cached")
-            or row["integrity"] not in ("valid", "game-missing")
+            or row["integrity"] not in ("valid", "game-missing", "unresolved")
             or not output_path
         ):
             raise ValueError(
