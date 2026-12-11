@@ -68,6 +68,24 @@ def _state_sites(metadata: dict[str, Any]) -> list[dict[str, Any]]:
     return sites
 
 
+def _match_sites(metadata: dict[str, Any]) -> list[dict[str, Any]]:
+    """Precompute normalized provenance once per state, never per usage."""
+    sites: list[dict[str, Any]] = []
+    for site in _state_sites(metadata):
+        try:
+            line = int(site.get("line") or -1)
+        except (TypeError, ValueError):
+            line = -1
+        sites.append(
+            {
+                "line": line,
+                "label": str(site.get("label") or "").lower(),
+                "source": _normal_source(site.get("file")),
+            }
+        )
+    return sites
+
+
 def _is_nonvisual_usage(usage: sqlite3.Row, definition: dict[str, Any]) -> bool:
     """Hide/show-layer, native text, and attribute-free Say need no composite.
 
@@ -123,6 +141,7 @@ def _is_gui_stripped_only(
     definitions: dict[str, dict[str, Any]],
     *,
     allow_direct_art_guards: bool = False,
+    definition_names: dict[str, dict[str, Any]] | None = None,
 ) -> bool:
     """All visual states were stripped by the declared GUI component filter."""
     saw_component = False
@@ -132,6 +151,7 @@ def _is_gui_stripped_only(
     all_gui_evidence = (
         str(gui.get("reason") or "").startswith("all resolved components are GUI art")
         or bool(metadata.get("gui_components_stripped"))
+        or bool(metadata.get("control_assets"))
     )
     for source in metadata.get("control_assets") or []:
         saw_component = True
@@ -152,14 +172,17 @@ def _is_gui_stripped_only(
                 continue
             saw_component = True
             source = str(component["source"])
-            nested = next(
-                (
-                    candidate
-                    for candidate in definitions.values()
-                    if candidate["row"]["name"] == source
-                ),
-                None,
-            )
+            if definition_names is not None:
+                nested = definition_names.get(source)
+            else:
+                nested = next(
+                    (
+                        candidate
+                        for candidate in definitions.values()
+                        if candidate["row"]["name"] == source
+                    ),
+                    None,
+                )
             nested_metadata = (nested or {}).get("metadata") or {}
             nested_gui = nested_metadata.get("gui") or {}
             if nested and (nested_metadata.get("gui_filtered") or nested_gui.get("filtered")):
@@ -231,6 +254,38 @@ def _direct_component_result(
     return "direct-file", "site-image", str(resolved), None
 
 
+def _native_animation_result(
+    definition: dict[str, Any],
+    game_folder: Any,
+) -> tuple[str, str, str | None, str | None] | None:
+    """Retain a native scene-overlay animation instead of flattening it."""
+    metadata = definition.get("metadata") or {}
+    animation = metadata.get("animation") or {}
+    standalone = metadata.get("standalone") or {}
+    if (
+        not animation
+        or animation.get("full_animation_exported", False)
+        or animation.get("full_static_scene") is not False
+        or standalone.get("standalone") is not True
+        or standalone.get("role") != "scene-overlay"
+        or game_folder is None
+    ):
+        return None
+    for frame in animation.get("frames") or []:
+        if resolve_component_path(str(frame), game_folder) is None:
+            return "blocked-asset", "blocked-asset", None, f"animation frame not found: {frame}"
+    representative = str(animation.get("representative_frame") or "")
+    resolved = resolve_component_path(representative, game_folder) if representative else None
+    if resolved is None:
+        return "blocked-asset", "blocked-asset", None, "animation representative frame not found"
+    return (
+        "direct-file",
+        "scene-group",
+        str(resolved),
+        "native animated overlay retained; representative frame is provenance only",
+    )
+
+
 def _direct_asset_result(
     usage: sqlite3.Row,
     game_folder: Any,
@@ -249,20 +304,24 @@ def _direct_asset_result(
     return "direct-file", "site-image", str(resolved), None
 
 
-def _matches_usage(metadata: dict[str, Any], usage: sqlite3.Row) -> bool:
-    for site in _state_sites(metadata):
-        try:
-            same_line = int(site.get("line") or -1) == int(usage["source_line"])
-        except (TypeError, ValueError):
-            same_line = False
-        if not same_line:
-            continue
+def _matches_usage(
+    state: dict[str, Any],
+    usage: sqlite3.Row,
+    usage_source: str | None = None,
+    usage_label: str | None = None,
+) -> bool:
+    if usage_source is None:
+        usage_source = _normal_source(usage["source_file"])
+    if usage_label is None:
         usage_label = str(usage["label"] or "").lower()
-        site_label = str(site.get("label") or "").lower()
+    for site in state["_match_sites"]:
+        if site["line"] != usage["source_line"]:
+            continue
+        site_label = site["label"]
         if usage_label and site_label:
             if usage_label == site_label:
                 return True
-        elif _normal_source(usage["source_file"]) == _normal_source(site.get("file")):
+        elif usage_source == site["source"]:
             return True
     return False
 
@@ -339,7 +398,11 @@ def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[s
             row_data["status"] = "rendered"
             metadata["output_alias_state_id"] = target_id
         by_definition.setdefault(definition_id, []).append(
-            {"row": row_data, "metadata": metadata}
+            {
+                "row": row_data,
+                "metadata": metadata,
+                "_match_sites": _match_sites(metadata),
+            }
         )
     return by_definition
 
@@ -437,17 +500,40 @@ def refresh_substitution_matrix(
         (run_id,),
     ).fetchall()
     covered = blocked = gui_filtered = non_visual = 0
+    animation_cache: dict[str, tuple[str, str, str | None, str | None] | None] = {}
+    component_cache: dict[str, tuple[str, str, str | None, str | None] | None] = {}
+    guard_cache: dict[str, tuple[str, str, str | None, str | None] | None] = {}
+    dispatch_cache: dict[tuple[str, bool, str | None], str | None] = {}
+
+    def dispatch_reason(
+        definition_id: str,
+        state_rows: list[dict[str, Any]],
+        usage: sqlite3.Row,
+        *,
+        partial_dimensions: bool = False,
+    ) -> str | None:
+        key = (definition_id, partial_dimensions, usage["layer"])
+        if key not in dispatch_cache:
+            dispatch_cache[key] = _dispatch_ineligibility(
+                state_rows,
+                usage,
+                partial_dimensions=partial_dimensions,
+            )
+        return dispatch_cache[key]
+
     with transaction(conn):
         for usage in usages:
             definition_id = usage["definition_id"]
             definition = definitions.get(definition_id) or {"metadata": {}, "states": []}
             metadata = definition["metadata"]
             state_rows = definition["states"]
+            usage_source = _normal_source(usage["source_file"])
+            usage_label = str(usage["label"] or "").lower()
             invalid_matches = [
                 state
                 for state in state_rows
                 if state["row"]["integrity"] in ("invalid-incomplete", "invalid-unreachable")
-                and _matches_usage(state["metadata"], usage)
+                and _matches_usage(state, usage, usage_source, usage_label)
             ]
             rendered = [
                 state
@@ -457,19 +543,20 @@ def refresh_substitution_matrix(
                 and state["row"]["integrity"] in ("valid", "game-missing")
             ]
             same_site_rendered = [
-                state for state in rendered if _matches_usage(state["metadata"], usage)
+                state for state in rendered if _matches_usage(state, usage, usage_source, usage_label)
             ]
             unknown_matches = [
                 state
                 for state in state_rows
                 if state["row"]["integrity"] == "unknown"
-                and _matches_usage(state["metadata"], usage)
+                and _matches_usage(state, usage, usage_source, usage_label)
             ]
             standalone = (metadata.get("standalone") or {})
             animation = metadata.get("animation") or {}
             output_path = None
             state_id = None
             reason: str | None = None
+            direct_cache_key = str(definition_id or usage["usage_id"])
             if metadata.get("gui_filtered"):
                 status = "gui-filtered"
                 strategy = "gui-filtered"
@@ -479,9 +566,15 @@ def refresh_substitution_matrix(
                 strategy = "non-visual-noop"
                 non_visual += 1
             elif animation and not animation.get("full_animation_exported", False):
-                status = "blocked-output"
-                strategy = "blocked-output"
-                reason = "representative static frame is not the complete animation"
+                if direct_cache_key not in animation_cache:
+                    animation_cache[direct_cache_key] = _native_animation_result(definition, game_folder)
+                native_animation = animation_cache[direct_cache_key]
+                if native_animation is not None:
+                    status, strategy, output_path, reason = native_animation
+                else:
+                    status = "blocked-output"
+                    strategy = "blocked-output"
+                    reason = "representative static frame is not the complete animation"
             elif standalone.get("standalone") is False:
                 status = "blocked-output"
                 strategy = "nested-parent"
@@ -534,7 +627,7 @@ def refresh_substitution_matrix(
                 # Say-with-attributes reaches renpy.show() inside Character.
                 # Keep the dialogue node intact and replace the complete image
                 # definition, not the speaker/text/interaction statement.
-                dispatch_ineligibility = _dispatch_ineligibility(state_rows, usage)
+                dispatch_ineligibility = dispatch_reason(str(definition_id or usage["usage_id"]), state_rows, usage)
                 if dispatch_ineligibility:
                     status = "blocked-output"
                     strategy = "blocked-output"
@@ -550,7 +643,8 @@ def refresh_substitution_matrix(
                 # A screen definition is shared by its call/show sites. One
                 # same-site image cannot cover a multi-state screen; retain the
                 # interactions and dispatch the complete background instead.
-                dispatch_ineligibility = _dispatch_ineligibility(
+                dispatch_ineligibility = dispatch_reason(
+                    str(definition_id or usage["usage_id"]),
                     state_rows,
                     usage,
                     partial_dimensions=True,
@@ -584,7 +678,7 @@ def refresh_substitution_matrix(
                 # Never borrow one sibling output. A definition dispatch is
                 # eligible only when every discovered state has a valid output
                 # and participates in one exact, attribute-free dimension map.
-                dispatch_ineligibility = _dispatch_ineligibility(state_rows, usage)
+                dispatch_ineligibility = dispatch_reason(str(definition_id or usage["usage_id"]), state_rows, usage)
                 if dispatch_ineligibility:
                     status = "blocked-output"
                     strategy = "blocked-output"
@@ -596,23 +690,37 @@ def refresh_substitution_matrix(
                     status = "definition-dispatch"
                     strategy = "definition-dispatch"
                     reason = "no exact same-site output; use the definition's complete state dispatch"
-            elif (direct_component := _direct_component_result(definition, game_folder)) is not None:
-                status, strategy, output_path, reason = direct_component
-            elif (direct_guard := _direct_art_guard_result(definition, definitions, game_folder)) is not None:
-                status, strategy, output_path, reason = direct_guard
-            elif _is_gui_stripped_only(definition, definitions):
-                status = "gui-filtered"
-                strategy = "gui-filtered"
-                reason = "all visual components were declared GUI; native interactions are retained"
-                gui_filtered += 1
             else:
-                direct = _direct_asset_result(usage, game_folder)
-                if direct is not None:
-                    status, strategy, output_path, reason = direct
+                if direct_cache_key not in component_cache:
+                    component_cache[direct_cache_key] = _direct_component_result(
+                        definition, game_folder
+                    )
+                direct_component = component_cache[direct_cache_key]
+                if direct_component is not None:
+                    status, strategy, output_path, reason = direct_component
+                    if usage["statement"] == "show_screen":
+                        strategy = "screen-wrapper"
                 else:
-                    status = "blocked-output"
-                    strategy = "blocked-output"
-                    reason = "no rendered eligible output"
+                    if direct_cache_key not in guard_cache:
+                        guard_cache[direct_cache_key] = _direct_art_guard_result(
+                            definition, definitions, game_folder
+                        )
+                    direct_guard = guard_cache[direct_cache_key]
+                    if direct_guard is not None:
+                        status, strategy, output_path, reason = direct_guard
+                    elif _is_gui_stripped_only(definition, definitions):
+                        status = "gui-filtered"
+                        strategy = "gui-filtered"
+                        reason = "all visual components were declared GUI; native interactions are retained"
+                        gui_filtered += 1
+                    else:
+                        direct = _direct_asset_result(usage, game_folder)
+                        if direct is not None:
+                            status, strategy, output_path, reason = direct
+                        else:
+                            status = "blocked-output"
+                            strategy = "blocked-output"
+                            reason = "no rendered eligible output"
             if status in _ACCEPTED_USAGE_STATUSES and status not in (
                 "gui-filtered",
                 "non-visual-noop",

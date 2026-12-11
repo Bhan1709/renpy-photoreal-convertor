@@ -205,6 +205,29 @@ def test_say_with_attributes_keeps_dialogue_source_unchanged(tmp_path: Path) -> 
     assert source.read_text(encoding="utf-8") == original
 
 
+def test_native_animation_is_unchanged_by_application(tmp_path: Path) -> None:
+    conn, game, _source = _fixture(tmp_path)
+    output = game / "composites" / "out.webp"
+    metadata = {
+        "animation": {
+            "full_animation_exported": False,
+            "full_static_scene": False,
+            "role": "scene-overlay",
+            "frames": [str(output)],
+            "representative_frame": str(output),
+        },
+        "standalone": {"standalone": True, "role": "scene-overlay"},
+    }
+    conn.execute(
+        "UPDATE definitions SET metadata_json = ? WHERE definition_id = 'def1'",
+        (json.dumps(metadata),),
+    )
+    result = apply_to_game(conn, "run", game)
+    assert result.apply_ready, result.blockers
+    assert result.unchanged == ("u1: scene-group",)
+    assert result.sources == ()
+
+
 def test_multi_file_screen_application_keeps_call_site(tmp_path: Path) -> None:
     conn, game, _source = _fixture(tmp_path, statement="show_screen")
     planned = apply_to_game(conn, "run", game)

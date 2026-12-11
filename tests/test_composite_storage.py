@@ -923,6 +923,45 @@ def test_zero_state_gui_navigation_is_filtered(tmp_path: Path) -> None:
     assert row["status"] == "gui-filtered"
 
 
+def test_native_animated_overlay_is_retained_as_scene_group(tmp_path: Path) -> None:
+    game = tmp_path / "game"
+    (game / "bgs/river").mkdir(parents=True)
+    (game / "bgs/river/river1.png").write_bytes(b"fake")
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["name"] = records[1]["tag"] = "riverFX"
+    records[1]["animation"] = {
+        "full_animation_exported": False,
+        "full_static_scene": False,
+        "role": "scene-overlay",
+        "frames": ["bgs/river/river1.png"],
+        "representative_frame": "bgs/river/river1.png",
+        "repeat": True,
+    }
+    records[1]["standalone"] = {"standalone": True, "role": "scene-overlay"}
+    records[1]["states"] = records[1]["states"][:1]
+    records[2]["name"] = records[2]["tag"] = "riverFX"
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "animation.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run", game_folder=game)
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "direct-file"
+    assert row["strategy"] == "scene-group"
+    assert row["output_path"].endswith("river1.png")
+    assert "provenance only" in row["reason"]["reason"]
+
+    conn.execute(
+        "UPDATE definitions SET metadata_json = json_set(metadata_json, '$.animation.frames', json('[\"missing.png\"]'))"
+    )
+    result = refresh_substitution_matrix(conn, "run", game_folder=game)
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 1
+    assert row["status"] == "blocked-asset"
+
+
 def test_native_screen_without_visual_dependencies_is_nonvisual(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()

@@ -169,8 +169,8 @@ def apply_to_game(
     screen_definitions: set[str] = set()
 
     for record in matrix.records:
-        if record.status in ("non-visual-noop", "gui-filtered", "direct-file", "nested-parent"):
-            unchanged.append(f"{record.usage_id}: {record.status}")
+        if record.status in ("non-visual-noop", "gui-filtered", "direct-file", "nested-parent") or record.strategy == "scene-group":
+            unchanged.append(f"{record.usage_id}: {record.strategy or record.status}")
             continue
         if not record.apply_eligible:
             continue
