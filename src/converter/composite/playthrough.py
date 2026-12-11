@@ -70,6 +70,8 @@ init 999 python hide:
     )
     _MAX_INTERACTIONS = int(os.environ.get("RENPY_EXPORT_MAX_INTERACTIONS", "20000"))
     _TIMEOUT_S = float(os.environ.get("RENPY_EXPORT_TIMEOUT_S", "1500"))
+    _TARGET_LABEL = os.environ.get("RENPY_EXPORT_TARGET_LABEL", "start")
+    _CAPTURE_STORE = os.environ.get("RENPY_EXPORT_CAPTURE_STORE", "0") == "1"
 
     _CE_LIST = builtins.list
     _CE_TUPLE = builtins.tuple
@@ -357,6 +359,20 @@ init 999 python hide:
                 comps.append(c2)
             return
 
+    def _ce_effective_store():
+        """Full public store values at the actual visual commit boundary."""
+        if not _CAPTURE_STORE:
+            return None
+        values = {}
+        for name, value in renpy.store.__dict__.items():
+            if str(name).startswith("_") or callable(value):
+                continue
+            try:
+                values[str(name)] = str(value)
+            except Exception:
+                values[str(name)] = repr(value)
+        return values
+
     def _ce_snapshot_tags():
         tags = renpy.get_showing_tags("master", sort=True)
         if not tags:
@@ -429,6 +445,7 @@ init 999 python hide:
                 "what_excerpt": spk.get("what"),
                 "side_image": _ce_side_image(),
                 "components": comps,
+                "symbolic_overrides": _ce_effective_store(),
             })
 
     # HUD filter for the clickable-screen bypass.
@@ -765,9 +782,10 @@ init 999 python hide:
                         "started": True,
                         "max_interactions": _MAX_INTERACTIONS,
                         "timeout_s": _TIMEOUT_S,
+                        "target_label": _TARGET_LABEL,
                     })
                     renpy.config.skipping = "fast"
-                    renpy.jump_out_of_context("start")
+                    renpy.jump_out_of_context(_TARGET_LABEL)
                 return
 
             renpy.config.skipping = "fast"
@@ -873,6 +891,8 @@ def run_playthrough(
     *,
     max_interactions: int = DEFAULT_MAX_INTERACTIONS,
     timeout: float = DEFAULT_PLAYTHROUGH_TIMEOUT_S,
+    target_label: str | None = None,
+    capture_store: bool = False,
 ) -> PlaythroughResult:
     """Run the Mode 2 playthrough capture in a headless Ren'Py worker."""
     # The playthrough hook is Python 3 too — same floor as the export hook.
@@ -913,6 +933,8 @@ def run_playthrough(
             "RENPY_EXPORT_SHARD": str(shard),
             "RENPY_EXPORT_MAX_INTERACTIONS": str(int(max_interactions)),
             "RENPY_EXPORT_TIMEOUT_S": str(float(timeout)),
+            "RENPY_EXPORT_TARGET_LABEL": target_label or "start",
+            "RENPY_EXPORT_CAPTURE_STORE": "1" if capture_store else "0",
             "PYTHONIOENCODING": "utf-8",
         }
     )

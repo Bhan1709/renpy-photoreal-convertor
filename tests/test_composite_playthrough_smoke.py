@@ -12,6 +12,7 @@ Opt-in because it launches the engine (~1 min): set
 
 from __future__ import annotations
 
+import json
 import os
 
 import pytest
@@ -41,3 +42,31 @@ def test_playthrough_captures_at_least_one_state(
         f"(done={result.done_reason}, errors={result.errors}, "
         f"interactions={result.interactions})"
     )
+
+
+def test_target_label_captures_effective_store(tmp_path) -> None:
+    from converter.composite.config import load_composite_config
+    from converter.composite.playthrough import run_playthrough
+
+    cfg = load_composite_config()
+    result = run_playthrough(
+        cfg,
+        tmp_path / "pt-dnd",
+        max_interactions=200,
+        timeout=90.0,
+        target_label="dndAdventure1",
+        capture_store=True,
+    )
+    assert result.shard_path is not None, f"no shard: {result.done_reason}"
+    records = [
+        json.loads(line)
+        for line in result.shard_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    states = [record for record in records if record.get("type") == "state"]
+    assert states, "targeted playthrough captured no visual states"
+    assert any(
+        (state.get("symbolic_overrides") or {}).get("dndCurrentAdventure")
+        == "dndAdventure1"
+        for state in states
+    ), "effective dndCurrentAdventure was not captured at a visual site"

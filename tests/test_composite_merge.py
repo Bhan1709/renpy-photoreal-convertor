@@ -417,6 +417,23 @@ def test_merge_playthrough_states_creates_dynamic_tag(tmp_path: Path) -> None:
     assert new.states[0].state["coverage"] == "playthrough"
 
 
+def test_playthrough_overrides_are_scoped_to_definition_dimensions(tmp_path: Path) -> None:
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
+    composites, _summaries = plan_composites(shard)
+    ha = next(c for c in composites if c.name == "ha")
+    ha.states[0].state["symbolic_overrides"] = {"hazelArmL": "1"}
+    pt_state = {
+        "type": "state",
+        "tag": "ha",
+        "fingerprint": "abc123def456",
+        "attrs": [],
+        "components": [{"source": "chars/ha/body.png", "kind": "file"}],
+        "symbolic_overrides": {"hazelArmL": "2", "unrelated": "999"},
+    }
+    assert merge_playthrough_states(composites, [pt_state]) == 1
+    assert ha.states[-1].state["symbolic_overrides"] == {"hazelArmL": "2"}
+
+
 def test_plan_states_preserves_worker_state_metadata() -> None:
     """P0.5: coverage / symbolic_overrides / state_tag survive the merge."""
     comps = [{"source": "body.png", "kind": "file", "zorder": 0}]

@@ -831,6 +831,14 @@ def merge_playthrough_states(
             suffix = f"__pt_{fp}_{n}"
             n += 1
         used.add(suffix)
+        relevant_vars = set().union(
+            *(set(s.state.get("symbolic_overrides") or {}) for s in target.states)
+        )
+        playthrough_overrides = {
+            str(k): v
+            for k, v in (pt.get("symbolic_overrides") or {}).items()
+            if str(k) in relevant_vars
+        }
         state_meta = {
             "kind": target.kind,
             "coverage": "playthrough",
@@ -841,7 +849,7 @@ def merge_playthrough_states(
             "line": pt.get("line"),
             "label": pt.get("label"),
             "side_image": pt.get("side_image"),
-            "symbolic_overrides": pt.get("symbolic_overrides") or {},
+            "symbolic_overrides": playthrough_overrides,
         }
         pseudo_definition = {
             "name": target.name,

@@ -539,6 +539,7 @@ class CompositeGenerator:
                     cfg.report_dir / "shards",
                     max_interactions=max_interactions,
                     timeout=playthrough_timeout,
+                    capture_store=True,
                 )
             timings["playthrough_s"] = round(time.monotonic() - pt_t0, 2)
             if pt.ok and pt.shard_path is not None:
