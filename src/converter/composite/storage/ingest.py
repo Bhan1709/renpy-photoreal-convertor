@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -263,20 +264,22 @@ def visual_components(components: list[dict[str, Any]] | None) -> list[dict[str,
     )
     normalized: list[dict[str, Any]] = []
     for component in ordered:
-        normalized.append(
-            {
-                key: component.get(key)
-                if component.get(key) is not None
-                else (
-                    0
-                    if key in ("x", "y")
-                    else False
-                    if key in ("flip_x", "flip_y")
-                    else None
-                )
-                for key in _VISUAL_COMPONENT_KEYS
-            }
-        )
+        row = {
+            key: component.get(key)
+            if component.get(key) is not None
+            else (
+                0
+                if key in ("x", "y")
+                else False
+                if key in ("flip_x", "flip_y")
+                else None
+            )
+            for key in _VISUAL_COMPONENT_KEYS
+        }
+        # Windows resolves ArmL/armL and Gate/gate to the same files. Preserve
+        # case sensitivity on POSIX while using the host's actual path identity.
+        row["source"] = os.path.normcase(str(row["source"] or "").replace("\\", "/"))
+        normalized.append(row)
     # Repeating the exact same visual placement is redundant: drawing the
     # same source with the same transform twice cannot change the result.
     # Collapse it while retaining the first placement's order.

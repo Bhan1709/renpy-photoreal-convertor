@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from pathlib import Path
 
@@ -234,6 +235,19 @@ def test_visual_keys_ignore_zorder_numbers_and_semantic_fields(tmp_path: Path) -
     }
     assert len(visual_keys) == 2
     assert len(set(visual_keys.values())) == 1
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows path identity is case-insensitive")
+def test_visual_keys_use_windows_path_identity() -> None:
+    from converter.composite.storage.ingest import visual_components
+
+    upper = visual_components(
+        [{"source": "chars/penelope/ArmL/ArmL4.png", "kind": "file"}]
+    )
+    lower = visual_components(
+        [{"source": "chars/penelope/armL/armL4.png", "kind": "file"}]
+    )
+    assert upper == lower
 
 
 def test_ingest_is_resumable_without_duplicate_rows(tmp_path: Path) -> None:
@@ -482,6 +496,51 @@ def test_rendered_playthrough_components_normalize_to_game_sources(tmp_path: Pat
         "source": "bgs/bg.png",
         "kind": "file",
     }
+
+
+def test_same_site_execution_witness_aliases_unresolved_state(tmp_path: Path) -> None:
+    from converter.composite.storage.evidence import execution_witness_aliases
+
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = [
+        {
+            "attrs": ["hb1"],
+            "coverage": "runtime-resolved",
+            "renderable": False,
+            "produced_by": [
+                {"file": "game/a.rpyc", "line": 100, "label": "start"}
+            ],
+            "components": [{"source": "a/body.png", "kind": "file"}],
+        },
+        {
+            "attrs": ["hb1"],
+            "coverage": "playthrough",
+            "integrity": "valid",
+            "status": "rendered",
+            "output_path": "out/ha__pt_witness.webp",
+            "file": "game/a.rpyc",
+            "line": 103,
+            "components": [{"source": "a/body.png", "kind": "file"}],
+        },
+    ]
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "witness.ndjson", records)
+    ingest_shard(conn, "run", shard)
+    definition_id = conn.execute(
+        "SELECT definition_id FROM definitions WHERE name = 'ha'"
+    ).fetchone()[0]
+
+    aliases = execution_witness_aliases(conn, definition_id)
+    raw = conn.execute(
+        "SELECT state_id FROM states WHERE coverage = 'runtime-resolved'"
+    ).fetchone()[0]
+    assert aliases[raw] == (
+        "out/ha__pt_witness.webp",
+        conn.execute(
+            "SELECT state_id FROM states WHERE coverage = 'playthrough'"
+        ).fetchone()[0],
+    )
 
 
 def test_valid_empty_state_does_not_veto_playthrough_dispatch() -> None:

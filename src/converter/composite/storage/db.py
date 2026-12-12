@@ -17,6 +17,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from .evidence import execution_witness_aliases
 from .schema import SCHEMA_SQL, SCHEMA_VERSION
 
 
@@ -215,9 +216,9 @@ def finalize_run(conn: sqlite3.Connection, run_id: str, *, require_apply_ready: 
     error_count = conn.execute("SELECT COUNT(*) FROM errors WHERE run_id = ?", (run_id,)).fetchone()[0]
     if error_count:
         blockers.append(f"{error_count} worker error record(s)")
-    unresolved_states = conn.execute(
+    unresolved_rows = conn.execute(
         """
-        SELECT COUNT(*) FROM states s
+        SELECT s.state_id, s.definition_id FROM states s
         JOIN definitions d ON d.definition_id = s.definition_id
         WHERE d.run_id = ? AND s.integrity IN ('unknown', 'unresolved', 'unsupported')
           AND NOT EXISTS (
@@ -230,7 +231,17 @@ def finalize_run(conn: sqlite3.Connection, run_id: str, *, require_apply_ready: 
           )
         """,
         (run_id,),
-    ).fetchone()[0]
+    ).fetchall()
+    witness_aliases: dict[str, dict[str, tuple[str, str]]] = {}
+    unresolved_states = 0
+    for row in unresolved_rows:
+        definition_id = str(row["definition_id"])
+        if definition_id not in witness_aliases:
+            witness_aliases[definition_id] = execution_witness_aliases(
+                conn, definition_id
+            )
+        if str(row["state_id"]) not in witness_aliases[definition_id]:
+            unresolved_states += 1
     if unresolved_states:
         blockers.append(f"{unresolved_states} unresolved/unsupported state(s)")
 

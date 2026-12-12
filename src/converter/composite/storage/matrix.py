@@ -16,6 +16,7 @@ from typing import Any
 from ..gui_filter import is_gui_asset
 from ..renderer import _is_image_file, resolve_component_path
 from .db import canonical_json, transaction
+from .evidence import execution_witness_aliases
 from .manifest import validate_run_integrity
 
 _ACCEPTED_USAGE_STATUSES = frozenset(
@@ -402,6 +403,8 @@ def output_aliases(conn: sqlite3.Connection, definition_id: str) -> dict[str, tu
         target = targets.get(str(row["visual_key"]))
         if target is not None:
             aliases[str(row["state_id"])] = target
+    for state_id, target in execution_witness_aliases(conn, definition_id).items():
+        aliases.setdefault(state_id, target)
     return aliases
 
 
