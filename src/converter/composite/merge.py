@@ -764,6 +764,61 @@ def build_scene_records(
     return out
 
 
+def _infer_playthrough_animations(composites: list[RuntimeComposite]) -> None:
+    """Mark native frame animations exposed by repeated live captures.
+
+    ATL definitions such as butterfly1 and cabins3Squirrel arrive with only a
+    first-frame component. Multiple captures with no attributes or store
+    overrides but different sources prove a temporal frame sequence, not
+    alternative static dispatch conditions. The original displayable remains
+    authoritative; a representative frame is provenance only.
+    """
+    for target in composites:
+        if target.kind not in ("displayable", "playthrough") or target.metadata.get("animation"):
+            continue
+        frame_sequences: set[tuple[str, ...]] = set()
+        for state in target.states:
+            meta = state.state
+            if meta.get("coverage") != "playthrough":
+                continue
+            if meta.get("attrs") or meta.get("symbolic_overrides"):
+                continue
+            sources = tuple(c.source for c in state.components if c.source)
+            if sources:
+                frame_sequences.add(sources)
+        if len(frame_sequences) < 2:
+            continue
+        frames: list[str] = []
+        for state in target.states:
+            if state.state.get("coverage") != "playthrough":
+                continue
+            for component in state.components:
+                if component.source and component.source not in frames:
+                    frames.append(component.source)
+        if len(frames) < 2:
+            continue
+        representative = next(
+            (
+                str(component.get("source"))
+                for component in target.components
+                if component.get("source")
+            ),
+            frames[0],
+        )
+        target.metadata["animation"] = {
+            "frames": frames,
+            "representative_frame": representative,
+            "repeat": True,
+            "role": "scene-overlay",
+            "full_static_scene": False,
+            "full_animation_exported": False,
+        }
+        target.metadata["standalone"] = {
+            "standalone": True,
+            "role": "scene-overlay",
+        }
+
+
 def merge_playthrough_states(
     composites: list[RuntimeComposite],
     state_records: list[dict[str, Any]],
@@ -876,6 +931,7 @@ def merge_playthrough_states(
             target.metadata["renderable"] = True
             target.metadata.pop("all_states_unresolved", None)
         added += 1
+    _infer_playthrough_animations(composites)
     return added
 
 

@@ -250,6 +250,18 @@ def test_visual_keys_use_windows_path_identity() -> None:
     assert upper == lower
 
 
+def test_visual_keys_normalize_repeated_source_separators() -> None:
+    from converter.composite.storage.ingest import visual_components
+
+    doubled = visual_components(
+        [{"source": "bgs/pool/broken//bgPoolMorning.jpg", "kind": "file"}]
+    )
+    single = visual_components(
+        [{"source": "bgs/pool/broken/bgPoolMorning.jpg", "kind": "file"}]
+    )
+    assert doubled == single
+
+
 def test_ingest_is_resumable_without_duplicate_rows(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     shard = _write_shard(tmp_path / "shard.ndjson", _sample_records())
@@ -541,6 +553,31 @@ def test_same_site_execution_witness_aliases_unresolved_state(tmp_path: Path) ->
             "SELECT state_id FROM states WHERE coverage = 'playthrough'"
         ).fetchone()[0],
     )
+
+
+def test_dispatch_allows_distinct_sites_but_not_same_site_conflict() -> None:
+    from converter.composite.storage.matrix import _dispatch_ineligibility
+
+    def state(state_id: str, line: int, visual: str) -> dict:
+        return {
+            "row": {
+                "state_id": state_id,
+                "status": "rendered",
+                "integrity": "valid",
+                "output_path": f"out/{state_id}.webp",
+                "components_json": '[{"source":"body.png","kind":"file"}]',
+                "attrs_json": "[]",
+                "visual_key": visual,
+            },
+            "metadata": {
+                "symbolic_overrides": {"day": "1"},
+                "produced_by": [{"file": "game/a.rpyc", "line": line}],
+            },
+        }
+
+    assert _dispatch_ineligibility([state("left", 10, "v1"), state("right", 20, "v2")]) is None
+    conflict = _dispatch_ineligibility([state("left", 10, "v1"), state("right", 10, "v2")])
+    assert conflict is not None and "duplicates another dispatch condition" in conflict
 
 
 def test_valid_empty_state_does_not_veto_playthrough_dispatch() -> None:

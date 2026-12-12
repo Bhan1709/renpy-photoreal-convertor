@@ -344,14 +344,14 @@ def _ingest_composites_manifest(
             counts["states_seen"] += 1
             state_meta = manifest_state.get("state") or {}
             state_components = record.get("components") or []
-            if (
-                state_meta.get("coverage") == "playthrough"
-                and manifest_state.get("rendered_components")
-            ):
-                state_components = [
-                    _normalized_rendered_component(str(path), game_folder)
-                    for path in manifest_state["rendered_components"]
-                ]
+            if state_meta.get("coverage") == "playthrough":
+                if manifest_state.get("components"):
+                    state_components = list(manifest_state["components"])
+                elif manifest_state.get("rendered_components"):
+                    state_components = [
+                        _normalized_rendered_component(str(path), game_folder)
+                        for path in manifest_state["rendered_components"]
+                    ]
             identity = _state_identity(state_meta)
             matches = [
                 row

@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -278,7 +279,8 @@ def visual_components(components: list[dict[str, Any]] | None) -> list[dict[str,
         }
         # Windows resolves ArmL/armL and Gate/gate to the same files. Preserve
         # case sensitivity on POSIX while using the host's actual path identity.
-        row["source"] = os.path.normcase(str(row["source"] or "").replace("\\", "/"))
+        source = re.sub(r"/+", "/", str(row["source"] or "").replace("\\", "/"))
+        row["source"] = os.path.normcase(source)
         normalized.append(row)
     # Repeating the exact same visual placement is redundant: drawing the
     # same source with the same transform twice cannot change the result.

@@ -444,6 +444,34 @@ def test_merge_playthrough_states_creates_dynamic_tag(tmp_path: Path) -> None:
     assert new.states[0].state["coverage"] == "playthrough"
 
 
+def test_playthrough_frame_sequence_is_native_animation_not_static_dispatch(tmp_path: Path) -> None:
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
+    composites, _summaries = plan_composites(shard)
+    frames = [
+        {
+            "type": "state",
+            "tag": "butterfly1",
+            "fingerprint": "frame1",
+            "attrs": [],
+            "components": [{"source": "bgs/butterfly1.png", "kind": "file"}],
+        },
+        {
+            "type": "state",
+            "tag": "butterfly1",
+            "fingerprint": "frame2",
+            "attrs": [],
+            "components": [{"source": "bgs/butterfly2.png", "kind": "file"}],
+        },
+    ]
+
+    assert merge_playthrough_states(composites, frames) == 2
+    butterfly = next(c for c in composites if c.tag == "butterfly1")
+    animation = butterfly.metadata["animation"]
+    assert animation["frames"] == ["bgs/butterfly1.png", "bgs/butterfly2.png"]
+    assert animation["full_static_scene"] is False
+    assert butterfly.metadata["standalone"]["role"] == "scene-overlay"
+
+
 def test_playthrough_overrides_are_scoped_to_definition_dimensions(tmp_path: Path) -> None:
     shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
     composites, _summaries = plan_composites(shard)

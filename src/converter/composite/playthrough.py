@@ -254,7 +254,7 @@ init 999 python hide:
     def _ce_transform_props(d):
         props = {}
         st = getattr(d, "state", None)
-        sources = [st, getattr(d, "style", None)]
+        sources = [st, d, getattr(d, "style", None)]
 
         def _g(name):
             for src in sources:
@@ -274,8 +274,25 @@ init 999 python hide:
             except Exception:
                 return None
 
-        x = int((_num(_g("xpos")) or 0) + (_num(_g("xoffset")) or 0))
-        y = int((_num(_g("ypos")) or 0) + (_num(_g("yoffset")) or 0))
+        def _compute_raw(value, room):
+            number = _num(value)
+            if number is None:
+                return 0.0
+            absolute = getattr(renpy.display.core, "absolute", None)
+            if absolute is not None and isinstance(value, absolute):
+                return number
+            if isinstance(value, float) and -1.0 <= value <= 1.0:
+                return number * room
+            return number
+
+        x = int(round(
+            _compute_raw(_g("xpos"), 1920)
+            + _compute_raw(_g("xoffset"), 1920)
+        ))
+        y = int(round(
+            _compute_raw(_g("ypos"), 1080)
+            + _compute_raw(_g("yoffset"), 1080)
+        ))
         if x or y:
             props["x"], props["y"] = x, y
         xzoom, yzoom = _num(_g("xzoom")), _num(_g("yzoom"))
@@ -289,7 +306,7 @@ init 999 python hide:
         elif zoom is not None and abs(zoom - 1.0) > 1e-6:
             props["zoom"] = zoom
         zoom_y = _num(_g("yzoom"))
-        if zoom_y is not None and abs(zoom_y) > 1e-6:
+        if zoom_y is not None and abs(zoom_y - 1.0) > 1e-6:
             props["zoom_y"] = abs(zoom_y)
         xanchor = _num(_g("xanchor"))
         yanchor = _num(_g("yanchor"))
@@ -302,12 +319,44 @@ init 999 python hide:
             props["alpha"] = alpha
         return props
 
+    def _ce_walk_render(render, depth, comps):
+        """Flatten actual Render children and their blit offsets."""
+        if render is None or depth > _MAX_DEPTH:
+            return
+        try:
+            children = getattr(render, "children", None) or []
+        except Exception:
+            return
+        for child, x, y in children:
+            sub = []
+            source = getattr(child, "render_of", None)
+            if source is not None:
+                _ce_walk_live(source, depth + 1, sub)
+            else:
+                _ce_walk_render(child, depth + 1, sub)
+            for c in sub:
+                c2 = dict(c)
+                c2["x"] = int(c2.get("x", 0)) + int(x or 0)
+                c2["y"] = int(c2.get("y", 0)) + int(y or 0)
+                comps.append(c2)
+
     def _ce_walk_live(d, depth, comps):
         """Flatten the engine-built displayable tree into component dicts."""
         if d is None or depth > _MAX_DEPTH:
             return
         cls = d.__class__.__name__
         mod = getattr(d.__class__, "__module__", "") or ""
+
+        if cls in ("Transform", "Position"):
+            try:
+                rendered = renpy.display.render.render(d, 1920, 1080, 0.0, 0.0)
+                sub = []
+                _ce_walk_render(rendered, 0, sub)
+                if sub:
+                    comps.extend(sub)
+                    return
+            except Exception:
+                pass
 
         if cls == "ImageReference":
             try:
@@ -390,6 +439,24 @@ init 999 python hide:
                     c2["x"] = int(c2.get("x", 0)) + dx
                     c2["y"] = int(c2.get("y", 0)) + dy
                     comps.append(c2)
+            # Transform is itself a Container. Apply its placement after
+            # flattening children, not only in the single-child branch.
+            for c in comps:
+                c["x"] = int(c.get("x", 0)) + int(props.get("x", 0))
+                c["y"] = int(c.get("y", 0)) + int(props.get("y", 0))
+                if props.get("flip_x"):
+                    c["flip_x"] = True
+                if props.get("flip_y"):
+                    c["flip_y"] = True
+                if "alpha" in props:
+                    c["alpha"] = props["alpha"]
+                if "zoom" in props:
+                    c["zoom"] = props["zoom"]
+                if "zoom_y" in props:
+                    c["zoom_y"] = props["zoom_y"]
+                for _anchor in ("xanchor", "yanchor"):
+                    if _anchor in props and c.get(_anchor) is None:
+                        c[_anchor] = props[_anchor]
             return
 
         if cls == "ImageButton":

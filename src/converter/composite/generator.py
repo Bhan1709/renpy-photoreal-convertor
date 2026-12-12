@@ -1743,6 +1743,8 @@ class CompositeGenerator:
             ),
             "rendered_components": rr.rendered_components or [],
         }
+        if state.state.get("coverage") == "playthrough":
+            entry["components"] = [asdict(component) for component in state.components]
         if rr.skipped_components:
             entry["skipped_components"] = rr.skipped_components
         if rr.duplicate_of:

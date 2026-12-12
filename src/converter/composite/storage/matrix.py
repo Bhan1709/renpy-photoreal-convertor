@@ -444,6 +444,23 @@ def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[s
     return by_definition
 
 
+def _state_site_keys(state: dict[str, Any]) -> set[tuple[str, int]]:
+    metadata = state.get("metadata") or {}
+    sites: set[tuple[str, int]] = set()
+    for provenance in metadata.get("produced_by") or []:
+        if not isinstance(provenance, dict):
+            continue
+        source = provenance.get("file") or provenance.get("source_file")
+        line = provenance.get("line")
+        if source and isinstance(line, int):
+            sites.add((str(source), line))
+    source = metadata.get("file")
+    line = metadata.get("line")
+    if source and isinstance(line, int):
+        sites.add((str(source), line))
+    return sites
+
+
 def _dispatch_ineligibility(
     state_rows: list[dict[str, Any]],
     usage: sqlite3.Row | None = None,
@@ -453,7 +470,9 @@ def _dispatch_ineligibility(
     """Return why the discovered states cannot form an exact dispatch."""
     if not state_rows:
         return "no discovered states"
-    prepared: list[tuple[dict[str, Any], tuple[str, ...], dict[str, Any]]] = []
+    prepared: list[
+        tuple[dict[str, Any], dict[str, Any], tuple[str, ...], dict[str, Any]]
+    ] = []
     for state in state_rows:
         row = state["row"]
         try:
@@ -485,18 +504,18 @@ def _dispatch_ineligibility(
         overrides = state["metadata"].get("symbolic_overrides") or {}
         if not isinstance(overrides, dict):
             return f"state {row['state_id']} has invalid symbolic dimensions"
-        prepared.append((row, attributes, overrides))
+        prepared.append((state, row, attributes, overrides))
 
     if (
         usage is not None
         and usage["layer"] not in (None, "master")
-        and any(attributes for _, attributes, _ in prepared)
+        and any(attributes for _, _, attributes, _ in prepared)
     ):
         return "attribute dispatch on an explicit non-master layer is unsupported"
 
-    if all(not overrides for _, _, overrides in prepared):
+    if all(not overrides for _, _, _, overrides in prepared):
         seen_attributes: dict[tuple[str, ...], str] = {}
-        for row, attributes, _ in prepared:
+        for _, row, attributes, _ in prepared:
             visual_key = str(row["visual_key"])
             if attributes in seen_attributes:
                 if seen_attributes[attributes] != visual_key:
@@ -506,8 +525,8 @@ def _dispatch_ineligibility(
         return None
 
     dimensions: dict[tuple[str, ...], frozenset[str]] = {}
-    seen: dict[tuple[tuple[str, ...], tuple[tuple[str, str], ...]], str] = {}
-    for row, attributes, overrides in prepared:
+    seen: dict[tuple[tuple[str, ...], tuple[tuple[str, str], ...]], tuple[str, dict[str, Any]]] = {}
+    for state, row, attributes, overrides in prepared:
         keys = frozenset(str(key) for key in overrides)
         if partial_dimensions and not keys:
             return f"state {row['state_id']} has no symbolic dispatch dimensions"
@@ -518,10 +537,20 @@ def _dispatch_ineligibility(
         key = (attributes, identity)
         visual_key = str(row["visual_key"])
         if key in seen:
-            if seen[key] != visual_key:
+            previous_visual, previous_state = seen[key]
+            if previous_visual != visual_key:
+                previous_sites = _state_site_keys(previous_state)
+                current_sites = _state_site_keys(state)
+                if previous_sites and current_sites and not (
+                    previous_sites & current_sites
+                ):
+                    # Different source sites may show the same character at
+                    # different placements. Those are distinct scenes, not a
+                    # duplicate condition within one visual outcome.
+                    continue
                 return f"state {row['state_id']} duplicates another dispatch condition"
             continue
-        seen[key] = visual_key
+        seen[key] = (visual_key, state)
     return None
 
 
