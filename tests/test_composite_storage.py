@@ -510,6 +510,41 @@ def test_rendered_playthrough_components_normalize_to_game_sources(tmp_path: Pat
     }
 
 
+def test_cap_frontier_closes_only_with_exhausted_target_witnesses(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    with transaction(conn):
+        conn.execute(
+            "UPDATE runs SET metrics_json = ? WHERE run_id = 'run'",
+            (
+                json.dumps(
+                    {
+                        "coverage": {
+                            "carried_total_cap_exceeded": True,
+                            "carried_cap_targets": [
+                                {"screen": "photoAlbum", "target": "journalPhotoView"}
+                            ],
+                        }
+                    }
+                ),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO frontiers(run_id, checkpoint_id, status, reason, metadata_json) "
+            "VALUES ('run', 'meta:carried_total_cap_exceeded', 'open', 'carried_total_cap_exceeded', '{}')"
+        )
+    assert "1 open/unsupported frontier(s)" in finalize_run(conn, "run").blockers
+
+    shard = _write_shard(
+        tmp_path / "witness.ndjson",
+        [
+            {"type": "meta", "target_label": "journalPhotoView"},
+            {"type": "state", "tag": "photoAlbum", "fingerprint": "abc"},
+        ],
+    )
+    ingest_shard(conn, "run", shard)
+    assert finalize_run(conn, "run").blockers == ()
+
+
 def test_same_site_execution_witness_aliases_unresolved_state(tmp_path: Path) -> None:
     from converter.composite.storage.evidence import execution_witness_aliases
 

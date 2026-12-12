@@ -207,10 +207,42 @@ def finalize_run(conn: sqlite3.Connection, run_id: str, *, require_apply_ready: 
     if checks.foreign_key_violations:
         blockers.append("foreign key violations present")
 
-    open_frontiers = conn.execute(
-        "SELECT COUNT(*) FROM frontiers WHERE run_id = ? AND status != 'exhausted'",
+    frontier_rows = conn.execute(
+        "SELECT checkpoint_id FROM frontiers WHERE run_id = ? AND status != 'exhausted'",
         (run_id,),
-    ).fetchone()[0]
+    ).fetchall()
+    open_frontiers = 0
+    for frontier in frontier_rows:
+        checkpoint_id = str(frontier["checkpoint_id"])
+        if checkpoint_id != "meta:carried_total_cap_exceeded":
+            open_frontiers += 1
+            continue
+        metrics_row = conn.execute(
+            "SELECT metrics_json FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        try:
+            metrics = json.loads((metrics_row or {})["metrics_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            metrics = {}
+        targets = (metrics.get("coverage") or {}).get("carried_cap_targets") or []
+        missing = 0
+        for target in targets:
+            label = target.get("target") if isinstance(target, dict) else None
+            if not label:
+                continue
+            exhausted = conn.execute(
+                """
+                SELECT 1 FROM frontiers
+                WHERE run_id = ? AND checkpoint_id = ? AND status = 'exhausted'
+                """,
+                (run_id, "target:" + str(label)),
+            ).fetchone()
+            if exhausted is None:
+                missing += 1
+        # Without target metadata the old conservative behavior remains: a
+        # bare total-cap flag is still an open frontier.
+        if missing or not targets:
+            open_frontiers += 1
     if open_frontiers:
         blockers.append(f"{open_frontiers} open/unsupported frontier(s)")
     error_count = conn.execute("SELECT COUNT(*) FROM errors WHERE run_id = ?", (run_id,)).fetchone()[0]

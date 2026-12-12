@@ -151,6 +151,16 @@ def _upsert_meta(conn: sqlite3.Connection, run_id: str, meta: dict[str, Any]) ->
     if meta.get("partial"):
         lifecycle = "partial"
     metrics = {k: v for k, v in meta.items() if k not in {"type", "partial"}}
+    if "coverage" not in metrics:
+        existing = conn.execute(
+            "SELECT metrics_json FROM runs WHERE run_id = ?", (run_id,)
+        ).fetchone()
+        try:
+            previous = json.loads((existing or {})["metrics_json"] or "{}")
+        except (TypeError, json.JSONDecodeError):
+            previous = {}
+        if previous.get("coverage"):
+            metrics["coverage"] = previous["coverage"]
     conn.execute(
         """
         UPDATE runs
@@ -671,6 +681,8 @@ def _process_record(
             source_root=source_root,
         )
         counts["usage"] = counts["usage"] + 1
+    elif record_type == "state":
+        counts["witness_states"] = counts.get("witness_states", 0) + 1
     elif record_type == "character":
         _upsert_character(conn, run_id, record)
         counts["characters"] += 1
@@ -733,6 +745,7 @@ def ingest_shard(
     offset = int(source["byte_offset"])
     records_read = int(source["records_read"])
     batch: list[dict[str, Any]] = []
+    target_label: str | None = None
     complete = False
     with shard_path.open("rb") as fh:
         fh.seek(offset)
@@ -749,6 +762,8 @@ def ingest_shard(
             if len(batch) >= batch_size:
                 with transaction(conn):
                     for record in batch:
+                        if record.get("type") == "meta" and record.get("target_label"):
+                            target_label = str(record["target_label"])
                         _process_record(
                             conn,
                             run_id=run_id,
@@ -770,6 +785,8 @@ def ingest_shard(
     if batch:
         with transaction(conn):
             for record in batch:
+                if record.get("type") == "meta" and record.get("target_label"):
+                    target_label = str(record["target_label"])
                 _process_record(
                     conn,
                     run_id=run_id,
@@ -788,6 +805,31 @@ def ingest_shard(
         records_read += len(batch)
     if complete:
         with transaction(conn):
+            if target_label:
+                status = (
+                    "exhausted" if counts.get("witness_states", 0) else "open"
+                )
+                conn.execute(
+                    """
+                    INSERT INTO frontiers(run_id, checkpoint_id, status, reason, metadata_json)
+                    VALUES (?, ?, ?, 'target-witness', ?)
+                    ON CONFLICT(run_id, checkpoint_id) DO UPDATE SET
+                        status = excluded.status,
+                        metadata_json = excluded.metadata_json
+                    """,
+                    (
+                        run_id,
+                        "target:" + target_label,
+                        status,
+                        canonical_json(
+                            {
+                                "target_label": target_label,
+                                "states": counts.get("witness_states", 0),
+                                "source": str(shard_path),
+                            }
+                        ),
+                    ),
+                )
             conn.execute(
                 "UPDATE ingest_sources SET complete = 1 WHERE run_id = ? AND path = ?",
                 (run_id, str(shard_path)),

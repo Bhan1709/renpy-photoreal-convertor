@@ -5142,6 +5142,15 @@ init 999 python hide:
                         _CE_CARRIED_TOTAL_CAP
                     ):
                         _ce_walk_stats["carried_total_cap_exceeded"] = True
+                        _cap_targets = _ce_walk_stats.setdefault(
+                            "carried_cap_targets", []
+                        )
+                        _cap_target = {"screen": _snm, "target": _tgt}
+                        if (
+                            _cap_target not in _cap_targets
+                            and len(_cap_targets) < 20
+                        ):
+                            _cap_targets.append(_cap_target)
                         return _enq
                     _used += 1
                     if _used > _CE_CARRIED_SITE_CAP:
@@ -6481,6 +6490,9 @@ init 999 python hide:
             ),
             "carried_site_cap_hits": int(
                 _ce_walk_stats.get("carried_site_cap_hits", 0) or 0
+            ),
+            "carried_cap_targets": list(
+                _ce_walk_stats.get("carried_cap_targets") or []
             ),
             "state_budget_combos_truncated": int(
                 _ce_walk_stats.get("combos_truncated", 0) or 0
