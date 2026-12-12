@@ -398,6 +398,33 @@ def test_merge_playthrough_states_adds_and_dedups(tmp_path: Path) -> None:
     assert st.components[1].flip_x is True
 
 
+def test_merge_playthrough_states_revives_unresolved_composite(tmp_path: Path) -> None:
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
+    composites, _summaries = plan_composites(shard)
+    ha = next(c for c in composites if c.name == "ha")
+    ha.metadata["renderable"] = False
+    ha.metadata["all_states_unresolved"] = True
+
+    added = merge_playthrough_states(
+        composites,
+        [
+            {
+                "type": "state",
+                "tag": "ha",
+                "fingerprint": "abc123def456",
+                "attrs": ["he5"],
+                "components": [
+                    {"source": "chars/ha/body.png", "kind": "file"}
+                ],
+            }
+        ],
+    )
+
+    assert added == 1
+    assert ha.metadata["renderable"] is True
+    assert "all_states_unresolved" not in ha.metadata
+
+
 def test_merge_playthrough_states_creates_dynamic_tag(tmp_path: Path) -> None:
     shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
     composites, _summaries = plan_composites(shard)

@@ -101,6 +101,7 @@ init 999 python hide:
         "states": 0,
         "cooldown": 0,
         "target_store_applied": False,
+        "screen_instances": {},
         "speaker": {"who": None, "file": None, "line": 0, "what": ""},
     }
 
@@ -391,6 +392,14 @@ init 999 python hide:
                     comps.append(c2)
             return
 
+        if cls == "ImageButton":
+            try:
+                image_child = d.get_child()
+                if image_child is not None:
+                    _ce_walk_live(image_child, depth + 1, comps)
+            except Exception:
+                pass
+
         child = getattr(d, "child", None)
         if child is not None:
             sub = []
@@ -432,6 +441,7 @@ init 999 python hide:
     def _ce_snapshot_tags():
         tags = renpy.get_showing_tags("master", sort=True)
         if not tags:
+            _ce_snapshot_screens()
             return
         sc = renpy.game.context().scene_lists
         zmap = {}
@@ -503,6 +513,105 @@ init 999 python hide:
                 "components": comps,
                 "symbolic_overrides": _ce_effective_store(),
             })
+        _ce_snapshot_screens()
+
+    def _ce_snapshot_screens():
+        """Capture resolved story screens, not just master-layer tags.
+
+        Screens such as dndInteractionUI and miningMinigame have no master tag,
+        so a playthrough otherwise walks past the only evidence that can
+        ground their screen composites. Standard Ren'Py GUI remains excluded.
+        """
+        try:
+            shown = renpy.get_showing_tags("screens", sort=True) or ()
+        except Exception:
+            shown = ()
+        candidates = list(_st["screen_instances"].items())
+        for name in shown:
+            try:
+                screen = renpy.get_screen(name)
+                if screen is not None:
+                    candidates.append((str(name), screen))
+            except Exception:
+                pass
+        try:
+            current = renpy.current_screen()
+        except Exception:
+            current = None
+        if current is not None:
+            name = getattr(current, "screen_name", "")
+            if isinstance(name, (_CE_LIST, _CE_TUPLE)):
+                name = name[0] if name else ""
+            name = str(name or "")
+            if name and not any(existing == name for existing, _ in candidates):
+                candidates.append((name, current))
+        for name, screen in candidates:
+            if _ce_is_gui_screen(name):
+                continue
+            if _st["tag_counts"].get(name, 0) > 24:
+                continue
+            try:
+                root = getattr(screen, "child", None) or screen
+                comps = []
+                _ce_walk_live(root, 0, comps)
+            except Exception:
+                continue
+            if not comps:
+                continue
+            key = tuple(
+                (
+                    c.get("source"),
+                    c.get("x"),
+                    c.get("y"),
+                    c.get("flip_x"),
+                    c.get("alpha"),
+                    c.get("zoom"),
+                    c.get("crop"),
+                )
+                for c in comps
+            )
+            fp = hashlib.sha1(repr(key).encode("utf-8")).hexdigest()[:12]
+            if _st["last_fp"].get(name) == fp:
+                continue
+            _st["last_fp"][name] = fp
+            _st["tag_counts"][name] = _st["tag_counts"].get(name, 0) + 1
+            if _st["tag_counts"][name] <= 8:
+                _st["last_new_fp_at"] = _st["n"]
+                _st["stall_ticks"] = 0
+                _st["tries"] = {}
+            spk = _st["speaker"]
+            _ce_emit({
+                "type": "state",
+                "tag": str(name),
+                "fingerprint": fp,
+                "attrs": [],
+                "speaker": spk.get("who"),
+                "file": spk.get("file"),
+                "line": spk.get("line"),
+                "what_excerpt": spk.get("what"),
+                "side_image": _ce_side_image(),
+                "components": comps,
+                "symbolic_overrides": _ce_effective_store(),
+            })
+
+    # Transient call-screen instances may be absent from both showing-tag
+    # enumeration and current_screen(). Their update boundary is authoritative.
+    _orig_screen_update = renpy.display.screen.ScreenDisplayable.update
+
+    def _ce_screen_update(self, *args, **kwargs):
+        result = _orig_screen_update(self, *args, **kwargs)
+        try:
+            name = getattr(self, "screen_name", "")
+            if isinstance(name, (_CE_LIST, _CE_TUPLE)):
+                name = name[0] if name else ""
+            if name and not _ce_is_gui_screen(str(name)):
+                _st["screen_instances"][str(name)] = self
+                _ce_snapshot_screens()
+        except Exception:
+            pass
+        return result
+
+    renpy.display.screen.ScreenDisplayable.update = _ce_screen_update
 
     # HUD filter for the clickable-screen bypass.
     _ce_hud_actions = []

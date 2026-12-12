@@ -197,6 +197,15 @@ def test_visual_keys_ignore_zorder_numbers_and_semantic_fields(tmp_path: Path) -
                     "group": "Head",
                     "attribute": "hb1",
                 },
+                {
+                    "source": "a/head1.png",
+                    "kind": "file",
+                    "x": 0,
+                    "y": 0,
+                    "zorder": 2,
+                    "group": "Head",
+                    "attribute": "hb1",
+                },
             ],
             "produced_by": [{"file": "game/a.rpyc", "line": 10, "label": "start"}],
         },
@@ -473,6 +482,39 @@ def test_rendered_playthrough_components_normalize_to_game_sources(tmp_path: Pat
         "source": "bgs/bg.png",
         "kind": "file",
     }
+
+
+def test_valid_empty_state_does_not_veto_playthrough_dispatch() -> None:
+    from converter.composite.storage.matrix import _dispatch_ineligibility
+
+    rows = [
+        {
+            "row": {
+                "state_id": "empty",
+                "status": "skipped",
+                "integrity": "valid",
+                "output_path": None,
+                "components_json": "[]",
+                "attrs_json": "[]",
+                "visual_key": "empty",
+            },
+            "metadata": {"symbolic_overrides": {}},
+        },
+        {
+            "row": {
+                "state_id": "witness",
+                "status": "rendered",
+                "integrity": "valid",
+                "output_path": "out/screen.webp",
+                "components_json": '[{"source":"gui/icon.png","kind":"file"}]',
+                "attrs_json": "[]",
+                "visual_key": "visual",
+            },
+            "metadata": {"symbolic_overrides": {}},
+        },
+    ]
+
+    assert _dispatch_ineligibility(rows) is None
 
 
 def test_manifest_ingests_host_planned_state_when_candidates_exist(tmp_path: Path) -> None:

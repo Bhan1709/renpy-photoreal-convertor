@@ -277,7 +277,15 @@ def visual_components(components: list[dict[str, Any]] | None) -> list[dict[str,
                 for key in _VISUAL_COMPONENT_KEYS
             }
         )
-    return normalized
+    # Repeating the exact same visual placement is redundant: drawing the
+    # same source with the same transform twice cannot change the result.
+    # Collapse it while retaining the first placement's order.
+    return [
+        json.loads(row)
+        for row in dict.fromkeys(
+            json.dumps(component, sort_keys=True) for component in normalized
+        )
+    ]
 
 
 def _upsert_state(

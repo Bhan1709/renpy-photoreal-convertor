@@ -453,6 +453,19 @@ def _dispatch_ineligibility(
     prepared: list[tuple[dict[str, Any], tuple[str, ...], dict[str, Any]]] = []
     for state in state_rows:
         row = state["row"]
+        try:
+            components = json.loads(row["components_json"] or "[]")
+        except json.JSONDecodeError:
+            components = None
+        if (
+            components == []
+            and row["integrity"] in ("valid", "game-missing")
+            and not row["output_path"]
+        ):
+            # GUI stripping can leave a valid zero-state alongside a real
+            # playthrough-rendered state. It is a nonvisual no-op, not a
+            # missing output that should veto the whole definition dispatch.
+            continue
         if (
             row["status"] not in ("rendered", "cached")
             or row["integrity"] not in ("valid", "game-missing")

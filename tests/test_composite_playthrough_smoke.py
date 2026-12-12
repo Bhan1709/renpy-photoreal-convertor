@@ -113,6 +113,17 @@ def test_hook_applies_declared_store_overrides_only_for_target() -> None:
     assert "_st[\"target_store_applied\"]" in body
 
 
+def test_hook_captures_transient_screens_and_imagebuttons() -> None:
+    from converter.composite.playthrough import PLAYTHROUGH_HOOK_RPY
+
+    body = PLAYTHROUGH_HOOK_RPY.replace("@@GUI_SCREEN_NAMES@@", "()")
+    assert "_ce_snapshot_screens" in body
+    assert "_orig_screen_update = renpy.display.screen.ScreenDisplayable.update" in body
+    assert "def _ce_screen_update(self, *args, **kwargs):" in body
+    assert 'if cls == "ImageButton":' in body
+    assert "image_child = d.get_child()" in body
+
+
 def test_cli_parses_target_assignments() -> None:
     from converter.composite.__main__ import _parse_target_assignments
 

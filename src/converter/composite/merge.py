@@ -869,6 +869,12 @@ def merge_playthrough_states(
         target.states.append(
             RuntimeState(suffix=suffix, components=comps, state=state_meta)
         )
+        if is_render_eligible(state_meta):
+            # A raw definition with only unresolved states was initially marked
+            # non-renderable. A real execution witness supplies the missing
+            # visual evidence and must revive the composite for rendering.
+            target.metadata["renderable"] = True
+            target.metadata.pop("all_states_unresolved", None)
         added += 1
     return added
 
