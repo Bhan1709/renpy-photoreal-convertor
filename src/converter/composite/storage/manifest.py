@@ -10,6 +10,7 @@ from typing import Any
 
 from ..integrity import validate_state
 from .db import canonical_json, stable_hash, transaction
+from .ingest import visual_components
 
 _RENDERED_STATUSES = frozenset({"rendered", "cached"})
 _SUPPRESSED_STATUSES = frozenset(
@@ -91,6 +92,21 @@ def _update_definition_metadata(
     return metadata, json.loads(row["raw_json"])
 
 
+def _normalized_rendered_component(path: str, game_folder: Path | None) -> dict[str, Any]:
+    """Convert a rendered absolute path back to the game-relative source."""
+    if not game_folder:
+        return {"source": path, "kind": "file"}
+    rendered = Path(path)
+    try:
+        relative = rendered.resolve().relative_to(game_folder.resolve())
+    except (OSError, ValueError):
+        relative = rendered
+    parts = list(relative.parts)
+    if parts and parts[0] == "archive":
+        parts = parts[1:]
+    return {"source": "/".join(parts), "kind": "file"}
+
+
 def _insert_manifest_state(
     conn: sqlite3.Connection,
     *,
@@ -129,7 +145,7 @@ def _insert_manifest_state(
             state_id,
             definition_id,
             state_key,
-            stable_hash(components),
+            stable_hash(visual_components(components)),
             canonical_json(state_meta.get("attrs") or []),
             components_json,
             str(state_meta.get("coverage") or "registry-default"),
@@ -269,6 +285,8 @@ def _ingest_composites_manifest(
     conn: sqlite3.Connection,
     run_id: str,
     path: Path,
+    *,
+    game_folder: Path | None = None,
 ) -> ManifestIngestStats:
     """Merge a schema-2 composites.json into an already ingested run."""
     payload = json.loads(path.read_text(encoding="utf-8"))
@@ -325,6 +343,15 @@ def _ingest_composites_manifest(
         for manifest_state in record.get("states") or []:
             counts["states_seen"] += 1
             state_meta = manifest_state.get("state") or {}
+            state_components = record.get("components") or []
+            if (
+                state_meta.get("coverage") == "playthrough"
+                and manifest_state.get("rendered_components")
+            ):
+                state_components = [
+                    _normalized_rendered_component(str(path), game_folder)
+                    for path in manifest_state["rendered_components"]
+                ]
             identity = _state_identity(state_meta)
             matches = [
                 row
@@ -332,12 +359,41 @@ def _ingest_composites_manifest(
                 if candidate_identity == identity
             ]
             if len(matches) != 1:
-                if not _candidates(definition_ids) and len(definition_ids) == 1:
+                if (
+                    not matches
+                    and len(definition_ids) == 1
+                    and (
+                        not _candidates(definition_ids)
+                        or state_meta.get("coverage") == "playthrough"
+                    )
+                ):
+                    if state_meta.get("coverage") == "playthrough":
+                        visual_key = stable_hash(
+                            visual_components(state_components)
+                        )
+                        output_path = manifest_state.get("output_path")
+                        visual_twin = conn.execute(
+                            """
+                            SELECT 1 FROM states
+                            WHERE definition_id = ?
+                              AND (visual_key = ? OR output_path = ?)
+                              AND integrity IN ('valid', 'game-missing')
+                              AND status IN ('rendered', 'cached')
+                              AND output_path IS NOT NULL
+                            """,
+                            (definition_ids[0], visual_key, output_path),
+                        ).fetchone()
+                        if visual_twin is not None:
+                            # A rendered raw state already draws this exact
+                            # content. Re-adding the playthrough output would
+                            # duplicate the dispatch condition without adding
+                            # evidence; finalization can use the existing twin.
+                            continue
                     state_id = _insert_manifest_state(
                         conn,
                         definition_id=definition_ids[0],
                         manifest_state=manifest_state,
-                        components=record.get("components") or [],
+                        components=state_components,
                     )
                     counts["states_created"] += 1
                     created = conn.execute(
@@ -382,10 +438,12 @@ def ingest_composites_manifest(
     conn: sqlite3.Connection,
     run_id: str,
     path: Path,
+    *,
+    game_folder: Path | None = None,
 ) -> ManifestIngestStats:
     """Atomically merge a schema-2 composites manifest into an existing run."""
     with transaction(conn):
-        return _ingest_composites_manifest(conn, run_id, path)
+        return _ingest_composites_manifest(conn, run_id, path, game_folder=game_folder)
 
 
 def validate_run_integrity(conn: sqlite3.Connection, run_id: str) -> int:

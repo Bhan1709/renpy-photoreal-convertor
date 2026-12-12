@@ -87,8 +87,45 @@ def test_playthrough_targets_runs_each_label_with_full_store(tmp_path, monkeypat
         "converter.composite.playthrough.run_playthrough",
         fake_run,
     )
-    results = run_playthrough_targets(cfg, tmp_path, ("first", "second"))
+    results = run_playthrough_targets(
+        cfg,
+        tmp_path,
+        ("first", "second"),
+        target_stores={"second": {"reformPoints": 150}},
+    )
     assert len(results) == 2
     assert [call[1]["target_label"] for call in calls] == ["first", "second"]
     assert all(call[1]["capture_store"] for call in calls)
     assert calls[0][0] != calls[1][0]
+    assert calls[0][1]["store_overrides"] == {}
+    assert calls[1][1]["store_overrides"] == {"reformPoints": 150}
+
+
+def test_hook_applies_declared_store_overrides_only_for_target() -> None:
+    from converter.composite.playthrough import PLAYTHROUGH_HOOK_RPY
+
+    body = PLAYTHROUGH_HOOK_RPY.replace("@@GUI_SCREEN_NAMES@@", "()")
+    assert "RENPY_EXPORT_STORE_OVERRIDES" in body
+    assert 'renpy.store.__dict__[str(_name)] = _value' in body
+    assert '"store_overrides": _STORE_OVERRIDES' in body
+    assert "_ce_label_execute" in body
+    assert 'renpy.ast.Label.execute = _ce_label_execute' in body
+    assert "_st[\"target_store_applied\"]" in body
+
+
+def test_cli_parses_target_assignments() -> None:
+    from converter.composite.__main__ import _parse_target_assignments
+
+    parsed = _parse_target_assignments(
+        ["q21Skip1:reformPoints=150", "q21Skip1:buyEquipment=true"]
+    )
+    assert parsed == {
+        "q21Skip1": {"reformPoints": 150, "buyEquipment": True}
+    }
+    for bad in ("noLabel", "q21Skip1:", "q21Skip1:name=", "q21Skip1:name=not-json"):
+        try:
+            _parse_target_assignments([bad])
+        except ValueError:
+            pass
+        else:  # pragma: no cover - failure detail
+            pytest.fail(f"invalid assignment accepted: {bad}")

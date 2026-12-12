@@ -17,6 +17,7 @@ import os
 import subprocess
 import tempfile
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -72,6 +73,7 @@ init 999 python hide:
     _TIMEOUT_S = float(os.environ.get("RENPY_EXPORT_TIMEOUT_S", "1500"))
     _TARGET_LABEL = os.environ.get("RENPY_EXPORT_TARGET_LABEL", "start")
     _CAPTURE_STORE = os.environ.get("RENPY_EXPORT_CAPTURE_STORE", "0") == "1"
+    _STORE_OVERRIDES = json.loads(os.environ.get("RENPY_EXPORT_STORE_OVERRIDES", "{}"))
 
     _CE_LIST = builtins.list
     _CE_TUPLE = builtins.tuple
@@ -98,6 +100,7 @@ init 999 python hide:
         "errors": 0,
         "states": 0,
         "cooldown": 0,
+        "target_store_applied": False,
         "speaker": {"who": None, "file": None, "line": 0, "what": ""},
     }
 
@@ -111,6 +114,36 @@ init 999 python hide:
                     renpy.store.__dict__[_vn] = renpy.python.py_eval_bytecode(_bc)
             except Exception:
                 pass
+
+    # A targeted witness may declare the preconditions needed to enter its
+    # branch. These are execution inputs for this label only, not defaults or
+    # values inferred for other states; shard metadata preserves them. They are
+    # re-applied at the target label itself because entering a label can reset
+    # the store to game defaults.
+    def _ce_apply_store_overrides():
+        for _name, _value in _STORE_OVERRIDES.items():
+            renpy.store.__dict__[str(_name)] = _value
+
+    _ce_apply_store_overrides()
+
+    if _STORE_OVERRIDES:
+        def _ce_label_name(node):
+            name = getattr(node, "name", None)
+            if isinstance(name, (builtins.list, builtins.tuple)):
+                return "/".join(str(part) for part in name)
+            return str(name)
+
+        _orig_label_execute = renpy.ast.Label.execute
+
+        def _ce_label_execute(self):
+            if not _st["target_store_applied"] and (
+                _ce_label_name(self) == _TARGET_LABEL
+            ):
+                _ce_apply_store_overrides()
+                _st["target_store_applied"] = True
+            return _orig_label_execute(self)
+
+        renpy.ast.Label.execute = _ce_label_execute
 
     try:
         renpy.store._preferences.skip_unseen = True
@@ -166,6 +199,15 @@ init 999 python hide:
             }
         except Exception:
             pass
+        # Fast skipping can advance past short-lived Show statements between
+        # periodic callbacks. A Say commit is the synchronization point where
+        # the current displayable tree and effective store belong together.
+        try:
+            _ce_snapshot_tags()
+        except Exception:
+            _st["errors"] += 1
+            if _st["errors"] <= 5:
+                _ce_emit({"type": "error", "error": traceback.format_exc()[-600:]})
         return _orig_say(self)
     renpy.ast.Say.execute = _ce_say_execute
 
@@ -245,6 +287,15 @@ init 999 python hide:
             props["zoom"] = abs(xzoom)
         elif zoom is not None and abs(zoom - 1.0) > 1e-6:
             props["zoom"] = zoom
+        zoom_y = _num(_g("yzoom"))
+        if zoom_y is not None and abs(zoom_y) > 1e-6:
+            props["zoom_y"] = abs(zoom_y)
+        xanchor = _num(_g("xanchor"))
+        yanchor = _num(_g("yanchor"))
+        if xanchor is not None:
+            props["xanchor"] = xanchor
+        if yanchor is not None:
+            props["yanchor"] = yanchor
         alpha = _num(_g("alpha"))
         if alpha is not None and alpha < 1.0:
             props["alpha"] = alpha
@@ -356,6 +407,11 @@ init 999 python hide:
                     c2["alpha"] = props["alpha"]
                 if "zoom" in props:
                     c2["zoom"] = props["zoom"]
+                if "zoom_y" in props:
+                    c2["zoom_y"] = props["zoom_y"]
+                for _anchor in ("xanchor", "yanchor"):
+                    if _anchor in props:
+                        c2[_anchor] = props[_anchor]
                 comps.append(c2)
             return
 
@@ -783,6 +839,7 @@ init 999 python hide:
                         "max_interactions": _MAX_INTERACTIONS,
                         "timeout_s": _TIMEOUT_S,
                         "target_label": _TARGET_LABEL,
+                        "store_overrides": _STORE_OVERRIDES,
                     })
                     renpy.config.skipping = "fast"
                     renpy.jump_out_of_context(_TARGET_LABEL)
@@ -893,6 +950,7 @@ def run_playthrough(
     timeout: float = DEFAULT_PLAYTHROUGH_TIMEOUT_S,
     target_label: str | None = None,
     capture_store: bool = False,
+    store_overrides: Mapping[str, Any] | None = None,
 ) -> PlaythroughResult:
     """Run the Mode 2 playthrough capture in a headless Ren'Py worker."""
     # The playthrough hook is Python 3 too — same floor as the export hook.
@@ -935,6 +993,9 @@ def run_playthrough(
             "RENPY_EXPORT_TIMEOUT_S": str(float(timeout)),
             "RENPY_EXPORT_TARGET_LABEL": target_label or "start",
             "RENPY_EXPORT_CAPTURE_STORE": "1" if capture_store else "0",
+            "RENPY_EXPORT_STORE_OVERRIDES": json.dumps(
+                dict(store_overrides or {}), sort_keys=True
+            ),
             "PYTHONIOENCODING": "utf-8",
         }
     )
@@ -1010,8 +1071,10 @@ def run_playthrough_targets(
     *,
     max_interactions: int = DEFAULT_MAX_INTERACTIONS,
     timeout: float = DEFAULT_PLAYTHROUGH_TIMEOUT_S,
+    target_stores: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[PlaythroughResult]:
     """Capture independent, full-store witnesses for a sequence of labels."""
+    stores = target_stores or {}
     results: list[PlaythroughResult] = []
     for index, label in enumerate(labels, start=1):
         safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in label)
@@ -1023,6 +1086,7 @@ def run_playthrough_targets(
                 timeout=timeout,
                 target_label=label,
                 capture_store=True,
+                store_overrides=dict(stores.get(label) or {}),
             )
         )
     return results

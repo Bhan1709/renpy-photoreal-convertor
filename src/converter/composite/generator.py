@@ -340,6 +340,8 @@ class CompositeGenerator:
         allow_static_fallback: bool = False,
         gui_filter: str = "off",
         playthrough_targets: tuple[str, ...] | None = None,
+        playthrough_target_stores: Mapping[str, Mapping[str, Any]] | None = None,
+        playthrough_shards: tuple[Path, ...] | None = None,
     ) -> dict[str, Any]:
         """Generate composites.
 
@@ -401,6 +403,8 @@ class CompositeGenerator:
                 bench=bench,
                 gui_filter=gui_filter,
                 playthrough_targets=playthrough_targets,
+                playthrough_target_stores=playthrough_target_stores,
+                playthrough_shards=playthrough_shards,
             )
             if summary.get("engine") == "runtime":
                 return summary
@@ -455,6 +459,8 @@ class CompositeGenerator:
         bench: int = 0,
         gui_filter: str = "off",
         playthrough_targets: tuple[str, ...] | None = None,
+        playthrough_target_stores: Mapping[str, Mapping[str, Any]] | None = None,
+        playthrough_shards: tuple[Path, ...] | None = None,
     ) -> dict[str, Any]:
         cfg = self.config
         fmt = output_format.lower().lstrip(".")
@@ -534,6 +540,33 @@ class CompositeGenerator:
 
         playthrough_info: dict[str, Any] = {"enabled": bool(playthrough)}
         _pt_strict_failed = False
+        replayed = 0
+        replay_states_total = 0
+        replay_errors = 0
+        replayed_shards: list[str] = []
+        for replay_path in playthrough_shards or ():
+            replay_states, _replay_meta, replay_errors_list = read_playthrough_shard(
+                replay_path
+            )
+            replayed += merge_playthrough_states(composites, replay_states)
+            replay_states_total += len(replay_states)
+            replay_errors += len(replay_errors_list)
+            replayed_shards.append(str(replay_path))
+        if playthrough_shards:
+            playthrough_info.update(
+                {
+                    "replayed": True,
+                    "shards": replayed_shards,
+                    "added": playthrough_info.get("added", 0) + replayed,
+                    "errors": playthrough_info.get("errors", 0) + replay_errors,
+                    "states": playthrough_info.get("states", 0) + replay_states_total,
+                }
+            )
+            kv("Replayed playthrough states", str(replayed))
+            if replay_errors:
+                warning(
+                    f"Replayed playthrough shards contained {replay_errors} capture errors."
+                )
         if playthrough:
             pt_t0 = time.monotonic()
             with loading("Running playthrough capture (headless, fast-skip)"):
@@ -543,12 +576,18 @@ class CompositeGenerator:
                     playthrough_targets or ("start",),
                     max_interactions=max_interactions,
                     timeout=playthrough_timeout,
+                    target_stores=playthrough_target_stores,
                 )
             timings["playthrough_s"] = round(time.monotonic() - pt_t0, 2)
-            added = 0
+            added = replayed
             target_infos: list[dict[str, Any]] = []
-            for pt in target_results:
+            labels = tuple(playthrough_targets or ("start",))
+            for pt, label in zip(target_results, labels, strict=False):
                 target_info: dict[str, Any] = {
+                    "label": label,
+                    "store_overrides": dict(
+                        (playthrough_target_stores or {}).get(label) or {}
+                    ),
                     "ok": pt.ok,
                     "done_reason": pt.done_reason,
                     "timed_out": pt.timed_out,

@@ -228,6 +228,58 @@ def _upsert_definition(
     return definition_id, key
 
 
+_VISUAL_COMPONENT_KEYS = (
+    "source",
+    "kind",
+    "x",
+    "y",
+    "flip_x",
+    "flip_y",
+    "alpha",
+    "zoom",
+    "zoom_y",
+    "crop",
+    "xanchor",
+    "yanchor",
+)
+
+
+def visual_components(components: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
+    """Normalize components to the engine's rendered-content identity.
+
+    The field set mirrors the runtime hook's visual fingerprint: stacking order
+    is normalized by numeric zorder, then the numeric value is omitted. This
+    lets live playthrough captures (which expose tree order, not the AST's
+    zorder integer) match static layer stacks. Semantic fields such as
+    ``group`` and ``attribute`` are excluded too.
+    """
+    def _zorder(component: dict[str, Any]) -> float:
+        value = component.get("zorder")
+        return value if isinstance(value, (int, float)) else 0
+
+    ordered = sorted(
+        (component for component in components or [] if isinstance(component, dict)),
+        key=_zorder,
+    )
+    normalized: list[dict[str, Any]] = []
+    for component in ordered:
+        normalized.append(
+            {
+                key: component.get(key)
+                if component.get(key) is not None
+                else (
+                    0
+                    if key in ("x", "y")
+                    else False
+                    if key in ("flip_x", "flip_y")
+                    else None
+                )
+                for key in _VISUAL_COMPONENT_KEYS
+            }
+        )
+    return normalized
+
+
 def _upsert_state(
     conn: sqlite3.Connection,
     *,
@@ -261,7 +313,7 @@ def _upsert_state(
             definition_id,
             state_key,
             state.get("execution_key"),
-            stable_hash(state.get("components") or []),
+            stable_hash(visual_components(state.get("components"))),
             canonical_json(state.get("attrs") or []),
             canonical_json(state.get("components") or []),
             str(state.get("coverage") or "unknown"),

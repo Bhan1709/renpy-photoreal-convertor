@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
+from typing import Any
 
 import typer
 
@@ -52,6 +54,23 @@ def main(
         [],
         "--target-label",
         help="Optional label to witness; repeat for independent full-store captures.",
+    ),
+    target_assignments: list[str] = typer.Option(  # noqa: B008
+        [],
+        "--target-set",
+        help=(
+            "Per-target store precondition, LABEL:NAME=JSON_VALUE; repeat as "
+            "needed. Applied after game defaults, before the target label, and "
+            "recorded in the witness shard. Example: q21Skip1:reformPoints=150"
+        ),
+    ),
+    playthrough_shards: list[Path] = typer.Option(  # noqa: B008
+        [],
+        "--playthrough-shard",
+        help=(
+            "Merge an existing playthrough NDJSON witness into the composites; "
+            "repeat as needed. Useful to resume rendering without recapture."
+        ),
     ),
     quality: int = typer.Option(
         75,
@@ -110,6 +129,7 @@ def main(
             error("--gui-filter must be one of: " + ", ".join(GUI_FILTER_MODES))
             raise typer.Exit(code=2)
         gen = CompositeGenerator.from_config(config)
+        target_stores = _parse_target_assignments(target_assignments)
         if mode == "introspect":
             _run_introspection(
                 gen, enumerate_unobserved=enumerate_unobserved, timeout=introspect_timeout
@@ -130,6 +150,8 @@ def main(
             max_interactions=max_interactions,
             playthrough_timeout=playtime,
             playthrough_targets=tuple(target_labels or ()) or None,
+            playthrough_target_stores=target_stores,
+            playthrough_shards=tuple(playthrough_shards or ()),
             quality=quality,
             effort=effort,
             enumerate_unobserved=enumerate_unobserved,
@@ -147,6 +169,32 @@ def main(
     except Exception as exc:
         error(str(exc))
         raise typer.Exit(code=1) from exc
+
+
+def _parse_target_assignments(
+    assignments: list[str],
+) -> dict[str, dict[str, Any]]:
+    """Parse repeated ``LABEL:NAME=JSON_VALUE`` target preconditions."""
+    parsed: dict[str, dict[str, Any]] = {}
+    for assignment in assignments:
+        label, sep, remainder = assignment.strip().partition(":")
+        if not sep or not label.strip() or not remainder:
+            raise ValueError(
+                f"--target-set must be LABEL:NAME=JSON_VALUE, got {assignment!r}"
+            )
+        name, equals, raw_value = remainder.partition("=")
+        if not equals or not name.strip():
+            raise ValueError(
+                f"--target-set must be LABEL:NAME=JSON_VALUE, got {assignment!r}"
+            )
+        try:
+            value = json.loads(raw_value)
+        except json.JSONDecodeError as exc:
+            raise ValueError(
+                f"--target-set value must be valid JSON ({assignment!r}): {exc.msg}"
+            ) from exc
+        parsed.setdefault(label.strip(), {})[name.strip()] = value
+    return parsed
 
 
 def _print_bench(summary: dict) -> None:

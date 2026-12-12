@@ -171,6 +171,62 @@ def test_ingest_preserves_stable_ordered_visual_keys(tmp_path: Path) -> None:
     ]
 
 
+def test_visual_keys_ignore_zorder_numbers_and_semantic_fields(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = [
+        {
+            "attrs": ["hb1"],
+            "coverage": "runtime-resolved",
+            "components": [
+                {
+                    "source": "a/body.png",
+                    "kind": "file",
+                    "x": 0,
+                    "y": 0,
+                    "zorder": 0,
+                    "group": "body",
+                    "attribute": "body",
+                },
+                {
+                    "source": "a/head1.png",
+                    "kind": "file",
+                    "x": 0,
+                    "y": 0,
+                    "zorder": 1,
+                    "group": "Head",
+                    "attribute": "hb1",
+                },
+            ],
+            "produced_by": [{"file": "game/a.rpyc", "line": 10, "label": "start"}],
+        },
+        {
+            "attrs": ["hb2"],
+            "coverage": "playthrough",
+            "components": [
+                {"source": "a/body.png", "kind": "file"},
+                {"source": "a/head1.png", "kind": "file", "zorder": 1},
+            ],
+            "produced_by": [{"file": "game/a.rpyc", "line": 20, "label": "start"}],
+        },
+    ]
+    shard = _write_shard(tmp_path / "visual_semantics.ndjson", records)
+    ingest_shard(conn, "run", shard)
+
+    visual_keys = {
+        row["attrs_json"]: row["visual_key"]
+        for row in conn.execute(
+            """
+            SELECT s.attrs_json, s.visual_key FROM states s
+            JOIN definitions d ON d.definition_id = s.definition_id
+            WHERE d.name = 'ha'
+            """
+        )
+    }
+    assert len(visual_keys) == 2
+    assert len(set(visual_keys.values())) == 1
+
+
 def test_ingest_is_resumable_without_duplicate_rows(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     shard = _write_shard(tmp_path / "shard.ndjson", _sample_records())
@@ -395,6 +451,67 @@ def test_manifest_ingest_and_same_site_substitution(tmp_path: Path) -> None:
     assert rows[0]["output_path"] == "out/ha__hb1.webp"
     assert rows[0]["apply_ready"] is True
     assert rows[0]["cumulative_attrs"] == ["hb1", "he1"]
+
+
+def test_rendered_playthrough_components_normalize_to_game_sources(tmp_path: Path) -> None:
+    from converter.composite.storage.manifest import _normalized_rendered_component
+
+    game = tmp_path / "game"
+    archive = game / "archive" / "chars" / "veronica"
+    archive.mkdir(parents=True)
+    rendered = archive / "body.png"
+    rendered.write_bytes(b"fake")
+    plain = game / "bgs" / "bg.png"
+    plain.parent.mkdir(parents=True)
+    plain.write_bytes(b"fake")
+
+    assert _normalized_rendered_component(str(rendered), game) == {
+        "source": "chars/veronica/body.png",
+        "kind": "file",
+    }
+    assert _normalized_rendered_component(str(plain), game) == {
+        "source": "bgs/bg.png",
+        "kind": "file",
+    }
+
+
+def test_manifest_ingests_host_planned_state_when_candidates_exist(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "raw.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    manifest = _manifest_for_valid_sample()
+    playthrough = json.loads(json.dumps(manifest["composites"][0]["states"][0]))
+    playthrough["suffix"] = "__pt_witness"
+    playthrough["state"] = {
+        "coverage": "playthrough",
+        "attrs": ["hb2"],
+        "state_tag": "pt_witness",
+    }
+    playthrough["status"] = "rendered"
+    playthrough["output_path"] = "out/ha__pt_witness.webp"
+    manifest["composites"][0]["states"].append(playthrough)
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    stats = ingest_composites_manifest(conn, "run", manifest_path)
+    assert stats.states_matched == 1
+    assert stats.states_created == 1
+    rows = conn.execute(
+        """
+        SELECT s.attrs_json, s.coverage, s.status, s.output_path FROM states s
+        JOIN definitions d ON d.definition_id = s.definition_id
+        WHERE d.name = 'ha' ORDER BY s.coverage
+        """
+    ).fetchall()
+    assert [(row["coverage"], row["status"]) for row in rows] == [
+        ("playthrough", "rendered"),
+        ("runtime-resolved", "rendered"),
+    ]
+    assert rows[0]["output_path"] == "out/ha__pt_witness.webp"
 
 
 def test_rendered_invalid_manifest_state_is_suppressed(tmp_path: Path) -> None:
