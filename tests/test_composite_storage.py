@@ -568,6 +568,7 @@ def test_same_site_execution_witness_aliases_unresolved_state(tmp_path: Path) ->
             "output_path": "out/ha__pt_witness.webp",
             "file": "game/a.rpyc",
             "line": 103,
+            "symbolic_overrides": {"haXS2Cum": "0"},
             "components": [{"source": "a/body.png", "kind": "file"}],
         },
     ]
@@ -588,6 +589,40 @@ def test_same_site_execution_witness_aliases_unresolved_state(tmp_path: Path) ->
             "SELECT state_id FROM states WHERE coverage = 'playthrough'"
         ).fetchone()[0],
     )
+
+    result = refresh_substitution_matrix(conn, "run")
+    usage = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert usage["output_path"] == "out/ha__pt_witness.webp"
+    assert usage["reason"]["output_aliases"][raw]
+    assert conn.execute(
+        "SELECT integrity FROM states WHERE state_id = ?", (raw,)
+    ).fetchone()[0] == "unresolved"
+    assert finalize_run(conn, "run", require_apply_ready=True).apply_ready
+
+    from converter.composite.apply.dispatch import load_definition_states
+
+    states = load_definition_states(conn, definition_id)
+    assert len(states) == 1
+    assert states[0].overrides == {"haXS2Cum": "0"}
+
+
+def test_unlinked_duplicate_name_uses_statement_compatible_definition() -> None:
+    from converter.composite.storage.matrix import _resolve_usage_definition_id
+
+    ids = {"q1cg3": ["image", "screen"]}
+    definitions = {
+        "image": {"row": {"kind": "layeredimage"}},
+        "screen": {"row": {"kind": "screen"}},
+    }
+    for statement, expected in (("scene", "image"), ("show_screen", "screen")):
+        usage = {
+            "definition_id": None,
+            "raw_name": "q1cg3",
+            "tag": "q1cg3",
+            "statement": statement,
+        }
+        assert _resolve_usage_definition_id(usage, ids, definitions) == expected
 
 
 def test_dispatch_allows_distinct_sites_but_not_same_site_conflict() -> None:
@@ -613,6 +648,46 @@ def test_dispatch_allows_distinct_sites_but_not_same_site_conflict() -> None:
     assert _dispatch_ineligibility([state("left", 10, "v1"), state("right", 20, "v2")]) is None
     conflict = _dispatch_ineligibility([state("left", 10, "v1"), state("right", 10, "v2")])
     assert conflict is not None and "duplicates another dispatch condition" in conflict
+    identical_output = state("right", 10, "v2")
+    identical_output["row"]["output_path"] = "out/left.webp"
+    assert _dispatch_ineligibility([state("left", 10, "v1"), identical_output]) is None
+
+
+def test_static_playthrough_conflict_uses_base_or_native_screen(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    base = records[1]["states"][0]
+    base["attrs"] = []
+    base["suffix"] = "__base"
+    base["symbolic_overrides"] = {}
+    base["produced_by"] = [{"file": "game/a.rpyc", "line": 20, "label": "start"}]
+    play = dict(base)
+    play["coverage"] = "playthrough"
+    play["suffix"] = "__pt_site"
+    play["produced_by"] = []
+    play["file"] = "game/other.rpyc"
+    play["line"] = 100
+    play["output_path"] = "out/site.webp"
+    play["components"] = [{"source": "a/other.png", "kind": "file"}]
+    records[1]["states"] = [base, play]
+    records[2]["attributes"] = []
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "static_conflict.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "covered"
+    assert row["output_path"] == "out/ha__hb1.webp"
+
+    conn.execute("UPDATE definitions SET kind = 'screen'")
+    conn.execute("UPDATE sites SET statement = 'show_screen'")
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "native-retained"
+    assert row["strategy"] == "scene-group"
 
 
 def test_valid_empty_state_does_not_veto_playthrough_dispatch() -> None:
@@ -646,6 +721,43 @@ def test_valid_empty_state_does_not_veto_playthrough_dispatch() -> None:
     ]
 
     assert _dispatch_ineligibility(rows) is None
+
+
+def test_playthrough_only_dynamic_definition_binds_to_usage(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    usage = records[2]
+    usage["name"] = usage["tag"] = "H"
+    usage["dynamic_expression"] = "H"
+    usage["attributes"] = []
+    records = [records[0], usage]
+    shard = _write_shard(tmp_path / "dynamic_usage.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    manifest = _manifest_for_valid_sample()
+    record = manifest["composites"][0]
+    record["name"] = record["tag"] = "H"
+    record["kind"] = "playthrough"
+    record["metadata"] = {"renderable": True, "dynamic_name": True}
+    state = record["states"][0]
+    state["state"] = {
+        "coverage": "playthrough",
+        "attrs": [],
+        "file": "game/intro.rpyc",
+        "line": 399,
+    }
+    state["components"] = [{"source": "gui/hunted/H.png", "kind": "file"}]
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    stats = ingest_composites_manifest(conn, "run", manifest_path, game_folder=tmp_path)
+    assert stats.states_created == 1
+    assert conn.execute("SELECT kind FROM definitions WHERE name = 'H'").fetchone()[0] == "playthrough"
+    result = refresh_substitution_matrix(conn, "run", game_folder=tmp_path)
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["definition_id"] is not None
+    assert row["status"] == "gui-filtered"
 
 
 def test_manifest_ingests_host_planned_state_when_candidates_exist(tmp_path: Path) -> None:
@@ -685,6 +797,82 @@ def test_manifest_ingests_host_planned_state_when_candidates_exist(tmp_path: Pat
         ("runtime-resolved", "rendered"),
     ]
     assert rows[0]["output_path"] == "out/ha__pt_witness.webp"
+
+
+def test_duplicate_definition_playthrough_uses_nearest_site(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first_state = records[1]["states"][0]
+    first_state["produced_by"] = [{"file": "game/a.rpyc", "line": 10, "label": "start"}]
+    second = json.loads(json.dumps(records[1]))
+    second["kind"] = "screen"
+    second["states"] = [
+        {
+            "attrs": [],
+            "coverage": "runtime-resolved",
+            "integrity": "valid",
+            "status": "rendered",
+            "output_path": "out/second.webp",
+            "produced_by": [{"file": "game/a.rpyc", "line": 200, "label": "other"}],
+            "components": [{"source": "a/body.png", "kind": "file"}],
+        }
+    ]
+    records.insert(2, second)
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "duplicates.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    manifest = _manifest_for_valid_sample()
+    state = manifest["composites"][0]["states"][0]
+    state["state"] = {
+        "coverage": "playthrough",
+        "attrs": ["hb1"],
+        "file": "game/a.rpyc",
+        "line": 200,
+    }
+    state["status"] = "rendered"
+    state["output_path"] = "out/playthrough.webp"
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    stats = ingest_composites_manifest(conn, "run", manifest_path)
+    assert stats.states_created == 1
+    created = conn.execute(
+        "SELECT d.kind, s.output_path FROM states s JOIN definitions d ON d.definition_id = s.definition_id "
+        "WHERE s.coverage = 'playthrough'"
+    ).fetchone()
+    assert created["kind"] == "screen"
+    assert created["output_path"] == "out/playthrough.webp"
+
+
+def test_output_path_dedupe_requires_same_dispatch_identity(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records[1]["states"][0]["symbolic_overrides"] = {"pubic": "1"}
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "raw_output.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    manifest = _manifest_for_valid_sample()
+    state = manifest["composites"][0]["states"][0]
+    state["state"]["symbolic_overrides"] = {"pubic": "1"}
+    playthrough = json.loads(json.dumps(state))
+    playthrough["suffix"] = "__pt_other_store"
+    playthrough["state"] = {
+        "coverage": "playthrough",
+        "attrs": ["hb1"],
+        "symbolic_overrides": {"pubic": "0"},
+    }
+    manifest["composites"][0]["states"].append(playthrough)
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    stats = ingest_composites_manifest(conn, "run", manifest_path)
+    assert stats.states_created == 1
+    assert conn.execute(
+        "SELECT COUNT(*) FROM states WHERE coverage = 'playthrough'"
+    ).fetchone()[0] == 1
 
 
 def test_rendered_invalid_manifest_state_is_suppressed(tmp_path: Path) -> None:
@@ -785,6 +973,74 @@ def test_incomplete_scene_is_retained_natively_without_borrowing(tmp_path: Path)
     assert row["strategy"] == "scene-group"
     assert row["output_path"].endswith("bg.jpg")
     assert "standalone composite is incomplete" in row["reason"]["reason"]
+
+
+def test_missing_direct_scene_is_retained_without_output(tmp_path: Path) -> None:
+    game = tmp_path / "game"
+    game.mkdir()
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    state = records[1]["states"][0]
+    state["attrs"] = []
+    state["status"] = "skipped"
+    state["error"] = "no renderable placements; missing: bgs/museum/bgMuseum.jpg"
+    state.pop("output_path")
+    state["components"] = [{"source": "bgs/museum/bgMuseum.jpg", "kind": "file"}]
+    records[1]["name"] = records[1]["tag"] = "bgMuseum"
+    records[1]["states"] = [state]
+    records[2]["statement"] = "scene"
+    records[2]["name"] = records[2]["tag"] = "bgMuseum"
+    records[2]["attributes"] = []
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "missing_native.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run", game_folder=game)
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "native-retained"
+    assert row["strategy"] == "scene-group"
+    assert row["output_path"] is None
+    assert finalize_run(conn, "run", require_apply_ready=True).apply_ready
+
+
+def test_gui_stripped_nested_only_scene_is_retained_natively(tmp_path: Path) -> None:
+    game = tmp_path / "game"
+    (game / "gui/dnd").mkdir(parents=True)
+    (game / "gui/dnd/player.png").write_bytes(b"fake")
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first = records[1]["states"][0]
+    first["attrs"] = []
+    first["symbolic_overrides"] = {"party": "0"}
+    first["produced_by"] = [{"file": "game/a.rpyc", "line": 20, "label": "start"}]
+    first["components"] = [{"source": "gui/dnd/player.png", "kind": "file"}]
+    nested = dict(first)
+    nested["state_tag"] = "nested"
+    nested["symbolic_overrides"] = {"party": "1"}
+    nested["status"] = "skipped"
+    nested["error"] = "no renderable placements"
+    nested["skipped_components"] = ["image:dndPartyIdle_amber_unroped"]
+    nested.pop("output_path")
+    nested["components"] = [
+        {"source": "gui/dnd/player.png", "kind": "file"},
+        {"source": "dndPartyIdle_amber_unroped", "kind": "image"},
+    ]
+    records[1]["name"] = records[1]["tag"] = "dndPartyIdle"
+    records[1]["states"] = [first, nested]
+    records[2]["name"] = records[2]["tag"] = "dndPartyIdle"
+    records[2]["attributes"] = []
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "native_nested.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run", game_folder=game)
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "direct-file"
+    assert row["strategy"] == "scene-group"
+    assert row["output_path"].endswith("player.png")
+    assert "nested-only" in row["reason"]["reason"]
 
 
 def test_invalid_site_cannot_borrow_another_sites_output(tmp_path: Path) -> None:
@@ -936,7 +1192,12 @@ def test_screen_allows_exact_nonuniform_partial_dimensions(tmp_path: Path) -> No
     second["state_tag"] = "sub1"
     second["symbolic_overrides"] = {"shopTab": "2", "shopSubTab": "1"}
     second["output_path"] = "out/sub1.webp"
-    records[1]["states"] = [first, second]
+    base = dict(first)
+    base["state_tag"] = "base"
+    base["suffix"] = "__base"
+    base["symbolic_overrides"] = {}
+    base["output_path"] = "out/base.webp"
+    records[1]["states"] = [base, first, second]
     records[1]["kind"] = "screen"
     records[1]["name"] = records[1]["tag"] = "lakeShop"
     records[2]["statement"] = "show_screen"
@@ -951,6 +1212,46 @@ def test_screen_allows_exact_nonuniform_partial_dimensions(tmp_path: Path) -> No
     assert result.blocked_usages == 0
     assert row["status"] == "definition-dispatch"
     assert row["strategy"] == "screen-wrapper"
+
+
+def test_gui_emptied_state_does_not_veto_screen_dispatch(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first = records[1]["states"][0]
+    first["attrs"] = []
+    first["symbolic_overrides"] = {"shopTab": "1"}
+    emptied = dict(first)
+    emptied["state_tag"] = "v_shopTab_2"
+    emptied["suffix"] = "__v_shopTab_2"
+    emptied["symbolic_overrides"] = {"shopTab": "2"}
+    emptied["status"] = "pending"
+    emptied.pop("output_path")
+    emptied["components"] = [{"source": "gui/icon.png", "kind": "file"}]
+    records[1]["states"] = [first, emptied]
+    records[1]["kind"] = "screen"
+    records[1]["name"] = records[1]["tag"] = "inventory"
+    records[1]["gui_states_emptied"] = [
+        {"suffix": "__v_shopTab_2", "state_tag": "v_shopTab_2", "components": 1}
+    ]
+    records[2]["statement"] = "show_screen"
+    records[2]["name"] = records[2]["tag"] = "inventory"
+    records[2]["attributes"] = []
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "gui_empty_screen.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    assert result.blocked_usages == 0
+    assert finalize_run(conn, "run", require_apply_ready=True).apply_ready
+
+    from converter.composite.apply.dispatch import load_definition_states
+
+    definition_id = conn.execute(
+        "SELECT definition_id FROM definitions WHERE name = 'inventory'"
+    ).fetchone()[0]
+    states = load_definition_states(conn, definition_id)
+    assert len(states) == 1
+    assert states[0].overrides == {"shopTab": "1"}
 
 
 def test_valid_pending_state_uses_exact_visual_output_alias(tmp_path: Path) -> None:
@@ -1330,6 +1631,7 @@ def test_native_screen_without_visual_dependencies_is_nonvisual(tmp_path: Path) 
     records[1]["uses_images"] = []
     records[1]["uses_images_static"] = []
     records[1]["art_guards"] = []
+    records[1]["control_assets"] = ["xxx/photos/photoUIReplay.png"]
     records[1]["states"] = records[1]["states"][:1]
     records[1]["states"][0]["status"] = "skipped"
     records[1]["states"][0]["components"] = []

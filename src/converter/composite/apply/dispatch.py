@@ -14,7 +14,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from ..storage.db import stable_hash
+from ..storage.db import open_frontiers, stable_hash
+from ..storage.evidence import (
+    execution_witness_dispatch_overrides,
+    is_gui_emptied_state,
+)
 from ..storage.matrix import output_aliases
 
 
@@ -27,6 +31,7 @@ class DispatchState:
     attributes: tuple[str, ...] = ()
     visual_key: str | None = None
     output_state_id: str | None = None
+    grounded_base: bool = False
 
 
 def state_image_name(state: DispatchState) -> str:
@@ -52,7 +57,7 @@ def load_definition_states(
     """Load a complete variable-only dispatch or explain why it is ineligible."""
     definition = conn.execute(
         """
-        SELECT d.run_id, r.lifecycle
+        SELECT d.run_id, r.lifecycle, d.metadata_json AS definition_metadata_json
         FROM definitions d JOIN runs r ON r.run_id = d.run_id
         WHERE d.definition_id = ?
         """,
@@ -62,27 +67,31 @@ def load_definition_states(
         raise ValueError(f"unknown definition: {definition_id}")
     if definition["lifecycle"] != "complete":
         raise ValueError("definition dispatch requires a complete exploration run")
-    open_frontiers = conn.execute(
-        """
-        SELECT COUNT(*) FROM frontiers
-        WHERE run_id = ? AND status != 'exhausted'
-        """,
-        (definition["run_id"],),
-    ).fetchone()[0]
-    if open_frontiers:
+    if open_frontiers(conn, definition["run_id"]):
         raise ValueError("definition dispatch requires exhausted exploration frontiers")
+    definition_metadata = _json_object(
+        definition["definition_metadata_json"], state_id=definition_id
+    )
 
     rows = conn.execute(
         """
-        SELECT state_id, visual_key, output_path, status, integrity, attrs_json, metadata_json
+        SELECT state_id, visual_key, output_path, status, integrity, coverage,
+               attrs_json, components_json, metadata_json
         FROM states WHERE definition_id = ? ORDER BY state_key
         """,
         (definition_id,),
     ).fetchall()
     aliases = output_aliases(conn, definition_id)
+    witness_overrides = execution_witness_dispatch_overrides(conn, definition_id)
     states: list[DispatchState] = []
     for row in rows:
         state_id = str(row["state_id"])
+        metadata = _json_object(row["metadata_json"], state_id=state_id)
+        if (
+            is_gui_emptied_state(definition_metadata, metadata)
+            or row["integrity"] == "invalid-unreachable"
+        ):
+            continue
         output_path = row["output_path"]
         output_state_id = None
         status = row["status"]
@@ -90,6 +99,16 @@ def load_definition_states(
         if alias is not None:
             output_path, output_state_id = alias
             status = "rendered"
+        if row["coverage"] == "unresolved" and not output_path:
+            continue
+        if (
+            row["integrity"] in ("valid", "game-missing")
+            and (row["components_json"] or "[]") == "[]"
+            and not output_path
+        ):
+            continue
+        if not metadata.get("symbolic_overrides") and state_id in witness_overrides:
+            metadata["symbolic_overrides"] = witness_overrides[state_id]
         if (
             status not in ("rendered", "cached")
             or row["integrity"] not in ("valid", "game-missing", "unresolved")
@@ -105,7 +124,6 @@ def load_definition_states(
             raise ValueError(f"invalid attributes for dispatch state {state_id}") from exc
         if not isinstance(attributes, list):
             raise TypeError(f"non-list attributes for dispatch state {state_id}")
-        metadata = _json_object(row["metadata_json"], state_id=state_id)
         states.append(
             DispatchState(
                 state_id=state_id,
@@ -115,6 +133,10 @@ def load_definition_states(
                 attributes=tuple(str(attribute) for attribute in attributes),
                 visual_key=str(row["visual_key"]),
                 output_state_id=output_state_id,
+                grounded_base=(
+                    metadata.get("suffix") == "__base"
+                    and not metadata.get("symbolic_overrides")
+                ),
             )
         )
     unique: dict[tuple[Any, ...], DispatchState] = {}
@@ -122,7 +144,6 @@ def load_definition_states(
         identity = (
             state.attributes,
             tuple(sorted((str(key), str(value)) for key, value in state.overrides.items())),
-            state.visual_key,
             state.output_path,
         )
         unique.setdefault(identity, state)

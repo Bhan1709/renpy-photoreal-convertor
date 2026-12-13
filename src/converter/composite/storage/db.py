@@ -198,24 +198,21 @@ def database_checks(conn: sqlite3.Connection) -> DatabaseCheck:
     return DatabaseCheck(integrity=integrity, foreign_key_violations=violations)
 
 
-def finalize_run(conn: sqlite3.Connection, run_id: str, *, require_apply_ready: bool = False) -> FinalizeResult:
-    """Finalize only after coverage/integrity checks; otherwise remain partial."""
-    blockers: list[str] = []
-    checks = database_checks(conn)
-    if checks.integrity != "ok":
-        blockers.append(f"sqlite integrity_check: {checks.integrity}")
-    if checks.foreign_key_violations:
-        blockers.append("foreign key violations present")
+def open_frontiers(conn: sqlite3.Connection, run_id: str) -> int:
+    """Count genuinely open exploration frontiers for application dispatch.
 
+    The carried-total-cap checkpoint is closed only when every recorded target
+    has its own exhausted witness frontier.
+    """
     frontier_rows = conn.execute(
         "SELECT checkpoint_id FROM frontiers WHERE run_id = ? AND status != 'exhausted'",
         (run_id,),
     ).fetchall()
-    open_frontiers = 0
+    count = 0
     for frontier in frontier_rows:
         checkpoint_id = str(frontier["checkpoint_id"])
         if checkpoint_id != "meta:carried_total_cap_exceeded":
-            open_frontiers += 1
+            count += 1
             continue
         metrics_row = conn.execute(
             "SELECT metrics_json FROM runs WHERE run_id = ?", (run_id,)
@@ -242,9 +239,22 @@ def finalize_run(conn: sqlite3.Connection, run_id: str, *, require_apply_ready: 
         # Without target metadata the old conservative behavior remains: a
         # bare total-cap flag is still an open frontier.
         if missing or not targets:
-            open_frontiers += 1
-    if open_frontiers:
-        blockers.append(f"{open_frontiers} open/unsupported frontier(s)")
+            count += 1
+    return count
+
+
+def finalize_run(conn: sqlite3.Connection, run_id: str, *, require_apply_ready: bool = False) -> FinalizeResult:
+    """Finalize only after coverage/integrity checks; otherwise remain partial."""
+    blockers: list[str] = []
+    checks = database_checks(conn)
+    if checks.integrity != "ok":
+        blockers.append(f"sqlite integrity_check: {checks.integrity}")
+    if checks.foreign_key_violations:
+        blockers.append("foreign key violations present")
+
+    open_frontiers_count = open_frontiers(conn, run_id)
+    if open_frontiers_count:
+        blockers.append(f"{open_frontiers_count} open/unsupported frontier(s)")
     error_count = conn.execute("SELECT COUNT(*) FROM errors WHERE run_id = ?", (run_id,)).fetchone()[0]
     if error_count:
         blockers.append(f"{error_count} worker error record(s)")
@@ -284,6 +294,7 @@ def finalize_run(conn: sqlite3.Connection, run_id: str, *, require_apply_ready: 
         "game-missing",
         "nested-parent",
         "non-visual-noop",
+        "native-retained",
         "gui-filtered",
     )
     placeholders = ",".join("?" for _ in accepted_usage)

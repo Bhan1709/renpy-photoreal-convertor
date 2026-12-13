@@ -16,7 +16,11 @@ from typing import Any
 from ..gui_filter import is_gui_asset
 from ..renderer import _is_image_file, resolve_component_path
 from .db import canonical_json, transaction
-from .evidence import execution_witness_aliases
+from .evidence import (
+    execution_witness_aliases,
+    execution_witness_dispatch_overrides,
+    is_gui_emptied_state,
+)
 from .manifest import validate_run_integrity
 
 _ACCEPTED_USAGE_STATUSES = frozenset(
@@ -27,6 +31,7 @@ _ACCEPTED_USAGE_STATUSES = frozenset(
         "game-missing",
         "nested-parent",
         "non-visual-noop",
+        "native-retained",
         "gui-filtered",
     }
 )
@@ -93,6 +98,8 @@ def _is_nonvisual_usage(usage: sqlite3.Row, definition: dict[str, Any]) -> bool:
     Say-with-attributes is a visual mutation like `show`; plain dialogue is
     not, even when its speaker has an image tag.
     """
+    if str(usage["source_file"] or "").replace("\\", "/").startswith("renpy/common/"):
+        return True
     definition_row = definition.get("row")
     if definition_row is not None and definition_row["kind"] == "displayable" and definition_row["name"] in ("text", "vtext"):
         return True
@@ -124,7 +131,6 @@ def _is_empty_nonvisual_definition(
         metadata.get("uses_images")
         or metadata.get("uses_images_static")
         or metadata.get("art_guards")
-        or metadata.get("control_assets")
     ):
         return False
     for state in definition.get("states") or []:
@@ -156,7 +162,23 @@ def _is_gui_stripped_only(
     )
     for source in metadata.get("control_assets") or []:
         saw_component = True
-        if not is_gui_asset(str(source)):
+        source_name = str(source)
+        if definition_names is not None:
+            nested = definition_names.get(source_name)
+        else:
+            nested = next(
+                (
+                    candidate
+                    for candidate in definitions.values()
+                    if candidate["row"]["name"] == source_name
+                ),
+                None,
+            )
+        nested_metadata = (nested or {}).get("metadata") or {}
+        nested_gui = nested_metadata.get("gui") or {}
+        if nested and (nested_metadata.get("gui_filtered") or nested_gui.get("filtered")):
+            continue
+        if not is_gui_asset(source_name):
             return False
     for guard in metadata.get("art_guards") or []:
         source = str(guard.get("file") or "")
@@ -226,7 +248,12 @@ def _direct_art_guard_result(
         return None
     resolved = resolve_component_path(paths[0], game_folder)
     if resolved is None:
-        return "blocked-asset", "blocked-asset", None, f"direct art-guard asset not found: {paths[0]}"
+        return (
+            "native-retained",
+            "scene-group",
+            None,
+            f"native scene retained; direct art-guard asset not found: {paths[0]}",
+        )
     return "direct-file", "screen-wrapper", str(resolved), None
 
 
@@ -251,8 +278,39 @@ def _direct_component_result(
         return None
     resolved = resolve_component_path(source, game_folder)
     if resolved is None:
-        return "blocked-asset", "blocked-asset", None, f"direct component not found: {source}"
+        return (
+            "native-retained",
+            "scene-group",
+            None,
+            f"native scene retained; direct component not found: {source}",
+        )
     return "direct-file", "site-image", str(resolved), None
+
+
+def _dynamic_component_result(
+    definition: dict[str, Any],
+    game_folder: Any,
+) -> tuple[str, str, str | None, str | None] | None:
+    """Resolve a captured dynamic name to its single direct source file."""
+    if game_folder is None or not _all_states_valid(definition):
+        return None
+    states = definition.get("states") or []
+    if len(states) != 1:
+        return None
+    try:
+        components = json.loads(states[0]["row"]["components_json"] or "[]")
+    except json.JSONDecodeError:
+        return None
+    if len(components) == 1:
+        source = str(components[0].get("source") or "")
+        if is_gui_asset(source) and _is_image_file(source):
+            return (
+                "gui-filtered",
+                "gui-filtered",
+                None,
+                "single dynamic GUI asset filtered by policy",
+            )
+    return _direct_component_result(definition, game_folder)
 
 
 def _native_animation_result(
@@ -295,10 +353,38 @@ def _native_incomplete_scene_result(
     if game_folder is None:
         return None
     states = definition.get("states") or []
-    if not any(
+    incomplete = any(
         state["row"]["integrity"] == "invalid-incomplete" for state in states
-    ):
+    )
+    missing = any(
+        not state["row"]["output_path"]
+        and "missing:" in str(state["row"]["error"] or "")
+        for state in states
+    )
+    nested_only = any(
+        str(state["row"]["error"] or "").startswith("no renderable placements")
+        and (state["metadata"].get("skipped_components") or [])
+        and all(
+            str(source).startswith("image:")
+            for source in state["metadata"].get("skipped_components") or []
+        )
+        for state in states
+    )
+    if not incomplete and not nested_only and not missing:
         return None
+    if nested_only:
+        for state in states:
+            try:
+                components = json.loads(state["row"]["components_json"] or "[]")
+            except json.JSONDecodeError:
+                return None
+            if any(
+                isinstance(component, dict)
+                and component.get("kind") == "file"
+                and not is_gui_asset(str(component.get("source") or ""))
+                for component in components
+            ):
+                return None
     for state in states:
         try:
             components = json.loads(state["row"]["components_json"] or "[]")
@@ -312,12 +398,25 @@ def _native_incomplete_scene_result(
                 continue
             resolved = resolve_component_path(source, game_folder)
             if resolved is not None:
+                if incomplete:
+                    reason = "native scene retained because the standalone composite is incomplete"
+                elif nested_only:
+                    reason = "native scene retained because a GUI-stripped nested-only state cannot be flattened"
+                else:
+                    reason = "native scene retained because referenced source art is missing"
                 return (
-                    "direct-file",
+                    "game-missing" if missing and not (incomplete or nested_only) else "direct-file",
                     "scene-group",
                     str(resolved),
-                    "native scene retained because the standalone composite is incomplete",
+                    reason,
                 )
+    if missing:
+        return (
+            "native-retained",
+            "scene-group",
+            None,
+            "native scene retained because referenced source art is missing",
+        )
     return None
 
 
@@ -335,7 +434,12 @@ def _direct_asset_result(
         return None
     resolved = resolve_component_path(raw, game_folder)
     if resolved is None:
-        return "blocked-asset", "blocked-asset", None, f"direct asset not found: {raw}"
+        return (
+            "native-retained",
+            "scene-group",
+            None,
+            f"native scene retained; direct asset not found: {raw}",
+        )
     return "direct-file", "site-image", str(resolved), None
 
 
@@ -373,6 +477,41 @@ def _load_definitions(conn: sqlite3.Connection, run_id: str) -> dict[str, dict[s
             metadata = {}
         definitions[str(row["definition_id"])] = {"row": row, "metadata": metadata, "states": []}
     return definitions
+
+
+def _resolve_usage_definition_id(
+    usage: sqlite3.Row,
+    definition_ids_by_name: dict[str, list[str]],
+    definitions: dict[str, dict[str, Any]],
+) -> str | None:
+    existing = usage["definition_id"]
+    if existing:
+        return str(existing)
+    raw = str(usage["raw_name"] or "").strip()
+    name = raw
+    if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in ("\"", "'"):
+        name = raw[1:-1]
+    candidates = definition_ids_by_name.get(name) or []
+    if len(candidates) == 1:
+        return candidates[0]
+    if not candidates:
+        return None
+    statement = usage["statement"]
+    if statement == "show_screen":
+        preferred = [
+            candidate
+            for candidate in candidates
+            if definitions[candidate]["row"]["kind"] == "screen"
+        ]
+    elif statement in ("show", "scene", "say"):
+        preferred = [
+            candidate
+            for candidate in candidates
+            if definitions[candidate]["row"]["kind"] != "screen"
+        ]
+    else:
+        preferred = []
+    return preferred[0] if len(preferred) == 1 else None
 
 
 def output_aliases(conn: sqlite3.Connection, definition_id: str) -> dict[str, tuple[str, str]]:
@@ -418,6 +557,7 @@ def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[s
         (run_id,),
     ).fetchall()
     aliases_by_definition: dict[str, dict[str, tuple[str, str]]] = {}
+    witness_overrides_by_definition: dict[str, dict[str, dict[str, Any]]] = {}
     for row in rows:
         definition_id = str(row["definition_id"])
         state_id = str(row["state_id"])
@@ -434,6 +574,14 @@ def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[s
             row_data["output_path"], target_id = alias
             row_data["status"] = "rendered"
             metadata["output_alias_state_id"] = target_id
+            if definition_id not in witness_overrides_by_definition:
+                witness_overrides_by_definition[definition_id] = (
+                    execution_witness_dispatch_overrides(conn, definition_id)
+                )
+            witness_overrides = witness_overrides_by_definition[definition_id]
+            if not metadata.get("symbolic_overrides") and state_id in witness_overrides:
+                metadata["symbolic_overrides"] = witness_overrides[state_id]
+                metadata["dispatch_override_alias_state_id"] = target_id
         by_definition.setdefault(definition_id, []).append(
             {
                 "row": row_data,
@@ -459,6 +607,40 @@ def _state_site_keys(state: dict[str, Any]) -> set[tuple[str, int]]:
     if source and isinstance(line, int):
         sites.add((str(source), line))
     return sites
+
+
+def _has_dispatch_output(state: dict[str, Any]) -> bool:
+    """Use an aliased witness output without changing source-state integrity."""
+    row = state["row"]
+    if (
+        row["status"] not in ("rendered", "cached")
+        or not row["output_path"]
+    ):
+        return False
+    if row["integrity"] in ("valid", "game-missing"):
+        return True
+    return bool(
+        row["integrity"] == "unresolved"
+        and (state.get("metadata") or {}).get("output_alias_state_id")
+    )
+
+
+def _registry_base_state(
+    state_rows: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    candidates: list[dict[str, Any]] = []
+    for state in state_rows:
+        row = state["row"]
+        if (
+            row["coverage"] not in ("runtime-resolved", "registry-default")
+            or state["metadata"].get("suffix") != "__base"
+            or row["attrs_json"] not in (None, "[]")
+            or state["metadata"].get("symbolic_overrides")
+            or not _has_dispatch_output(state)
+        ):
+            continue
+        candidates.append(state)
+    return candidates[0] if len(candidates) == 1 else None
 
 
 def _dispatch_ineligibility(
@@ -488,11 +670,7 @@ def _dispatch_ineligibility(
             # playthrough-rendered state. It is a nonvisual no-op, not a
             # missing output that should veto the whole definition dispatch.
             continue
-        if (
-            row["status"] not in ("rendered", "cached")
-            or row["integrity"] not in ("valid", "game-missing")
-            or not row["output_path"]
-        ):
+        if not _has_dispatch_output(state):
             return f"state {row['state_id']} has no valid rendered dispatch output"
         try:
             raw_attributes = json.loads(row["attrs_json"] or "[]")
@@ -514,22 +692,31 @@ def _dispatch_ineligibility(
         return "attribute dispatch on an explicit non-master layer is unsupported"
 
     if all(not overrides for _, _, _, overrides in prepared):
-        seen_attributes: dict[tuple[str, ...], str] = {}
+        seen_attributes: dict[tuple[str, ...], tuple[str, str]] = {}
         for _, row, attributes, _ in prepared:
-            visual_key = str(row["visual_key"])
+            outcome = (str(row["visual_key"]), str(row["output_path"]))
             if attributes in seen_attributes:
-                if seen_attributes[attributes] != visual_key:
+                previous_visual, previous_output = seen_attributes[attributes]
+                if previous_visual != outcome[0] and previous_output != outcome[1]:
                     return f"state {row['state_id']} duplicates a static attribute outcome"
                 continue
-            seen_attributes[attributes] = visual_key
+            seen_attributes[attributes] = outcome
         return None
 
     dimensions: dict[tuple[str, ...], frozenset[str]] = {}
     seen: dict[tuple[tuple[str, ...], tuple[tuple[str, str], ...]], tuple[str, dict[str, Any]]] = {}
+    grounded_base_id: str | None = None
     for state, row, attributes, overrides in prepared:
         keys = frozenset(str(key) for key in overrides)
         if partial_dimensions and not keys:
-            return f"state {row['state_id']} has no symbolic dispatch dimensions"
+            if (
+                row["coverage"] != "runtime-resolved"
+                or state["metadata"].get("suffix") != "__base"
+            ):
+                return f"state {row['state_id']} has no symbolic dispatch dimensions"
+            if grounded_base_id is not None:
+                return "screen dispatch has multiple runtime base states"
+            grounded_base_id = str(row["state_id"])
         if not partial_dimensions and attributes in dimensions and keys != dimensions[attributes]:
             return "dispatch states use inconsistent symbolic dimensions"
         dimensions[attributes] = keys
@@ -538,6 +725,8 @@ def _dispatch_ineligibility(
         visual_key = str(row["visual_key"])
         if key in seen:
             previous_visual, previous_state = seen[key]
+            if previous_state["row"]["output_path"] == row["output_path"]:
+                continue
             if previous_visual != visual_key:
                 previous_sites = _state_site_keys(previous_state)
                 current_sites = _state_site_keys(state)
@@ -567,9 +756,14 @@ def refresh_substitution_matrix(
     """
     validate_run_integrity(conn, run_id)
     definitions = _load_definitions(conn, run_id)
+    definition_ids_by_name: dict[str, list[str]] = {}
+    for loaded_definition_id, loaded_definition in definitions.items():
+        definition_ids_by_name.setdefault(
+            str(loaded_definition["row"]["name"]), []
+        ).append(loaded_definition_id)
     states = _load_states(conn, run_id)
-    for definition_id, definition in definitions.items():
-        definition["states"] = states.get(definition_id, [])
+    for loaded_definition_id, loaded_definition in definitions.items():
+        loaded_definition["states"] = states.get(loaded_definition_id, [])
     usages = conn.execute(
         """
         SELECT u.*, s.source_file, s.source_line, s.label, s.statement
@@ -580,6 +774,7 @@ def refresh_substitution_matrix(
     ).fetchall()
     covered = blocked = gui_filtered = non_visual = 0
     animation_cache: dict[str, tuple[str, str, str | None, str | None] | None] = {}
+    native_cache: dict[str, tuple[str, str, str | None, str | None] | None] = {}
     component_cache: dict[str, tuple[str, str, str | None, str | None] | None] = {}
     guard_cache: dict[str, tuple[str, str, str | None, str | None] | None] = {}
     dispatch_cache: dict[tuple[str, bool, str | None], str | None] = {}
@@ -602,10 +797,23 @@ def refresh_substitution_matrix(
 
     with transaction(conn):
         for usage in usages:
-            definition_id = usage["definition_id"]
-            definition = definitions.get(definition_id) or {"metadata": {}, "states": []}
+            definition_id = _resolve_usage_definition_id(
+                usage, definition_ids_by_name, definitions
+            )
+            definition = definitions.get(definition_id or "") or {"metadata": {}, "states": []}
             metadata = definition["metadata"]
             state_rows = definition["states"]
+            dispatch_state_rows = [
+                state
+                for state in state_rows
+                if not is_gui_emptied_state(metadata, state["metadata"])
+                and state["row"]["integrity"] != "invalid-unreachable"
+                and (
+                    state["row"]["coverage"] != "unresolved"
+                    or _has_dispatch_output(state)
+                )
+            ]
+            registry_base = _registry_base_state(dispatch_state_rows)
             usage_source = _normal_source(usage["source_file"])
             usage_label = str(usage["label"] or "").lower()
             invalid_matches = [
@@ -614,13 +822,7 @@ def refresh_substitution_matrix(
                 if state["row"]["integrity"] in ("invalid-incomplete", "invalid-unreachable")
                 and _matches_usage(state, usage, usage_source, usage_label)
             ]
-            rendered = [
-                state
-                for state in state_rows
-                if state["row"]["status"] in ("rendered", "cached")
-                and state["row"]["output_path"]
-                and state["row"]["integrity"] in ("valid", "game-missing")
-            ]
+            rendered = [state for state in state_rows if _has_dispatch_output(state)]
             same_site_rendered = [
                 state for state in rendered if _matches_usage(state, usage, usage_source, usage_label)
             ]
@@ -636,6 +838,16 @@ def refresh_substitution_matrix(
             state_id = None
             reason: str | None = None
             direct_cache_key = str(definition_id or usage["usage_id"])
+            if not rendered and direct_cache_key not in native_cache:
+                native_cache[direct_cache_key] = _native_incomplete_scene_result(
+                    definition, game_folder
+                )
+            native_fallback = native_cache.get(direct_cache_key) if not rendered else None
+            dynamic_direct = (
+                _dynamic_component_result(definition, game_folder)
+                if metadata.get("dynamic_name")
+                else None
+            )
             unreachable_matches = [
                 state
                 for state in state_rows
@@ -658,6 +870,10 @@ def refresh_substitution_matrix(
                 status = "non-visual-noop"
                 strategy = "non-visual-noop"
                 non_visual += 1
+            elif dynamic_direct is not None:
+                status, strategy, output_path, reason = dynamic_direct
+                if status == "gui-filtered":
+                    gui_filtered += 1
             elif animation and not animation.get("full_animation_exported", False):
                 if direct_cache_key not in animation_cache:
                     animation_cache[direct_cache_key] = _native_animation_result(definition, game_folder)
@@ -668,6 +884,8 @@ def refresh_substitution_matrix(
                     status = "blocked-output"
                     strategy = "blocked-output"
                     reason = "representative static frame is not the complete animation"
+            elif native_fallback is not None:
+                status, strategy, output_path, reason = native_fallback
             elif standalone.get("standalone") is False:
                 status = "blocked-output"
                 strategy = "nested-parent"
@@ -724,7 +942,7 @@ def refresh_substitution_matrix(
                 # Say-with-attributes reaches renpy.show() inside Character.
                 # Keep the dialogue node intact and replace the complete image
                 # definition, not the speaker/text/interaction statement.
-                dispatch_ineligibility = dispatch_reason(str(definition_id or usage["usage_id"]), state_rows, usage)
+                dispatch_ineligibility = dispatch_reason(str(definition_id or usage["usage_id"]), dispatch_state_rows, usage)
                 if dispatch_ineligibility:
                     native_scene = _native_incomplete_scene_result(definition, game_folder)
                     if native_scene is not None:
@@ -746,12 +964,27 @@ def refresh_substitution_matrix(
                 # interactions and dispatch the complete background instead.
                 dispatch_ineligibility = dispatch_reason(
                     str(definition_id or usage["usage_id"]),
-                    state_rows,
+                    dispatch_state_rows,
                     usage,
                     partial_dimensions=True,
                 )
-                static = len(state_rows) == 1
-                if dispatch_ineligibility and not static:
+                static = len(dispatch_state_rows) == 1
+                if (
+                    dispatch_ineligibility
+                    and not static
+                    and registry_base is not None
+                    and "duplicates a static attribute outcome" in dispatch_ineligibility
+                    and any(
+                        state["row"]["coverage"] == "playthrough"
+                        for state in dispatch_state_rows
+                    )
+                ):
+                    status = "native-retained"
+                    strategy = "scene-group"
+                    output_path = registry_base["row"]["output_path"]
+                    state_id = registry_base["row"]["state_id"]
+                    reason = "native screen retained; playthrough variants lack exact dispatch dimensions"
+                elif dispatch_ineligibility and not static:
                     native_scene = _native_incomplete_scene_result(definition, game_folder)
                     if native_scene is not None:
                         status, strategy, output_path, reason = native_scene
@@ -783,8 +1016,22 @@ def refresh_substitution_matrix(
                 # Never borrow one sibling output. A definition dispatch is
                 # eligible only when every discovered state has a valid output
                 # and participates in one exact, attribute-free dimension map.
-                dispatch_ineligibility = dispatch_reason(str(definition_id or usage["usage_id"]), state_rows, usage)
-                if dispatch_ineligibility:
+                dispatch_ineligibility = dispatch_reason(str(definition_id or usage["usage_id"]), dispatch_state_rows, usage)
+                if (
+                    dispatch_ineligibility
+                    and registry_base is not None
+                    and "duplicates a static attribute outcome" in dispatch_ineligibility
+                    and all(
+                        state is registry_base or state["row"]["coverage"] == "playthrough"
+                        for state in dispatch_state_rows
+                    )
+                ):
+                    status = "covered"
+                    strategy = "site-image"
+                    output_path = registry_base["row"]["output_path"]
+                    state_id = registry_base["row"]["state_id"]
+                    reason = "registry base retained; transformed playthrough output remains site-specific"
+                elif dispatch_ineligibility:
                     native_scene = _native_incomplete_scene_result(definition, game_folder)
                     if native_scene is not None:
                         status, strategy, output_path, reason = native_scene
@@ -861,10 +1108,18 @@ def refresh_substitution_matrix(
             conn.execute(
                 """
                 UPDATE definition_usages
-                SET state_id = ?, output_path = ?, status = ?, strategy = ?, reason_json = ?
+                SET definition_id = ?, state_id = ?, output_path = ?, status = ?, strategy = ?, reason_json = ?
                 WHERE usage_id = ?
                 """,
-                (state_id, output_path, status, strategy, canonical_json(evidence), usage["usage_id"]),
+                (
+                    definition_id,
+                    state_id,
+                    output_path,
+                    status,
+                    strategy,
+                    canonical_json(evidence),
+                    usage["usage_id"],
+                ),
             )
 
         lifecycle = conn.execute("SELECT lifecycle FROM runs WHERE run_id = ?", (run_id,)).fetchone()[0]

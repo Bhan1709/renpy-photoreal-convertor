@@ -836,9 +836,9 @@ def merge_playthrough_states(
 
     Returns the number of states added.
     """
-    by_tag: dict[str, RuntimeComposite] = {}
+    by_tag: dict[str, list[RuntimeComposite]] = {}
     for rec in composites:
-        by_tag.setdefault(rec.tag, rec)
+        by_tag.setdefault(rec.tag, []).append(rec)
     # Keyed by the RECORD, not the name: two definitions can share a name
     # (this shard yields two `peXS1` and two `q1cg3` composites), and a
     # name key let the second overwrite the first's reserved suffixes — the
@@ -853,7 +853,22 @@ def merge_playthrough_states(
         fp = str(pt.get("fingerprint", ""))
         if not tag or not fp:
             continue
-        target = by_tag.get(tag)
+        candidates = by_tag.get(tag) or []
+        target: RuntimeComposite | None = candidates[0] if candidates else None
+        if len(candidates) > 1 and pt.get("file") and isinstance(pt.get("line"), int):
+            line = int(pt["line"])
+            file = pt.get("file")
+
+            def _site_distance(record: RuntimeComposite, *, _line=line, _file=file) -> int:
+                distances = [
+                    abs(int(usage.get("line") or 0) - _line)
+                    for usage in record.usages
+                    if usage.get("source_file") == _file
+                    and isinstance(usage.get("line"), int)
+                ]
+                return min(distances, default=10**9)
+
+            target = min(candidates, key=_site_distance)
         if target is None:
             target = RuntimeComposite(
                 name=tag,
@@ -866,26 +881,22 @@ def merge_playthrough_states(
                 metadata={"renderable": True, "dynamic_name": True},
             )
             composites.append(target)
-            by_tag[tag] = target
+            by_tag.setdefault(tag, []).append(target)
             used_suffixes[id(target)] = set()
         existing = {
-            s.state.get("fingerprint")
+            (
+                s.state.get("fingerprint"),
+                tuple(sorted(str(a) for a in (s.state.get("attrs") or []))),
+                tuple(
+                    sorted(
+                        (str(k), str(v))
+                        for k, v in (s.state.get("symbolic_overrides") or {}).items()
+                    )
+                ),
+            )
             for s in target.states
             if is_render_eligible(s.state)
         }
-        if fp in existing:
-            continue
-        comps = [to_component_ref(c) for c in pt.get("components", [])]
-        comps = [c for c in comps if c.kind in RENDERABLE_KINDS]
-        if not comps:
-            continue
-        suffix = f"__pt_{fp}"
-        used = used_suffixes.setdefault(id(target), set())
-        n = 2
-        while suffix in used:
-            suffix = f"__pt_{fp}_{n}"
-            n += 1
-        used.add(suffix)
         relevant_vars = set().union(
             *(set(s.state.get("symbolic_overrides") or {}) for s in target.states)
         )
@@ -894,6 +905,24 @@ def merge_playthrough_states(
             for k, v in (pt.get("symbolic_overrides") or {}).items()
             if str(k) in relevant_vars
         }
+        dedupe_key = (
+            fp,
+            tuple(sorted(str(a) for a in (pt.get("attrs") or []))),
+            tuple(sorted(playthrough_overrides.items())),
+        )
+        if dedupe_key in existing:
+            continue
+        comps = [to_component_ref(c) for c in pt.get("components", [])]
+        comps = [c for c in comps if c.kind in RENDERABLE_KINDS]
+        if not comps and target.kind != "playthrough":
+            continue
+        suffix = f"__pt_{fp}"
+        used = used_suffixes.setdefault(id(target), set())
+        n = 2
+        while suffix in used:
+            suffix = f"__pt_{fp}_{n}"
+            n += 1
+        used.add(suffix)
         state_meta = {
             "kind": target.kind,
             "coverage": "playthrough",
@@ -917,6 +946,9 @@ def merge_playthrough_states(
         apply_verdict(
             state_meta, validate_state(pseudo_definition, raw_state, comps)
         )
+        if not comps:
+            state_meta["renderable"] = False
+            state_meta["error"] = "native empty displayable (no resolved visual components)"
         if target.metadata.get("standalone"):
             state_meta["standalone"] = dict(target.metadata["standalone"])
             if state_meta["standalone"].get("standalone") is False:
@@ -924,6 +956,8 @@ def merge_playthrough_states(
         target.states.append(
             RuntimeState(suffix=suffix, components=comps, state=state_meta)
         )
+        if not comps and all(not state.components for state in target.states):
+            target.metadata["renderable"] = False
         if is_render_eligible(state_meta):
             # A raw definition with only unresolved states was initially marked
             # non-renderable. A real execution witness supplies the missing

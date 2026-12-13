@@ -197,9 +197,15 @@ def _interaction_lines(interaction_body: str) -> list[str]:
 
 def _validate_partial(states: tuple[DispatchState, ...]) -> None:
     seen: dict[tuple[tuple[str, str], ...], tuple[str | None, str]] = {}
+    grounded_base_id: str | None = None
     for state in states:
         if not state.overrides:
-            raise ValueError(f"state {state.state_id} has no symbolic dispatch dimensions")
+            if not state.grounded_base:
+                raise ValueError(f"state {state.state_id} has no symbolic dispatch dimensions")
+            if grounded_base_id is not None:
+                raise ValueError("screen dispatch has multiple runtime base states")
+            grounded_base_id = state.state_id
+            continue
         identity = tuple(sorted((str(key), str(value)) for key, value in state.overrides.items()))
         outcome = (state.visual_key, state.output_path)
         if identity in seen and seen[identity] != outcome:
@@ -274,15 +280,25 @@ def emit_screen_wrapper(
     elif partial:
         matches = "ce_matches_" + stable_hash({"screen": screen_name})[:16]
         selected = "ce_selected_" + stable_hash({"screen": screen_name})[:16]
+        grounded_base = next(
+            (state for state in states if state.grounded_base and not state.overrides),
+            None,
+        )
         lines.append(f"    $ {matches} = []")
-        ordered_states = sorted(states, key=lambda state: (-len(state.overrides), state.state_id))
+        ordered_states = sorted(
+            (state for state in states if state.overrides),
+            key=lambda state: (-len(state.overrides), state.state_id),
+        )
         for state in ordered_states:
             lines.append(f"    if {_condition(state.overrides)}:")
             lines.append(f'        $ {matches}.append("{state_image_name(state)}")')
+        lines.append(f"    if len({matches}) == 0:")
+        if grounded_base is None:
+            lines.append(f"        $ {error_function}({{{values}}})")
+        else:
+            lines.append(f'        add "{state_image_name(grounded_base)}"')
         lines.extend(
             [
-                f"    if len({matches}) == 0:",
-                f"        $ {error_function}({{{values}}})",
                 f"    elif len({matches}) > 1:",
                 f"        $ {ambiguous_function}({matches})",
                 "    else:",

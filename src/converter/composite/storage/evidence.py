@@ -9,6 +9,25 @@ from typing import Any
 _MAX_SITE_LINE_DISTANCE = 12
 
 
+def is_gui_emptied_state(
+    definition_metadata: dict[str, Any],
+    state_metadata: dict[str, Any],
+) -> bool:
+    """Match a raw state to the final planner's declared GUI-empty verdict."""
+    suffix = str(state_metadata.get("suffix") or "")
+    state_tag = state_metadata.get("state_tag")
+    for entry in definition_metadata.get("gui_states_emptied") or []:
+        if not isinstance(entry, dict):
+            continue
+        entry_tag = entry.get("state_tag")
+        if entry_tag is not None:
+            if entry_tag == state_tag:
+                return True
+        elif state_tag is None and str(entry.get("suffix") or "") == suffix:
+            return True
+    return False
+
+
 def execution_witness_aliases(
     conn: sqlite3.Connection,
     definition_id: str,
@@ -87,3 +106,26 @@ def execution_witness_aliases(
                 str(target["state_id"]),
             )
     return aliases
+
+
+def execution_witness_dispatch_overrides(
+    conn: sqlite3.Connection,
+    definition_id: str,
+) -> dict[str, dict[str, Any]]:
+    """Return actual dispatch values supplied by each bounded execution witness."""
+    aliases = execution_witness_aliases(conn, definition_id)
+    overrides: dict[str, dict[str, Any]] = {}
+    for state_id, (_output_path, target_id) in aliases.items():
+        row = conn.execute(
+            "SELECT metadata_json FROM states WHERE state_id = ?", (target_id,)
+        ).fetchone()
+        if row is None:
+            continue
+        try:
+            metadata = json.loads(row["metadata_json"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        values = metadata.get("symbolic_overrides")
+        if isinstance(values, dict):
+            overrides[state_id] = dict(values)
+    return overrides

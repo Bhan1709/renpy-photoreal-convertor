@@ -202,6 +202,21 @@ def test_direct_rewrite_is_idempotent_and_preserves_other_statements(tmp_path: P
     assert second.source.count("show ce_") == 1
 
 
+def test_direct_rewrite_preserves_child_transform_block(tmp_path: Path) -> None:
+    source = (
+        "label start:\n"
+        "    show ha:\n"
+        "        zoom 0.5\n"
+    )
+    record = _record(source_file="game/a.rpy", source_line=2)
+    result = rewrite_source(source, [record])
+    assert result.blocked == ()
+    lines = result.source.splitlines()
+    assert lines[2].startswith("    show ce_")
+    assert lines[2].endswith(":")
+    assert lines[3] == "        zoom 0.5"
+
+
 def test_rewrite_file_is_atomic_and_keeps_backup(tmp_path: Path) -> None:
     path = tmp_path / "a.rpy"
     original = "label start:\n    show ha hb1\n"

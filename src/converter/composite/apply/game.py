@@ -29,6 +29,31 @@ class SourceApplication:
     result: RewriteResult
 
 
+def _retain_native_definition(
+    matrix: ApplicationMatrix,
+    definition_id: str,
+    detail: tuple[str, ...] | list[str],
+) -> ApplicationMatrix:
+    """Convert one unresolvable definition to explicit native retention."""
+    reason = {
+        "reason": "conflicting execution evidence; native definition retained",
+        "detail": list(detail),
+    }
+    records = tuple(
+        replace(
+            record,
+            status="native-retained",
+            strategy="scene-group",
+            output_path=None,
+            reason=reason,
+        )
+        if record.definition_id == definition_id and record.status == "definition-dispatch"
+        else record
+        for record in matrix.records
+    )
+    return replace(matrix, records=records)
+
+
 @dataclass(frozen=True)
 class GeneratedSource:
     path: Path
@@ -252,7 +277,16 @@ def apply_to_game(
             else:
                 content = emit_definition_dispatch(name, definition_states, game_folder=game_folder)
         except (TypeError, ValueError) as exc:
-            blockers.append(f"{definition_id}: {exc}")
+            if "duplicate" not in str(exc):
+                blockers.append(f"{definition_id}: {exc}")
+                continue
+            matrix = _retain_native_definition(matrix, definition_id, (str(exc),))
+            for record in matrix.records:
+                if (
+                    record.definition_id == definition_id
+                    and record.status == "native-retained"
+                ):
+                    unchanged.append(f"{record.usage_id}: scene-group")
             continue
         filename = "zzzz_ce_" + stable_hash({"definition": definition_id})[:16] + ".rpy"
         generated.append(GeneratedSource(game_folder / filename, content))
@@ -280,6 +314,33 @@ def apply_to_game(
             states=definition_states,
             game_folder=game_folder,
         )
+        if result.blocked:
+            # A screen whose conservative extractor cannot safely separate art
+            # from interactions stays native. Do not suppress or partially
+            # rewrite the original source body.
+            screen_records = tuple(
+                replace(
+                    record,
+                    status="native-retained",
+                    strategy="scene-group",
+                    output_path=None,
+                    reason={
+                        "reason": "unsafe screen extraction; native screen retained",
+                        "detail": list(result.blocked),
+                    },
+                )
+                if record.definition_id == definition_id and record.strategy == "screen-wrapper"
+                else record
+                for record in matrix.records
+            )
+            matrix = replace(matrix, records=screen_records)
+            for record in screen_records:
+                if (
+                    record.definition_id == definition_id
+                    and record.status == "native-retained"
+                ):
+                    unchanged.append(f"{record.usage_id}: scene-group")
+            continue
         texts[path] = result.source
         blockers.extend(result.blocked)
         sources.append(SourceApplication(path, result))

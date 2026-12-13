@@ -41,18 +41,20 @@ def _insert_state(
     status: str = "rendered",
     integrity: str = "valid",
     attributes: tuple[str, ...] = (),
+    visual_key: str = "visual",
 ) -> None:
     conn.execute(
         """
         INSERT INTO states(
             state_id, definition_id, state_key, visual_key, attrs_json, components_json,
             coverage, integrity, standalone_eligibility, status, output_path, metadata_json
-        ) VALUES (?, 'def1', ?, 'visual', ?, '[]', 'runtime-resolved',
+        ) VALUES (?, 'def1', ?, ?, ?, '[]', 'runtime-resolved',
                   ?, 'full-composite', ?, ?, ?)
         """,
         (
             state_id,
             state_id,
+            visual_key,
             json.dumps(attributes),
             integrity,
             status,
@@ -99,6 +101,25 @@ def test_definition_dispatch_maps_exact_states_without_cross_product(tmp_path: P
         callback(0, 0)
 
 
+def test_definition_states_dedupe_identical_outputs_across_visual_ids(tmp_path: Path) -> None:
+    conn = _database(tmp_path)
+    _insert_state(conn, "s1", "0", visual_key="raw")
+    _insert_state(conn, "s2", "0", visual_key="witness")
+    conn.execute(
+        """
+        INSERT INTO states(
+            state_id, definition_id, state_key, visual_key, attrs_json, components_json,
+            coverage, integrity, standalone_eligibility, status, output_path, metadata_json
+        ) VALUES ('empty', 'def1', 'empty', 'empty', '[]', '[]', 'runtime-resolved',
+                  'valid', 'full-composite', 'pending', NULL,
+                  '{"symbolic_overrides":{"outfit":"9"}}')
+        """
+    )
+
+    states = load_definition_states(conn, "def1")
+    assert [state.state_id for state in states] == ["s1"]
+
+
 def test_definition_states_use_exact_visual_output_aliases(tmp_path: Path) -> None:
     conn = _database(tmp_path)
     _insert_state(conn, "s1", "0")
@@ -110,6 +131,15 @@ def test_definition_states_use_exact_visual_output_aliases(tmp_path: Path) -> No
     assert states[0].overrides != states[1].overrides
     text = emit_definition_dispatch("ha", states)
     assert "giXS1EmmaOutfit" in text
+
+
+def test_definition_states_ignore_explicitly_unreachable_states(tmp_path: Path) -> None:
+    conn = _database(tmp_path)
+    _insert_state(conn, "s1", "0")
+    _insert_state(conn, "unreachable", "1", status="pending", integrity="invalid-unreachable")
+
+    states = load_definition_states(conn, "def1")
+    assert [state.state_id for state in states] == ["s1"]
 
 
 def test_definition_dispatch_requires_complete_run_and_frontiers(tmp_path: Path) -> None:
@@ -127,6 +157,35 @@ def test_definition_dispatch_requires_complete_run_and_frontiers(tmp_path: Path)
     )
     with pytest.raises(ValueError, match="exhausted exploration frontiers"):
         load_definition_states(conn, "def1")
+
+
+def test_dispatch_accepts_carried_cap_closed_by_target_witnesses(tmp_path: Path) -> None:
+    conn = _database(tmp_path)
+    _insert_state(conn, "s1", "0")
+    conn.execute(
+        """
+        INSERT INTO frontiers(run_id, checkpoint_id, status, reason)
+        VALUES ('run', 'meta:carried_total_cap_exceeded', 'open', 'carried_total_cap_exceeded')
+        """
+    )
+    conn.execute(
+        """
+        UPDATE runs SET metrics_json = json_set(
+            metrics_json,
+            '$.coverage.carried_cap_targets',
+            json('[{"target":"journalPhotoView"}]')
+        ) WHERE run_id = 'run'
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO frontiers(run_id, checkpoint_id, status, reason)
+        VALUES ('run', 'target:journalPhotoView', 'exhausted', 'target witness exhausted')
+        """
+    )
+
+    states = load_definition_states(conn, "def1")
+    assert [state.state_id for state in states] == ["s1"]
 
 
 def test_definition_dispatch_rejects_unrendered_states(tmp_path: Path) -> None:

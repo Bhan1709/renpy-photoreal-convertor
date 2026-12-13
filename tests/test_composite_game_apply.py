@@ -95,6 +95,66 @@ def _fixture(
     return conn, game, source
 
 
+def test_unsafe_screen_extraction_is_retained_natively(tmp_path: Path) -> None:
+    conn, game, source = _fixture(tmp_path, statement="show_screen")
+    source.write_text(
+        "screen inventory:\n"
+        "    hbox:\n"
+        '        add "old.png"\n'
+        '    key "game_menu" action Return("done")\n'
+        "label start:\n"
+        "    call screen inventory\n",
+        encoding="utf-8",
+    )
+    original = source.read_text(encoding="utf-8")
+
+    result = apply_to_game(conn, "run", game)
+    assert result.apply_ready, result.blockers
+    assert result.sources == ()
+    assert source.read_text(encoding="utf-8") == original
+    assert any("scene-group" in item for item in result.unchanged)
+    report = conn.execute(
+        "SELECT blockers_json FROM application_reports WHERE application_id = ?",
+        (result.report_id,),
+    ).fetchone()
+    assert json.loads(report[0]) == []
+
+
+def test_conflicting_global_attribute_dispatch_is_retained_natively(tmp_path: Path) -> None:
+    conn, game, _source = _fixture(
+        tmp_path, same_site=False, attributes=("hb1",), symbolic_overrides={"giXS1EmmaOutfit": "0"}
+    )
+    conn.execute(
+        """
+        UPDATE states SET metadata_json = '{"produced_by":[{"file":"game/a.rpyc","line":200}],"symbolic_overrides":{"giXS1EmmaOutfit":"0"}}'
+        WHERE state_id = 's1'
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO states(
+            state_id, definition_id, state_key, visual_key, attrs_json, components_json,
+            coverage, integrity, standalone_eligibility, status, output_path, metadata_json
+        ) VALUES ('s2', 'def1', 's2', 'visual2', '["hb1"]', '[]', 'runtime-resolved',
+                  'valid', 'full-composite', 'rendered', ?, '{"produced_by":[{"file":"game/a.rpyc","line":100}],"symbolic_overrides":{"giXS1EmmaOutfit":"0"}}')
+        """,
+        (str(game / "composites" / "out2.webp"),),
+    )
+    conn.execute(
+        """
+        INSERT INTO sites(site_id, source_file, source_line, label, statement)
+        VALUES ('site2', 'game/a.rpy', 100, 'other', 'show')
+        """
+    )
+    (game / "composites" / "out2.webp").write_bytes(b"image")
+
+    result = apply_to_game(conn, "run", game)
+    assert result.apply_ready, result.blockers
+    assert result.generated == ()
+    assert any("scene-group" in item for item in result.unchanged)
+    assert not any("duplicate" in blocker for blocker in result.blockers)
+
+
 def test_multi_file_direct_application_is_atomic_and_idempotent(tmp_path: Path) -> None:
     conn, game, source = _fixture(tmp_path)
     original = source.read_text(encoding="utf-8")

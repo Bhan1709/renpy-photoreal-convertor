@@ -13,6 +13,7 @@ SubstitutionStatus = Literal[
     "game-missing",
     "nested-parent",
     "non-visual-noop",
+    "native-retained",
     "gui-filtered",
     "blocked-state",
     "blocked-output",
@@ -22,7 +23,7 @@ SubstitutionStatus = Literal[
 ]
 
 _OUTPUT_REQUIRED = frozenset({"covered", "definition-dispatch", "direct-file", "game-missing", "nested-parent"})
-_ACCEPTED = _OUTPUT_REQUIRED | {"non-visual-noop", "gui-filtered"}
+_ACCEPTED = _OUTPUT_REQUIRED | {"non-visual-noop", "native-retained", "gui-filtered"}
 
 
 @dataclass(frozen=True)

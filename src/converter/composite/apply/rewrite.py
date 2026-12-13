@@ -87,7 +87,13 @@ def rewrite_source(
                 f"({statement} != {record.statement})"
             )
             continue
-        after = before[: len(before) - len(stripped)] + emit_site_statement(record) + (
+        emitted = emit_site_statement(record)
+        if before.rstrip().endswith(":"):
+            # The original statement owns an ATL/transform child block below
+            # it. Retain that block exactly by replacing only the header and
+            # keeping its colon.
+            emitted += ":"
+        after = before[: len(before) - len(stripped)] + emitted + (
             "\n" if before.endswith("\n") else ""
         )
         edits.append(SourceEdit(record.source_file, record.source_line, before, after))

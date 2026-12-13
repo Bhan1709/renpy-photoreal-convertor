@@ -444,6 +444,69 @@ def test_merge_playthrough_states_creates_dynamic_tag(tmp_path: Path) -> None:
     assert new.states[0].state["coverage"] == "playthrough"
 
 
+def test_merge_playthrough_states_preserves_native_empty_dynamic_tag(tmp_path: Path) -> None:
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
+    composites, _summaries = plan_composites(shard)
+    before = len(composites)
+
+    added = merge_playthrough_states(
+        composites,
+        [
+            {
+                "type": "state",
+                "tag": "bgCabins4",
+                "fingerprint": "empty000",
+                "attrs": [],
+                "file": "game/cabins.rpy",
+                "line": 3069,
+                "components": [],
+            }
+        ],
+    )
+
+    assert added == 1
+    assert len(composites) == before + 1
+    native = next(c for c in composites if c.tag == "bgCabins4")
+    assert native.metadata.get("renderable") is False
+    assert native.states[0].state["coverage"] == "playthrough"
+    assert native.states[0].state["renderable"] is False
+    assert native.states[0].components == []
+
+
+def test_playthrough_duplicate_tag_uses_nearest_same_file_site() -> None:
+    from converter.composite.merge import RuntimeComposite, merge_playthrough_states
+
+    def record(line: int) -> RuntimeComposite:
+        return RuntimeComposite(
+            name="q1cg3",
+            tag="q1cg3",
+            kind="screen",
+            character=None,
+            states=[],
+            usages=[{"source_file": "game/a.rpyc", "line": line}],
+            components=[],
+            metadata={"renderable": True},
+        )
+
+    composites = [record(100), record(200)]
+    added = merge_playthrough_states(
+        composites,
+        [
+            {
+                "type": "state",
+                "tag": "q1cg3",
+                "fingerprint": "nearby",
+                "file": "game/a.rpyc",
+                "line": 195,
+                "components": [{"source": "xxx/q1cg3/bg1.jpg", "kind": "file"}],
+            }
+        ],
+    )
+    assert added == 1
+    assert len(composites[1].states) == 1
+    assert not composites[0].states
+
+
 def test_playthrough_frame_sequence_is_native_animation_not_static_dispatch(tmp_path: Path) -> None:
     shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
     composites, _summaries = plan_composites(shard)

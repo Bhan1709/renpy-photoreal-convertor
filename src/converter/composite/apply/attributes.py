@@ -37,7 +37,10 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
         key = (attributes, identity)
         outcome = (state.visual_key, state.output_path)
         if key in seen:
-            if seen[key] != outcome:
+            previous_visual, previous_output = seen[key]
+            same_visual = previous_visual is not None and previous_visual == outcome[0]
+            same_output = previous_output is not None and previous_output == outcome[1]
+            if not (same_visual or same_output):
                 if dynamic:
                     raise ValueError(f"duplicate attribute dispatch state: {attributes or '(base)'}")
                 raise ValueError(f"duplicate static attribute state: {attributes or '(base)'}")
@@ -70,6 +73,15 @@ def emit_attribute_dispatch(
     error_function = f"ce_unmapped_attrs_{prefix}"
     adjust_function = f"ce_adjust_attrs_{prefix}"
     tag = image_name
+    unique: dict[tuple[tuple[str, ...], tuple[tuple[str, str], ...], str | None], DispatchState] = {}
+    for state in states:
+        key = (
+            _canonical(state),
+            tuple(sorted((str(name), str(value)) for name, value in state.overrides.items())),
+            state.visual_key,
+        )
+        unique.setdefault(key, state)
+    states = tuple(unique.values())
     groups: dict[tuple[str, ...], list[DispatchState]] = {}
     for state in states:
         groups.setdefault(_canonical(state), []).append(state)

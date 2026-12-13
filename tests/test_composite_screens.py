@@ -72,6 +72,26 @@ def test_partial_screen_dimensions_evaluate_all_matches_without_default() -> Non
         )
 
 
+def test_partial_screen_uses_only_an_explicit_runtime_base_as_fallback() -> None:
+    base = DispatchState("base", "out/base.webp", grounded_base=True)
+    text = emit_screen_wrapper(
+        "screen gallery:",
+        "    timer 0.1 action Return()",
+        (base, *_states()),
+    )
+    assert "if len(ce_matches_" in text
+    assert f'        add "{state_image_name(base)}"' in text
+    assert "if str(frame) == '0':" in text
+    assert "if str(frame) == '1':" in text
+
+    with pytest.raises(ValueError, match="multiple runtime base states"):
+        emit_screen_wrapper(
+            "screen invalid:",
+            "    pass",
+            (base, DispatchState("base2", "out/base2.webp", grounded_base=True), *_states()),
+        )
+
+
 def test_static_screen_wrapper_supports_one_grounded_output() -> None:
     state = DispatchState("static", "out/static.webp")
     text = emit_screen_wrapper(

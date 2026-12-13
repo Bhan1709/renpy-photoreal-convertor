@@ -12,6 +12,7 @@ from .db import (
     database_checks,
     finalize_run,
     initialize_schema,
+    open_frontiers,
     stable_hash,
     transaction,
 )
@@ -42,6 +43,7 @@ __all__ = [
     "ingest_composites_manifest",
     "ingest_shard",
     "initialize_schema",
+    "open_frontiers",
     "refresh_substitution_matrix",
     "stable_hash",
     "substitution_matrix",

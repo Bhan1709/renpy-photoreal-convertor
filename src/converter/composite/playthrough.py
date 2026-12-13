@@ -72,6 +72,7 @@ init 999 python hide:
     _MAX_INTERACTIONS = int(os.environ.get("RENPY_EXPORT_MAX_INTERACTIONS", "20000"))
     _TIMEOUT_S = float(os.environ.get("RENPY_EXPORT_TIMEOUT_S", "1500"))
     _TARGET_LABEL = os.environ.get("RENPY_EXPORT_TARGET_LABEL", "start")
+    _CHOICE_CAPTION = os.environ.get("RENPY_EXPORT_CHOICE_CAPTION", "")
     _CAPTURE_STORE = os.environ.get("RENPY_EXPORT_CAPTURE_STORE", "0") == "1"
     _STORE_OVERRIDES = json.loads(os.environ.get("RENPY_EXPORT_STORE_OVERRIDES", "{}"))
 
@@ -211,6 +212,49 @@ init 999 python hide:
                 _ce_emit({"type": "error", "error": traceback.format_exc()[-600:]})
         return _orig_say(self)
     renpy.ast.Say.execute = _ce_say_execute
+
+    _orig_renpy_show = renpy.show
+
+    def _ce_show(*args, **kwargs):
+        result = _orig_renpy_show(*args, **kwargs)
+        try:
+            _ce_snapshot_tags()
+        except Exception:
+            _st["errors"] += 1
+            if _st["errors"] <= 5:
+                _ce_emit({"type": "error", "error": traceback.format_exc()[-600:]})
+        return result
+
+    renpy.show = _ce_show
+
+    _orig_show_screen = renpy.show_screen
+
+    def _ce_show_screen(*args, **kwargs):
+        result = _orig_show_screen(*args, **kwargs)
+        try:
+            _ce_snapshot_tags()
+        except Exception:
+            _st["errors"] += 1
+            if _st["errors"] <= 5:
+                _ce_emit({"type": "error", "error": traceback.format_exc()[-600:]})
+        return result
+
+    renpy.show_screen = _ce_show_screen
+
+    for _visual_class in ("Show", "Scene", "TranslateSay"):
+        _orig_visual_execute = getattr(renpy.ast, _visual_class).execute
+
+        def _ce_ast_visual(self, _orig=_orig_visual_execute):
+            result = _orig(self)
+            try:
+                _ce_snapshot_tags()
+            except Exception:
+                _st["errors"] += 1
+                if _st["errors"] <= 5:
+                    _ce_emit({"type": "error", "error": traceback.format_exc()[-600:]})
+            return result
+
+        setattr(getattr(renpy.ast, _visual_class), "execute", _ce_ast_visual)
 
     def _ce_emit(rec):
         f = _st["f"]
@@ -618,6 +662,8 @@ init 999 python hide:
             if _st["tag_counts"].get(name, 0) > 24:
                 continue
             try:
+                if getattr(screen, "child", None) is None:
+                    screen.update()
                 root = getattr(screen, "child", None) or screen
                 comps = []
                 _ce_walk_live(root, 0, comps)
@@ -834,6 +880,12 @@ init 999 python hide:
                 items = (getattr(scr, "scope", None) or {}).get("items") or []
                 if items:
                     it = items[0]
+                    if _CHOICE_CAPTION:
+                        for candidate in items:
+                            caption = str(getattr(candidate, "caption", "") or "")
+                            if _CHOICE_CAPTION.lower() in caption.lower():
+                                it = candidate
+                                break
                     act = getattr(it, "action", None)
                     if act is None and isinstance(it, _CE_DICT):
                         act = it.get("action")
@@ -1015,6 +1067,7 @@ init 999 python hide:
                         "max_interactions": _MAX_INTERACTIONS,
                         "timeout_s": _TIMEOUT_S,
                         "target_label": _TARGET_LABEL,
+                        "choice_caption": _CHOICE_CAPTION,
                         "store_overrides": _STORE_OVERRIDES,
                     })
                     renpy.config.skipping = "fast"
@@ -1022,6 +1075,13 @@ init 999 python hide:
                 return
 
             renpy.config.skipping = "fast"
+
+            if _STORE_OVERRIDES and not _st["target_store_applied"]:
+                # Generated call-return labels may not execute a Label AST
+                # node. Apply the declared target precondition once after the
+                # jump lands, before its first interaction.
+                _ce_apply_store_overrides()
+                _st["target_store_applied"] = True
 
             # Capture-stall guard: a playthrough that stops producing NEW
             # visual states is wandering (HUD time-skips, map loops) — stop
@@ -1127,6 +1187,7 @@ def run_playthrough(
     target_label: str | None = None,
     capture_store: bool = False,
     store_overrides: Mapping[str, Any] | None = None,
+    choice_caption: str | None = None,
 ) -> PlaythroughResult:
     """Run the Mode 2 playthrough capture in a headless Ren'Py worker."""
     # The playthrough hook is Python 3 too — same floor as the export hook.
@@ -1168,6 +1229,7 @@ def run_playthrough(
             "RENPY_EXPORT_MAX_INTERACTIONS": str(int(max_interactions)),
             "RENPY_EXPORT_TIMEOUT_S": str(float(timeout)),
             "RENPY_EXPORT_TARGET_LABEL": target_label or "start",
+            "RENPY_EXPORT_CHOICE_CAPTION": choice_caption or "",
             "RENPY_EXPORT_CAPTURE_STORE": "1" if capture_store else "0",
             "RENPY_EXPORT_STORE_OVERRIDES": json.dumps(
                 dict(store_overrides or {}), sort_keys=True
@@ -1248,6 +1310,7 @@ def run_playthrough_targets(
     max_interactions: int = DEFAULT_MAX_INTERACTIONS,
     timeout: float = DEFAULT_PLAYTHROUGH_TIMEOUT_S,
     target_stores: Mapping[str, Mapping[str, Any]] | None = None,
+    choice_captions: Mapping[str, str] | None = None,
 ) -> list[PlaythroughResult]:
     """Capture independent, full-store witnesses for a sequence of labels."""
     stores = target_stores or {}
@@ -1263,6 +1326,7 @@ def run_playthrough_targets(
                 target_label=label,
                 capture_store=True,
                 store_overrides=dict(stores.get(label) or {}),
+                choice_caption=(choice_captions or {}).get(label),
             )
         )
     return results

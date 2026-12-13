@@ -92,6 +92,46 @@ def _update_definition_metadata(
     return metadata, json.loads(row["raw_json"])
 
 
+def _insert_playthrough_definition(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str,
+    record: dict[str, Any],
+) -> str:
+    """Create a definition proven only by actual playthrough capture."""
+    name = str(record.get("name") or "?")
+    tag = record.get("tag")
+    kind = str(record.get("kind") or "playthrough")
+    definition_key = stable_hash(
+        {"run_id": run_id, "name": name, "tag": tag, "kind": kind}
+    )
+    definition_id = stable_hash(
+        {"kind": "manifest-definition", "run_id": run_id, "key": definition_key}
+    )
+    defined_at = record.get("defined_at") or {}
+    conn.execute(
+        """
+        INSERT INTO definitions(
+            definition_id, definition_key, run_id, name, tag, kind,
+            source_file, source_line, standalone_role, metadata_json, raw_json
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'unknown', ?, ?)
+        """,
+        (
+            definition_id,
+            definition_key,
+            run_id,
+            name,
+            tag,
+            kind,
+            defined_at.get("file"),
+            defined_at.get("line"),
+            canonical_json(record.get("metadata") or {}),
+            canonical_json(record),
+        ),
+    )
+    return definition_id
+
+
 def _normalized_rendered_component(path: str, game_folder: Path | None) -> dict[str, Any]:
     """Convert a rendered absolute path back to the game-relative source."""
     if not game_folder:
@@ -326,15 +366,24 @@ def _ingest_composites_manifest(
             (run_id, name),
         ).fetchall()
         if not definitions:
-            _add_finding(
-                conn,
-                run_id,
-                code="manifest-definition-unmatched",
-                message=f"manifest definition has no shard definition: {name}",
-                evidence={"name": name},
-            )
-            counts["findings"] += 1
-            continue
+            if any(
+                (state.get("state") or {}).get("coverage") == "playthrough"
+                for state in record.get("states") or []
+            ):
+                definition_id = _insert_playthrough_definition(
+                    conn, run_id=run_id, record=record
+                )
+                definitions = [{"definition_id": definition_id}]
+            else:
+                _add_finding(
+                    conn,
+                    run_id,
+                    code="manifest-definition-unmatched",
+                    message=f"manifest definition has no shard definition: {name}",
+                    evidence={"name": name},
+                )
+                counts["findings"] += 1
+                continue
         definition_ids = [str(row["definition_id"]) for row in definitions]
         for definition_id in definition_ids:
             _update_definition_metadata(
@@ -359,11 +408,32 @@ def _ingest_composites_manifest(
                 if candidate_identity == identity
             ]
             if len(matches) != 1:
+                target_definition_id = definition_ids[0]
+                if state_meta.get("coverage") == "playthrough" and len(definition_ids) > 1:
+                    source_file = state_meta.get("file")
+                    source_line = state_meta.get("line")
+                    if source_file and isinstance(source_line, int):
+                        best: tuple[int, str] | None = None
+                        for candidate_id in definition_ids:
+                            for row, _identity in _candidates([candidate_id]):
+                                metadata = _metadata_of(row)
+                                for provenance in metadata.get("produced_by") or []:
+                                    if not isinstance(provenance, dict):
+                                        continue
+                                    if provenance.get("file") != source_file:
+                                        continue
+                                    line = provenance.get("line")
+                                    if not isinstance(line, int):
+                                        continue
+                                    distance = abs(line - source_line)
+                                    if best is None or distance < best[0]:
+                                        best = (distance, candidate_id)
+                        if best is not None:
+                            target_definition_id = best[1]
                 if (
                     not matches
-                    and len(definition_ids) == 1
                     and (
-                        not _candidates(definition_ids)
+                        (len(definition_ids) == 1 and not _candidates(definition_ids))
                         or state_meta.get("coverage") == "playthrough"
                     )
                 ):
@@ -376,22 +446,61 @@ def _ingest_composites_manifest(
                             """
                             SELECT 1 FROM states
                             WHERE definition_id = ?
-                              AND (visual_key = ? OR output_path = ?)
+                              AND visual_key = ?
                               AND integrity IN ('valid', 'game-missing')
                               AND status IN ('rendered', 'cached')
                               AND output_path IS NOT NULL
                             """,
-                            (definition_ids[0], visual_key, output_path),
+                            (target_definition_id, visual_key),
                         ).fetchone()
+                        if visual_twin is None and output_path:
+                            output_rows = conn.execute(
+                                """
+                                SELECT attrs_json, metadata_json FROM states
+                                WHERE definition_id = ?
+                                  AND output_path = ?
+                                  AND integrity IN ('valid', 'game-missing')
+                                  AND status IN ('rendered', 'cached')
+                                """,
+                                (target_definition_id, output_path),
+                            ).fetchall()
+                            expected_attrs = set(state_meta.get("attrs") or [])
+                            expected_overrides = state_meta.get("symbolic_overrides") or {}
+                            for output_row in output_rows:
+                                try:
+                                    output_attrs = set(
+                                        json.loads(output_row["attrs_json"] or "[]")
+                                    )
+                                    output_metadata = json.loads(
+                                        output_row["metadata_json"] or "{}"
+                                    )
+                                except json.JSONDecodeError:
+                                    continue
+                                if (
+                                    output_attrs == expected_attrs
+                                    and (output_metadata.get("symbolic_overrides") or {})
+                                    == expected_overrides
+                                ):
+                                    visual_twin = output_row
+                                    break
                         if visual_twin is not None:
-                            # A rendered raw state already draws this exact
-                            # content. Re-adding the playthrough output would
-                            # duplicate the dispatch condition without adding
-                            # evidence; finalization can use the existing twin.
-                            continue
+                            unresolved = conn.execute(
+                                """
+                                SELECT 1 FROM states
+                                WHERE definition_id = ?
+                                  AND integrity IN ('unknown', 'unresolved', 'unsupported')
+                                LIMIT 1
+                                """,
+                                (target_definition_id,),
+                            ).fetchone()
+                            if unresolved is None:
+                                # A rendered raw state already draws this exact
+                                # content and no unresolved state needs the
+                                # execution witness. Avoid duplicate dispatch.
+                                continue
                     state_id = _insert_manifest_state(
                         conn,
-                        definition_id=definition_ids[0],
+                        definition_id=target_definition_id,
                         manifest_state=manifest_state,
                         components=state_components,
                     )
