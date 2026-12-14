@@ -24,6 +24,7 @@ from converter.composite.merge import (
     RuntimeState,
     ShardData,
     build_unresolved_review,
+    merge_playthrough_states,
     plan_composites,
 )
 from converter.composite.models import ComponentRef
@@ -109,6 +110,250 @@ def test_regression_verdicts_survive_merge(case_id: str) -> None:
         assert is_render_eligible(state.state) is expected["render_eligible"]
         if "manifest_status" in expected:
             assert manifest_status(state.state) == expected["manifest_status"]
+
+
+def test_action_derived_symbolic_states_require_execution_witness() -> None:
+    components = [
+        {"source": "xxx/arsenic/three/bg.jpg", "kind": "file", "zorder": 0},
+        {"source": "xxx/arsenic/three/panel2.5.png", "kind": "file", "zorder": 1},
+        {"source": "xxx/arsenic/three/girls.png", "kind": "file", "zorder": 2},
+        {"source": "xxx/arsenic/three/mask.png", "kind": "file", "zorder": 3},
+    ]
+    symbolic = {
+        "coverage": "runtime-resolved",
+        "state_tag": "v_arXS2Cum_0_arXS2Mask_True_arXS2Panel_2.5_arXS2Plr_False",
+        "symbolic_overrides": {
+            "arXS2Cum": "0",
+            "arXS2Mask": "True",
+            "arXS2Panel": "2.5",
+            "arXS2Plr": "False",
+        },
+        "produced_by": [
+            {
+                "file": "game/social.rpyc",
+                "line": 2715,
+                "label": "_call_resetSummonArsenicAmber_1",
+            }
+        ],
+        "grounded_by": [
+            {
+                "var": "arXS2Plr",
+                "value": "False",
+                "screen": "arXS2",
+                "action": "ToggleVariable",
+            }
+        ],
+        "components": components,
+    }
+    playthrough = {
+        "coverage": "playthrough",
+        "state_tag": "pt_arXS2",
+        "symbolic_overrides": dict(symbolic["symbolic_overrides"]),
+        "file": "game/social.rpyc",
+        "line": 2715,
+        "components": components,
+    }
+    case = {
+        "definitions": [
+            {
+                "name": "arXS2",
+                "tag": "arXS2",
+                "kind": "screen",
+                "components": components,
+                "states": [symbolic, playthrough],
+            }
+        ],
+        "usages": [],
+    }
+    CASES["arXS2-action-expansion-unwitnessed"] = case
+    try:
+        states = _states(_plan("arXS2-action-expansion-unwitnessed")["arXS2"])
+        symbolic_state = next(
+            state
+            for state in states.values()
+            if state.state["coverage"] == "runtime-resolved"
+        )
+        witnessed_state = next(
+            state for state in states.values() if state.state["coverage"] == "playthrough"
+        )
+        assert symbolic_state.state["integrity"]["status"] == "unsupported"
+        assert not is_render_eligible(symbolic_state.state)
+        assert manifest_status(symbolic_state.state) == "skipped"
+        assert witnessed_state.state["integrity"]["status"] == "valid"
+        assert is_render_eligible(witnessed_state.state)
+    finally:
+        del CASES["arXS2-action-expansion-unwitnessed"]
+
+
+def test_nested_only_animation_parts_are_not_standalone() -> None:
+    case_id = "nested-animation-parts"
+    parent_bg = [{"source": "xxx/lola/sex/bg.jpg", "kind": "file"}]
+    panel = [{"source": "xxx/lola/sex/panel1.1.png", "kind": "file"}]
+    CASES[case_id] = {
+        "definitions": [
+            {
+                "name": "loXS7",
+                "tag": "loXS7",
+                "kind": "screen",
+                "uses_images": ["loXS7VagAni"],
+                "components": parent_bg + panel,
+                "states": [{"coverage": "runtime-resolved", "components": parent_bg + panel}],
+            },
+            {
+                "name": "loXS7VagAni",
+                "tag": "loXS7VagAni",
+                "kind": "displayable",
+                "components": panel,
+                "states": [],
+            },
+            {
+                "name": "loXS9",
+                "tag": "loXS9",
+                "kind": "screen",
+                "uses_images": ["loXS9Ani"],
+                "components": parent_bg + panel,
+                "states": [{"coverage": "runtime-resolved", "components": parent_bg + panel}],
+            },
+            {
+                "name": "loXS9Ani",
+                "tag": "loXS9Ani",
+                "kind": "displayable",
+                "components": panel,
+                "states": [],
+            },
+        ],
+        "usages": [],
+    }
+    CASES[case_id]["definitions"][1]["part_of"] = ["loXS7"]
+    CASES[case_id]["definitions"][2]["part_of"] = ["loXS9"]
+    try:
+        composites = _plan(case_id)
+        for name in ("loXS7VagAni", "loXS9Ani"):
+            part = composites[name]
+            assert part.metadata["standalone"]["standalone"] is False
+            assert part.metadata["standalone"]["status"] == "part-only"
+            assert part.metadata["renderable"] is False
+            assert all(not is_render_eligible(state.state) for state in part.states)
+    finally:
+        del CASES[case_id]
+
+
+def test_nested_only_makeup_is_not_standalone() -> None:
+    case_id = "nested-makeup-part"
+    components = [{"source": "chars/amber/makeup.png", "kind": "file"}]
+    CASES[case_id] = {
+        "definitions": [
+            {
+                "name": "amXS1V1",
+                "tag": "amXS1V1",
+                "kind": "screen",
+                "uses_images": ["amXS1Makeup"],
+                "components": components,
+                "states": [{"coverage": "runtime-resolved", "components": components}],
+            },
+            {
+                "name": "amXS1Makeup",
+                "tag": "amXS1Makeup",
+                "kind": "layeredimage",
+                "components": components,
+                "states": [],
+            },
+        ],
+        "usages": [],
+    }
+    try:
+        part = _plan(case_id)["amXS1Makeup"]
+        assert part.metadata["standalone"]["standalone"] is False
+        assert part.metadata["standalone"]["status"] == "part-only"
+        assert part.metadata["renderable"] is False
+        assert all(not is_render_eligible(state.state) for state in part.states)
+    finally:
+        del CASES[case_id]
+
+
+def test_playthrough_witness_promotes_dormant_makeup_to_part_only() -> None:
+    case_id = "nested-makeup-witness"
+    parent_bg = [{"source": "xxx/amber/amXS1V1/bg.jpg", "kind": "file"}]
+    makeup = [{"source": "xxx/amber/amXS1V1/makeup/writing.png", "kind": "file"}]
+    CASES[case_id] = {
+        "definitions": [
+            {
+                "name": "amXS1V1",
+                "tag": "amXS1V1",
+                "kind": "screen",
+                "uses_images": ["amXS1Makeup"],
+                "components": parent_bg,
+                "states": [{"coverage": "runtime-resolved", "components": parent_bg}],
+            },
+            {
+                "name": "amXS1Makeup",
+                "tag": "amXS1Makeup",
+                "kind": "layeredimage",
+                "components": makeup,
+                "states": [],
+            },
+        ],
+        "usages": [],
+    }
+    try:
+        composites, _ = plan_composites(ShardData({}, CASES[case_id]["definitions"], [], []))
+        part = next(rec for rec in composites if rec.name == "amXS1Makeup")
+        assert part.metadata["standalone"]["status"] == "dormant-part"
+
+        merge_playthrough_states(
+            composites,
+            [
+                {
+                    "type": "state",
+                    "tag": "amXS1V1",
+                    "fingerprint": "makeup-witness",
+                    "attrs": [],
+                    "coverage": "playthrough",
+                    "file": "game/eventReplays.rpy",
+                    "line": 1595,
+                    "symbolic_overrides": {"makeupPotionActive": "True"},
+                    "components": parent_bg + makeup,
+                }
+            ],
+        )
+        assert part.metadata["standalone"]["status"] == "part-only"
+        assert part.metadata["standalone"]["parent_inclusion_verified"] is True
+    finally:
+        del CASES[case_id]
+
+
+def test_deXS3_body_switch_is_not_standalone() -> None:
+    case_id = "deXS3-body-switch"
+    components = [{"source": "xxx/denise/3/bg.jpg", "kind": "file"}]
+    CASES[case_id] = {
+        "definitions": [
+            {
+                "name": "deXS3",
+                "tag": "deXS3",
+                "kind": "screen",
+                "components": components,
+                "states": [
+                    {
+                        "coverage": "runtime-resolved",
+                        "state_tag": "v_deXS1Body_2",
+                        "symbolic_overrides": {"deXS1Body": "2"},
+                        "produced_by": [
+                            {"file": "game/eventReplays.rpyc", "line": 8204}
+                        ],
+                        "components": components,
+                    }
+                ],
+            }
+        ],
+        "usages": [],
+    }
+    try:
+        state = _plan(case_id)["deXS3"].states[0]
+        assert state.state["integrity"]["status"] == "invalid-incomplete"
+        assert not is_render_eligible(state.state)
+        assert manifest_status(state.state) == "suppressed-incomplete"
+    finally:
+        del CASES[case_id]
 
 
 def test_invalid_identical_stacks_cannot_become_dedupe_canonicals() -> None:

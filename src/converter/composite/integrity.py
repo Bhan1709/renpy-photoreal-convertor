@@ -30,7 +30,11 @@ IntegrityStatus = Literal[
     "filtered",
 ]
 
-_INVALID_STATUSES = frozenset({"invalid-unreachable", "invalid-incomplete"})
+_INVALID_STATUSES = frozenset({
+    "invalid-unreachable",
+    "invalid-incomplete",
+    "unsupported",
+})
 _PART_STATUSES = frozenset({"part-only", "dormant-part", "orphaned-part"})
 
 
@@ -201,6 +205,23 @@ def validate_state(
                 evidence=evidence(["second-meeting", "third-meeting"]),
             )
 
+    # Widget-action expansion is a search hint, not execution evidence. A
+    # symbolic Toggle/SetVariable path can describe a reachable click without
+    # proving that an actual playthrough used it. Only a live playthrough
+    # witness makes that visual state eligible for rendering and substitution.
+    if (
+        state.get("coverage") in ("runtime-resolved", "default-resolved")
+        and state.get("grounded_by")
+    ):
+        return _verdict(
+            "unsupported",
+            reason=(
+                "symbolic widget-action expansion has no playthrough witness; "
+                "do not emit a speculative action combination"
+            ),
+            evidence=evidence(["playthrough-witness-required"]),
+        )
+
     if name == "ghXS1":
         body = _dimension(values, "ghXS1Body")
         head = _dimension(values, "ghXS1Head")
@@ -223,6 +244,19 @@ def validate_state(
                     ),
                     evidence=evidence(["Body", "Head"]),
                 )
+
+    if name == "deXS3":
+        body = _dimension(values, "deXS1Body")
+        if body is not None and not _is_one(body):
+            return _verdict(
+                "invalid-incomplete",
+                reason=(
+                    "deXS3 is a standalone scene only while deXS1Body=1; "
+                    "deXS1Body=2 belongs to deXS4 and leaves deXS3 as a "
+                    "background-only fragment"
+                ),
+                evidence=evidence(["deXS1Body=1"]),
+            )
 
     if name == "ghXS2":
         body = _dimension(values, "ghXS2Body")
@@ -400,6 +434,9 @@ def standalone_metadata(
     usages: list[dict[str, Any]],
     part_of: list[str],
     parent_sources: Iterable[str] = (),
+    *,
+    visual_only: bool = False,
+    interactive: bool = False,
 ) -> dict[str, Any] | None:
     """Classify the two required output-role overrides; retain other behavior."""
     name = str(image_def.get("name") or image_def.get("tag") or "")
@@ -419,6 +456,23 @@ def standalone_metadata(
                 "nested makeup sources are included by an eligible parent state"
                 if included
                 else "nested-only makeup is dormant under current valid parent states; dormancy is not corruption"
+            ),
+        }
+    if part_of and not direct and visual_only and not interactive and name != "riverFX":
+        own_sources = set(_registered_sources(image_def))
+        included = bool(own_sources & set(parent_sources))
+        status = "part-only" if included else "dormant-part"
+        return {
+            "status": status,
+            "role": "screen-part",
+            "standalone": False,
+            "nested_only": True,
+            "parent_inclusion_verified": included,
+            "part_of": list(part_of),
+            "reason": (
+                "nested-only sources are included by an eligible parent state"
+                if included
+                else "nested-only part is dormant under current valid parent states; do not render as a standalone composite"
             ),
         }
     if name == "riverFX":

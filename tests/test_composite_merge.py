@@ -1113,6 +1113,7 @@ def _part_of_shard_records() -> list[dict]:
             "kind": "screen",
             "components": [],
             "uses_images": ["acorn1Graphic", "butterfly1Purp"],
+            "control_assets": ["acorn1Graphic"],
             "states": [
                 {
                     "attrs": [],

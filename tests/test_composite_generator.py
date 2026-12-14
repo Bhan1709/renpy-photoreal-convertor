@@ -106,6 +106,40 @@ label start:
     assert any(u["statement"] == "show" for u in eileen["usages"])
 
 
+def test_dedupe_output_files_aliases_all_duplicate_paths(tmp_path: Path) -> None:
+    from converter.composite.generator import _dedupe_output_files
+
+    output = tmp_path / "composites"
+    output.mkdir()
+    first = output / "first.webp"
+    second = output / "second.webp"
+    third = output / "third.webp"
+    first.write_bytes(b"same")
+    second.write_bytes(b"same")
+    third.write_bytes(b"unique")
+    records = [
+        {
+            "name": "demo",
+            "output_path": str(second),
+            "states": [
+                {"suffix": "__base", "output_path": str(first)},
+                {"suffix": "__pt_site", "output_path": str(second)},
+            ],
+        }
+    ]
+
+    removed = _dedupe_output_files(records, output)
+
+    assert removed == 1
+    assert first.exists()
+    assert not second.exists()
+    assert third.exists()
+    assert records[0]["output_path"] == str(first.resolve())
+    assert records[0]["states"][0]["output_path"] == str(first.resolve())
+    assert records[0]["states"][1]["output_path"] == str(first.resolve())
+    assert records[0]["states"][1]["duplicate_of"] == "demo__base"
+
+
 def test_skip_reason_distinguishes_all_five_decisions() -> None:
     """Five different decisions must not collapse into one 'no visible
     layers' message (the part_of mislabel hid 102 parts as 'empty')."""

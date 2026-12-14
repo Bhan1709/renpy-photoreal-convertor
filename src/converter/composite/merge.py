@@ -819,6 +819,61 @@ def _infer_playthrough_animations(composites: list[RuntimeComposite]) -> None:
         }
 
 
+def _refresh_standalone_roles(
+    composites: list[RuntimeComposite],
+    definitions: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    """Recompute nested-part roles after all execution witnesses are merged."""
+    by_name = {rec.name: rec for rec in composites}
+    definitions = definitions or {}
+    for rec in composites:
+        parents = rec.metadata.get("part_of") or []
+        image_def = definitions.get(rec.name) or {
+            "name": rec.name,
+            "kind": rec.kind,
+            "components": rec.components,
+        }
+        parent_sources: set[str] = set()
+        parent_control_sources: set[str] = set()
+        visual_only = bool(parents)
+        for parent_name in parents:
+            parent = by_name.get(str(parent_name))
+            if parent is None:
+                visual_only = False
+                continue
+            for state in parent.states:
+                if is_render_eligible(state.state):
+                    parent_sources.update(c.source for c in state.components)
+            if rec.name not in (parent.metadata.get("uses_images") or []):
+                visual_only = False
+                continue
+            parent_control_sources.update(parent.metadata.get("control_assets") or [])
+        standalone = standalone_metadata(
+            image_def,
+            rec.usages,
+            list(parents),
+            parent_sources,
+            visual_only=visual_only,
+            interactive=rec.name in parent_control_sources,
+        )
+        if standalone:
+            rec.metadata["standalone"] = standalone
+            for state in rec.states:
+                state.state["standalone"] = dict(standalone)
+                if standalone.get("standalone") is False:
+                    state.state["renderable"] = False
+        if rec.states and not rec.metadata.get("gui_filtered"):
+            rec.metadata["renderable"] = any(
+                is_render_eligible(state.state) for state in rec.states
+            )
+            if not rec.metadata["renderable"] and any(
+                (state.state.get("integrity") or {}).get("status")
+                in ("invalid-unreachable", "invalid-incomplete")
+                for state in rec.states
+            ):
+                rec.metadata["integrity_suppressed"] = True
+
+
 def merge_playthrough_states(
     composites: list[RuntimeComposite],
     state_records: list[dict[str, Any]],
@@ -965,6 +1020,10 @@ def merge_playthrough_states(
             target.metadata["renderable"] = True
             target.metadata.pop("all_states_unresolved", None)
         added += 1
+    # A witness can make a previously dormant part visible in its parent.
+    # Recompute roles only after every shard has been merged so parent sources
+    # include all playthrough states.
+    _refresh_standalone_roles(composites)
     _infer_playthrough_animations(composites)
     return added
 
@@ -1145,6 +1204,7 @@ def plan_composites(
                 "registry_files": image_def.get("files", []),
                 "uses_images": image_def.get("uses_images") or [],
                 "nested_images": image_def.get("nested_images") or [],
+                "control_assets": image_def.get("control_assets") or [],
                 "defined_at": image_def.get("defined_at"),
                 "site_kind": image_def.get("site_kind"),
                 # Progress-gated (persistent-click) states dropped because
@@ -1282,40 +1342,7 @@ def plan_composites(
                     rec.metadata["renderable"] = False
 
     definitions = {str(d.get("name")): d for d in shard.image_defs}
-    by_name = {rec.name: rec for rec in composites}
-    for rec in composites:
-        image_def = definitions.get(rec.name, {"name": rec.name, "kind": rec.kind})
-        parents = rec.metadata.get("part_of") or []
-        parent_sources: set[str] = set()
-        for parent_name in parents:
-            parent = by_name.get(str(parent_name))
-            if parent is None:
-                continue
-            for state in parent.states:
-                if is_render_eligible(state.state):
-                    parent_sources.update(c.source for c in state.components)
-        standalone = standalone_metadata(
-            image_def, rec.usages, list(parents), parent_sources
-        )
-        if standalone:
-            rec.metadata["standalone"] = standalone
-            for state in rec.states:
-                state.state["standalone"] = dict(standalone)
-                if standalone.get("standalone") is False:
-                    state.state["renderable"] = False
-        if rec.states and not rec.metadata.get("gui_filtered"):
-            # Recompute after integrity, GUI stripping, and standalone-role
-            # validation. Mixed records stay renderable for their valid states;
-            # all-suppressed records remain in the manifest with real states.
-            rec.metadata["renderable"] = any(
-                is_render_eligible(state.state) for state in rec.states
-            )
-            if not rec.metadata["renderable"] and any(
-                (state.state.get("integrity") or {}).get("status")
-                in ("invalid-unreachable", "invalid-incomplete")
-                for state in rec.states
-            ):
-                rec.metadata["integrity_suppressed"] = True
+    _refresh_standalone_roles(composites, definitions)
     return composites, summaries
 
 

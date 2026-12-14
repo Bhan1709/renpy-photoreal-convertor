@@ -110,6 +110,62 @@ def _skip_reason(metadata: Mapping[str, Any]) -> str:
     )
 
 
+def _dedupe_output_files(
+    records: list[dict[str, Any]],
+    output_dir: Path,
+) -> int:
+    """Keep one output path per byte-identical image and alias every reference."""
+    groups: dict[str, list[Path]] = {}
+    for path in sorted(output_dir.rglob("*.webp")):
+        if not path.is_file():
+            continue
+        digest = hashlib.sha256()
+        with path.open("rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                digest.update(chunk)
+        groups.setdefault(digest.hexdigest(), []).append(path.resolve())
+
+    remap: dict[str, Path] = {}
+    for paths in groups.values():
+        if len(paths) < 2:
+            continue
+        keeper = paths[0]
+        for duplicate_path in paths[1:]:
+            remap[str(duplicate_path)] = keeper
+
+    state_by_path: dict[str, str] = {}
+    for record in records:
+        for state in record.get("states") or []:
+            output_path = state.get("output_path")
+            if output_path:
+                state_by_path[str(Path(output_path).resolve())] = (
+                    f"{record.get('name')}{state.get('suffix') or ''}"
+                )
+
+    for record in records:
+        record_path = record.get("output_path")
+        if record_path and str(Path(record_path).resolve()) in remap:
+            record["output_path"] = str(remap[str(Path(record_path).resolve())])
+        for state in record.get("states") or []:
+            state_path = state.get("output_path")
+            if not state_path:
+                continue
+            resolved = str(Path(state_path).resolve())
+            keeper_path = remap.get(resolved)
+            if keeper_path is None:
+                continue
+            state["output_path"] = str(keeper_path)
+            if not state.get("duplicate_of"):
+                state["duplicate_of"] = state_by_path.get(str(keeper_path))
+
+    for duplicate in remap:
+        try:
+            Path(duplicate).unlink()
+        except OSError:
+            pass
+    return len(remap)
+
+
 class CompositeGenerator:
     def __init__(self, config: CompositeConfig):
         self.config = config
@@ -1022,59 +1078,9 @@ class CompositeGenerator:
         # repoint every manifest reference at the kept file. Paths are
         # canonicalized to forward slashes — the manifest records them that
         # way, while task paths carry the OS separator.
-        def _canon(p: str) -> str:
-            return str(p).replace("\\", "/")
-
-        path_to_state: dict[str, tuple[str, str]] = {}
-        for task, rec in zip(sprite_tasks, sprite_recs):
-            for (out_path, _pl), suffix in zip(task["states"], task["suffixes"]):
-                path_to_state.setdefault(_canon(out_path), (str(rec.name), suffix))
-        path_remap: dict[str, str] = {}
-        content_groups: dict[str, list[str]] = {}
-        written = {
-            _canon(out_path)
-            for task in sprite_tasks
-            for out_path, _pl in task["states"]
-        }
-        for out_path in sorted(written):
-            p = Path(out_path)
-            if not p.is_file():
-                continue
-            # Stream the hash: reading whole WebP outputs into memory for
-            # every state multiplied peak RSS on large runs.
-            h = hashlib.sha1()
-            with p.open("rb") as fh:
-                for chunk in iter(lambda: fh.read(1 << 20), b""):
-                    h.update(chunk)
-            digest = h.hexdigest()
-            content_groups.setdefault(digest, []).append(out_path)
-        for group in content_groups.values():
-            if len(group) < 2:
-                continue
-            keeper = group[0]
-            for later in group[1:]:
-                path_remap[later] = keeper
-                try:
-                    Path(later).unlink()
-                except OSError:
-                    pass
-        if path_remap:
-            kept_name = {
-                keeper: path_to_state.get(keeper, ("?", "?"))
-                for keeper in path_remap.values()
-            }
-            for r in records:
-                for st_entry in r.get("states") or []:
-                    op = st_entry.get("output_path")
-                    if op is None or op not in path_remap:
-                        continue
-                    keeper = path_remap[op]
-                    st_entry["output_path"] = keeper
-                    if not st_entry.get("duplicate_of"):
-                        kn, ks = kept_name.get(keeper, ("?", "?"))
-                        st_entry["duplicate_of"] = f"{kn}{ks}"
-                        dedup += 1
-            byte_dups = len(path_remap)
+        byte_dups = _dedupe_output_files(records, cfg.output_dir)
+        if byte_dups:
+            dedup += byte_dups
             kv("Duplicate outputs removed (byte sweep)", str(byte_dups))
 
         # Non-renderable defs (every condition false under game defaults —

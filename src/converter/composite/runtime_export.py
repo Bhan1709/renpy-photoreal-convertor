@@ -2208,7 +2208,7 @@ init 999 python hide:
             getattr(node, "name", "")
             or getattr(displayable, "__name__", "")
         )
-        if node_name in ("imagebutton", "image_button"):
+        if node_name in ("imagebutton", "image_button", "drag"):
             for pair in getattr(node, "keyword", None) or []:
                 if not isinstance(pair, _CE_TUPLE) or len(pair) != 2:
                     continue
@@ -2218,6 +2218,7 @@ init 999 python hide:
                     "selected_idle",
                     "selected_hover",
                     "insensitive",
+                    "child",
                 ):
                     _ce_art_literal(pair[1], out)
         for ch in getattr(node, "children", None) or []:
