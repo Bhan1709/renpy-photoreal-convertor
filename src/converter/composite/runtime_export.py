@@ -32,12 +32,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from .config import CompositeConfig
+from .fingerprint import runtime_fingerprint_source
 
 HOOK_PREFIX = "zzz_converter_export"
 HOOK_FILENAME = f"{HOOK_PREFIX}_hook.rpy"
@@ -92,6 +94,8 @@ init 999 python hide:
     _CE_LIST = builtins.list
     _CE_TUPLE = builtins.tuple
     _CE_DICT = builtins.dict
+
+    # @@PIXEL_FINGERPRINT@@
 
     # Keep the export from writing saves into the staged game. Persistent was
     # already loaded at this point (documented limitation, see plan).
@@ -1148,30 +1152,7 @@ init 999 python hide:
         seen_unresolved_fp: set = set()
 
         def fp_of(comps):
-            # Every visual input must be in the key: two states differing
-            # only by alpha/zoom/flip/crop/anchor render differently, and
-            # collapsing them silently dropped grounded variants.
-            return repr(
-                tuple(
-                    sorted(
-                        (
-                            c.get("source"),
-                            c.get("x"),
-                            c.get("y"),
-                            c.get("zorder"),
-                            c.get("alpha"),
-                            c.get("zoom"),
-                            c.get("zoom_y"),
-                            c.get("flip_x"),
-                            c.get("flip_y"),
-                            tuple(c["crop"]) if c.get("crop") else None,
-                            c.get("xanchor"),
-                            c.get("yanchor"),
-                        )
-                        for c in comps
-                    )
-                )
-            )
+            return pixel_fp(comps)
 
         def add_state(attrs_list, comps, assumed, coverage="runtime-resolved",
                       overrides=None, state_tag="", produced_by=None,
@@ -1693,33 +1674,7 @@ init 999 python hide:
         ]
 
         def _ce_visual_fp(comps):
-            """Rendered-content key: stacking order plus every visual input,
-            IGNORING zorder values and group/attribute metadata (seDef and
-            se9 are different layers of one group but render identically)."""
-            ordered = sorted(
-                comps,
-                key=lambda c: c.get("zorder")
-                if isinstance(c.get("zorder"), int)
-                else 0,
-            )
-            return repr(
-                tuple(
-                    (
-                        c.get("source"),
-                        c.get("x"),
-                        c.get("y"),
-                        c.get("alpha"),
-                        c.get("zoom"),
-                        c.get("zoom_y"),
-                        c.get("flip_x"),
-                        c.get("flip_y"),
-                        tuple(c["crop"]) if c.get("crop") else None,
-                        c.get("xanchor"),
-                        c.get("yanchor"),
-                    )
-                    for c in ordered
-                )
-            )
+            return pixel_fp(comps)
 
         _kept: list = []
         _phantom_fps: set = set()
@@ -1887,6 +1842,40 @@ init 999 python hide:
                 except Exception:
                     pass
         return comps
+
+    def _ce_atl_animation(d):
+        """Declare generic temporal metadata for a direct ATL animation."""
+        current = d
+        atl = None
+        for _depth in range(7):
+            if current is None:
+                break
+            candidate = getattr(current, "atl", None)
+            if candidate is not None and hasattr(candidate, "statements"):
+                atl = candidate
+                break
+            current = getattr(current, "child", None)
+        if atl is None or not _ce_atl_is_animation(atl):
+            return None
+        frames = []
+        for component in _ce_atl_children(atl, 0):
+            source = component.get("source")
+            if source and source not in frames:
+                frames.append(source)
+        representative_sources = []
+        for component in _ce_atl_first_frame(atl, 0):
+            source = component.get("source")
+            if source and source not in representative_sources:
+                representative_sources.append(source)
+        if not frames or not representative_sources:
+            return None
+        return {
+            "role": "animation",
+            "frames": frames,
+            "representative_frame": representative_sources[0],
+            "representative_sources": representative_sources,
+            "repeat": True,
+        }
 
     def _ce_position_room():
         """Available size for a scene-level displayable = the game screen.
@@ -2888,7 +2877,7 @@ init 999 python hide:
         for ch in getattr(node, "children", None) or []:
             _ce_scan_screen_conds(ch, out, depth + 1)
 
-    def _ce_flatten(d, depth=0):
+    def _ce_flatten_impl(d, depth=0):
         """Flatten a displayable into concrete component dicts."""
         if d is None or depth > _MAX_DEPTH:
             return []
@@ -3063,6 +3052,36 @@ init 999 python hide:
             return _ce_apply_transform_props(sub, _ce_transform_props(d))
 
         return [{"source": f, "kind": "file", "x": 0, "y": 0} for f in _ce_files(d)]
+
+    def _ce_flatten(d, depth=0):
+        """Flatten with the control/reference provenance of each component.
+
+        The interaction-preserving applicator keeps ImageButton and Drag
+        displayables live. Their pixels therefore belong to the interaction
+        layer, not to the static screen background. Mark the complete flattened
+        subtree at the control boundary; recursive calls still use the same
+        geometry code above. ImageReference provenance lets the merge associate
+        those pixels with a registered child without guessing from filenames.
+        """
+        comps = _ce_flatten_impl(d, depth)
+        if d is None:
+            return comps
+        cls = _ce_class(d)
+        if cls == "ImageReference":
+            name = getattr(d, "name", None)
+            if name:
+                if isinstance(name, (_CE_LIST, _CE_TUPLE)):
+                    key = tuple(str(p) for p in name)
+                else:
+                    key = tuple(str(name).split())
+                image_name = " ".join(key)
+                for component in comps:
+                    component.setdefault("nested_image", image_name)
+        if cls in ("ImageButton", "Drag"):
+            for component in comps:
+                component["interactive"] = True
+                component.setdefault("control_kind", cls)
+        return comps
 
     def _ce_kind_of(d):
         cls = _ce_class(d)
@@ -4094,28 +4113,24 @@ init 999 python hide:
             if isinstance(name, _CE_TUPLE):
                 attrs = [str(p) for p in name[1:]]
             eff_tag = tag if tag else (str(name[0]) if isinstance(name, _CE_TUPLE) and name else None)
-            ukey = (fn, ln, cls)
-            rec = None
-            if ukey not in _ce_usage_seen:
-                _ce_usage_seen.add(ukey)
-                rec = {
-                    "type": "usage",
-                    "statement": cls.lower(),
-                    "name": _ce_name_str(name),
-                    "expression": expr,
-                    "tag": eff_tag,
-                    "attributes": attrs,
-                    "layer": layer,
-                    "zorder": zorder,
-                    "behind": behind,
-                    "at_list": [str(a) for a in (at_list or [])],
-                    "atl": getattr(n, "atl", None) is not None,
-                    "source_file": fn,
-                    "line": ln,
-                    "label": lab,
-                }
-                if cls == "Scene":
-                    rec["layer"] = getattr(n, "layer", layer)
+            rec = {
+                "type": "usage",
+                "statement": cls.lower(),
+                "name": _ce_name_str(name),
+                "expression": expr,
+                "tag": eff_tag,
+                "attributes": attrs,
+                "layer": layer,
+                "zorder": zorder,
+                "behind": behind,
+                "at_list": [str(a) for a in (at_list or [])],
+                "atl": getattr(n, "atl", None) is not None,
+                "source_file": fn,
+                "line": ln,
+                "label": lab,
+            }
+            if cls == "Scene":
+                rec["layer"] = getattr(n, "layer", layer)
             cum = None
             if cls in ("Show", "Scene") and eff_tag and isinstance(name, _CE_TUPLE) and expr is None:
                 try:
@@ -4144,10 +4159,13 @@ init 999 python hide:
                     pass
                 cum = ()
             if rec is not None:
-                rec["cumulative_attrs"] = [str(a) for a in (cum or ())]
-                if expr is not None and name is None:
-                    rec["dynamic_name"] = True
-                usage_records.append(rec)
+                ukey = (fn, ln, cls, tuple(cum or attrs))
+                if ukey not in _ce_usage_seen:
+                    _ce_usage_seen.add(ukey)
+                    rec["cumulative_attrs"] = [str(a) for a in (cum or ())]
+                    if expr is not None and name is None:
+                        rec["dynamic_name"] = True
+                    usage_records.append(rec)
             if cum is not None and eff_tag and cls in ("Show", "Scene"):
                 snap = {
                     v: tuple(sorted(s, key=repr))
@@ -5621,6 +5639,9 @@ init 999 python hide:
                     "files": _ce_files(disp),
                     "components": [],
                 }
+                animation = _ce_atl_animation(disp)
+                if animation is not None:
+                    rec["animation"] = animation
                 if disp is None:
                     out.write(rec)
                     continue
@@ -6887,7 +6908,10 @@ def runtime_gamedir(config: CompositeConfig) -> Path:
 
 def generated_hook_text() -> str:
     """The exact temporary hook text Ren'Py will compile."""
-    return HOOK_RPY.replace("@@HOOK_VERSION@@", HOOK_VERSION)
+    fingerprint = textwrap.indent(runtime_fingerprint_source(), "    ").rstrip()
+    return HOOK_RPY.replace("@@HOOK_VERSION@@", HOOK_VERSION).replace(
+        "    # @@PIXEL_FINGERPRINT@@", fingerprint
+    )
 
 
 def hook_content_hash() -> str:

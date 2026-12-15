@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
-import json
 import keyword
 from pathlib import Path
 
 from ..storage.db import stable_hash
-from .dispatch import DispatchState, _condition, _relpath, state_image_name
+from .dispatch import (
+    DispatchState,
+    _condition,
+    state_image_definition,
+    state_image_name,
+)
 
 
 def _canonical(state: DispatchState) -> tuple[str, ...]:
@@ -21,7 +25,9 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
         raise ValueError("attribute dispatch requires one valid image tag")
     dynamic = any(state.overrides for state in states)
     dimensions: dict[tuple[str, ...], frozenset[str]] = {}
-    seen: dict[tuple[tuple[str, ...], tuple[tuple[str, str], ...]], tuple[str | None, str]] = {}
+    seen: dict[
+        tuple[tuple[str, ...], tuple[tuple[str, str], ...]], tuple[object, ...]
+    ] = {}
     for state in states:
         attributes = _canonical(state)
         if any(
@@ -35,12 +41,18 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
         dimensions[attributes] = keys
         identity = tuple(sorted((str(key), str(value)) for key, value in state.overrides.items()))
         key = (attributes, identity)
-        outcome = (state.visual_key, state.output_path)
+        outcome = (
+            state.visual_key,
+            state.output_path,
+            state.origin_x,
+            state.origin_y,
+        )
         if key in seen:
-            previous_visual, previous_output = seen[key]
-            same_visual = previous_visual is not None and previous_visual == outcome[0]
-            same_output = previous_output is not None and previous_output == outcome[1]
-            if not (same_visual or same_output):
+            previous = seen[key]
+            same_visual = previous[0] is not None and previous[0] == outcome[0]
+            same_output = previous[1] is not None and previous[1] == outcome[1]
+            same_origin = previous[2:] == outcome[2:]
+            if not same_origin or not (same_visual or same_output):
                 if dynamic:
                     raise ValueError(f"duplicate attribute dispatch state: {attributes or '(base)'}")
                 raise ValueError(f"duplicate static attribute state: {attributes or '(base)'}")
@@ -108,10 +120,7 @@ def emit_attribute_dispatch(
         callback_lines.append(f"        raise Exception({message!r} % ({{{values}}},))")
         callback_lines.append("")
 
-    lines = [
-        f"image {state_image_name(state)} = {json.dumps(_relpath(state.output_path, game_folder))}"
-        for state in states
-    ]
+    lines = [state_image_definition(state, game_folder=game_folder) for state in states]
     lines.extend(
         [
             "",

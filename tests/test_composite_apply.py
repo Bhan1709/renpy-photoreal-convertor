@@ -159,6 +159,26 @@ def test_application_matrix_is_not_ready_when_outputs_are_missing(tmp_path: Path
     assert records_for_definition(matrix, matrix.records[0].definition_id)[0].state_id is not None
 
 
+def test_application_matrix_preserves_selected_state_origin(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    shard = _write_shard(tmp_path / "origin.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    manifest = _manifest_for_valid_sample()
+    manifest["composites"][0]["states"][0]["state"]["render_origin"] = {
+        "x": -5,
+        "y": -2,
+    }
+    manifest_path = tmp_path / "origin-composites.json"
+    manifest_path.write_text(__import__("json").dumps(manifest), encoding="utf-8")
+    ingest_composites_manifest(conn, "run", manifest_path)
+
+    matrix = load_application_matrix(conn, "run")
+    assert matrix.records[0].render_origin == (-5, -2)
+    assert "xoffset=-5, yoffset=-2" in emit_image_definition(matrix.records[0])
+
+
 def test_direct_emitter_preserves_placement_transition_and_image_identity(tmp_path: Path) -> None:
     record = _record(
         layer="master",
@@ -178,6 +198,30 @@ def test_direct_emitter_preserves_placement_transition_and_image_identity(tmp_pa
         "behind bgLake, bgHome at slowdissolve with fade"
     )
     assert emit_direct_site(record).startswith("image ce_")
+
+
+def test_direct_emitter_restores_negative_render_origin() -> None:
+    record = _record(
+        output_path="D:/game/composites/Sam/shifted.webp",
+        reason={"render_origin": {"x": -7, "y": -5}},
+    )
+    assert record.render_origin == (-7, -5)
+    assert emit_image_definition(record) == (
+        f'image {image_name(record)} = Transform('
+        '"composites/Sam/shifted.webp", xoffset=-7, yoffset=-5)'
+    )
+
+
+def test_direct_rewrite_rejects_conflicting_variants_at_one_line() -> None:
+    source = "label start:\n    show ha hb1\n"
+    records = [
+        _record(source_line=2, output_path="out/first.webp"),
+        _record(source_line=2, output_path="out/second.webp"),
+    ]
+    result = rewrite_source(source, records)
+    assert result.edits == ()
+    assert result.source == source
+    assert any("require definition dispatch" in reason for reason in result.blocked)
 
 
 def test_direct_rewrite_is_idempotent_and_preserves_other_statements(tmp_path: Path) -> None:

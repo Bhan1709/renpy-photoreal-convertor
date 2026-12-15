@@ -67,6 +67,19 @@ def test_combined_attribute_dispatch_maps_each_exact_state() -> None:
         )
 
 
+def test_attribute_dispatch_restores_negative_render_origin() -> None:
+    state = DispatchState(
+        "shifted",
+        "out/shifted.webp",
+        {"outfit": "1"},
+        attributes=("yb1",),
+        origin_x=-4,
+        origin_y=-6,
+    )
+    text = emit_attribute_dispatch("you", (state,))
+    assert 'Transform("composites/shifted.webp", xoffset=-4, yoffset=-6)' in text
+
+
 def test_static_attribute_dispatch_rejects_duplicate_and_combined_states() -> None:
     with pytest.raises(ValueError, match="duplicate static attribute state"):
         emit_static_attribute_dispatch(

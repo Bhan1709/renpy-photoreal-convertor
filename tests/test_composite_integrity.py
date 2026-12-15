@@ -137,7 +137,11 @@ def test_gixs1_makeup_is_nested_only_and_dormant_without_parent_inclusion() -> N
         usage for usage in case["usages"] if usage.get("name") == child["name"]
     ]
     standalone = standalone_metadata(
-        child, child_usages, expected["part_of"], parent_sources
+        child,
+        child_usages,
+        expected["part_of"],
+        parent_sources,
+        visual_only=True,
     )
     assert standalone is not None
     assert standalone["standalone"] is expected["standalone"]
@@ -174,6 +178,76 @@ def test_riverfx_is_a_three_frame_scene_overlay_and_keeps_one_representative() -
     assert standalone["role"] == expected["role"]
     assert standalone["standalone"] is True
     assert standalone["full_static_scene"] is False
+
+
+def test_generic_animation_keeps_the_complete_first_frame_stack() -> None:
+    definition = {
+        "name": "genericFX",
+        "tag": "genericFX",
+        "kind": "displayable",
+        "animation": {
+            "role": "animation",
+            "frames": ["fx/a.png", "fx/detail-a.png", "fx/b.png"],
+            "representative_frame": "fx/a.png",
+            "representative_sources": ["fx/a.png", "fx/detail-a.png"],
+            "repeat": True,
+        },
+    }
+    animation = animation_metadata(definition)
+    assert animation is not None
+    components = [
+        SimpleNamespace(source=source)
+        for source in ("fx/a.png", "fx/detail-a.png", "fx/b.png")
+    ]
+    assert [
+        component.source
+        for component in representative_components(components, animation)
+    ] == ["fx/a.png", "fx/detail-a.png"]
+    standalone = standalone_metadata(
+        definition,
+        [{"statement": "show", "name": "genericFX"}],
+        [],
+    )
+    assert standalone is not None
+    assert standalone["role"] == "animation"
+    assert standalone["standalone"] is True
+
+
+def test_animation_is_not_inferred_from_a_legacy_image_name() -> None:
+    assert animation_metadata(
+        {
+            "name": "riverFX",
+            "files": ["bgs/river/river1.png", "bgs/river/river2.png"],
+        }
+    ) is None
+
+
+def test_ghxs2_uses_the_real_body_dimension_for_full_and_fragment_states() -> None:
+    definition = {"name": "ghXS2", "tag": "ghXS2", "kind": "screen"}
+    full = validate_state(
+        definition,
+        {
+            "symbolic_overrides": {"ghXS1Body": "1", "ghXS1Head": "1"},
+            "components": [{"source": "xxx/gh/body.png", "kind": "file"}],
+        },
+    )
+    fragment = validate_state(
+        definition,
+        {
+            "symbolic_overrides": {"ghXS1Body": "0", "ghXS1Head": "1"},
+            "components": [{"source": "xxx/gh/head1.png", "kind": "file"}],
+        },
+    )
+    assert full["status"] == "valid"
+    assert fragment["status"] == "invalid-incomplete"
+
+
+def test_validator_contains_no_game_specific_name_or_site_branches() -> None:
+    import inspect
+
+    source = inspect.getsource(validate_state)
+    for name in ("giXS1", "ghXS1", "deXS3", "ghXS2", "q1cg3"):
+        assert name not in source
 
 
 def test_transparent_optional_overlay_is_not_treated_as_corruption() -> None:

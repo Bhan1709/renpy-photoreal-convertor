@@ -260,7 +260,7 @@ def finalize_run(conn: sqlite3.Connection, run_id: str, *, require_apply_ready: 
         blockers.append(f"{error_count} worker error record(s)")
     unresolved_rows = conn.execute(
         """
-        SELECT s.state_id, s.definition_id FROM states s
+        SELECT s.state_id, s.definition_id, s.metadata_json FROM states s
         JOIN definitions d ON d.definition_id = s.definition_id
         WHERE d.run_id = ? AND s.integrity IN ('unknown', 'unresolved', 'unsupported')
           AND NOT EXISTS (
@@ -277,6 +277,15 @@ def finalize_run(conn: sqlite3.Connection, run_id: str, *, require_apply_ready: 
     witness_aliases: dict[str, dict[str, tuple[str, str]]] = {}
     unresolved_states = 0
     for row in unresolved_rows:
+        try:
+            metadata = json.loads(row["metadata_json"] or "{}")
+        except json.JSONDecodeError:
+            metadata = {}
+        if metadata.get("grounded_by"):
+            # Symbolic widget-action expansion is a search hint, not an
+            # execution state. It stays visible in audit output but cannot
+            # veto an otherwise witnessed definition dispatch.
+            continue
         definition_id = str(row["definition_id"])
         if definition_id not in witness_aliases:
             witness_aliases[definition_id] = execution_witness_aliases(

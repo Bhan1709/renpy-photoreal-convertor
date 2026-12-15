@@ -510,6 +510,58 @@ def test_rendered_playthrough_components_normalize_to_game_sources(tmp_path: Pat
     }
 
 
+def test_grounded_search_expansion_does_not_veto_witnessed_dispatch(
+    tmp_path: Path,
+) -> None:
+    from converter.composite.apply.dispatch import load_definition_states
+
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records[1]["states"].append(
+        {
+            "state_tag": "speculative-action",
+            "coverage": "runtime-resolved",
+            "integrity": "unsupported",
+            "renderable": False,
+            "grounded_by": {"kind": "widget-action"},
+            "components": [{"source": "a/speculative.png", "kind": "file"}],
+        }
+    )
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "grounded-search.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    assert result.blocked_usages == 0
+    finalized = finalize_run(conn, "run")
+    assert finalized.lifecycle == "complete"
+    assert finalized.apply_ready is True
+    definition_id = conn.execute(
+        "SELECT definition_id FROM definitions"
+    ).fetchone()[0]
+    assert len(load_definition_states(conn, definition_id)) == 1
+
+    with transaction(conn):
+        conn.execute(
+            """
+            INSERT INTO states(
+                state_id, definition_id, state_key, visual_key, attrs_json,
+                components_json, coverage, integrity, standalone_eligibility,
+                status, metadata_json
+            ) VALUES (
+                'other-unsupported', ?, 'other-unsupported', 'other-visual', '[]',
+                '[{"source":"a/other.png","kind":"file"}]', 'unresolved', 'unsupported',
+                'full-composite', 'pending', '{"unsupported_reason":"still unknown"}'
+            )
+            """,
+            (definition_id,),
+        )
+    finalized = finalize_run(conn, "run")
+    assert finalized.lifecycle == "partial"
+    assert finalized.blockers == ("1 unresolved/unsupported state(s)",)
+
+
 def test_cap_frontier_closes_only_with_exhausted_target_witnesses(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     with transaction(conn):
@@ -607,6 +659,56 @@ def test_same_site_execution_witness_aliases_unresolved_state(tmp_path: Path) ->
     assert states[0].overrides == {"haXS2Cum": "0"}
 
 
+def test_same_site_runtime_resolved_state_aliases_unresolved_state(
+    tmp_path: Path,
+) -> None:
+    from converter.composite.storage.evidence import execution_witness_aliases
+
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = [
+        {
+            "attrs": ["hb1"],
+            "coverage": "unresolved",
+            "integrity": "unresolved",
+            "renderable": False,
+            "produced_by": [
+                {"file": "game/a.rpyc", "line": 100, "label": "start"}
+            ],
+            "components": [{"source": "a/body.png", "kind": "file"}],
+        },
+        {
+            "attrs": ["hb1"],
+            "coverage": "runtime-resolved",
+            "integrity": "valid",
+            "status": "rendered",
+            "output_path": "out/ha__runtime_witness.webp",
+            "produced_by": [
+                {"file": "game/a.rpyc", "line": 102, "label": "start"}
+            ],
+            "symbolic_overrides": {"introModel1Head": "2"},
+            "components": [{"source": "a/body.png", "kind": "file"}],
+        },
+    ]
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "runtime-witness.ndjson", records)
+    ingest_shard(conn, "run", shard)
+    definition_id = conn.execute(
+        "SELECT definition_id FROM definitions WHERE name = 'ha'"
+    ).fetchone()[0]
+    unresolved_id = conn.execute(
+        "SELECT state_id FROM states WHERE coverage = 'unresolved'"
+    ).fetchone()[0]
+    target_id = conn.execute(
+        "SELECT state_id FROM states WHERE coverage = 'runtime-resolved'"
+    ).fetchone()[0]
+
+    assert execution_witness_aliases(conn, definition_id)[unresolved_id] == (
+        "out/ha__runtime_witness.webp",
+        target_id,
+    )
+
+
 def test_unlinked_duplicate_name_uses_statement_compatible_definition() -> None:
     from converter.composite.storage.matrix import _resolve_usage_definition_id
 
@@ -651,6 +753,32 @@ def test_dispatch_allows_distinct_sites_but_not_same_site_conflict() -> None:
     identical_output = state("right", 10, "v2")
     identical_output["row"]["output_path"] = "out/left.webp"
     assert _dispatch_ineligibility([state("left", 10, "v1"), identical_output]) is None
+
+
+def test_shared_site_attribute_variants_use_definition_dispatch(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first, _default = records[1]["states"]
+    second = json.loads(json.dumps(first))
+    second["attrs"] = ["hb2"]
+    second["state_tag"] = "hb2"
+    second["output_path"] = "out/ha__hb2.webp"
+    records[1]["states"] = [first, second]
+    variant_usage = json.loads(json.dumps(records[2]))
+    variant_usage["name"] = "ha hb2"
+    variant_usage["attributes"] = ["hb2"]
+    variant_usage["cumulative_attrs"] = ["hb2"]
+    records.insert(3, variant_usage)
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "shared-site-variants.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    rows = substitution_matrix(conn, "run")
+    assert len(rows) == 2
+    assert result.blocked_usages == 0
+    assert {row["status"] for row in rows} == {"definition-dispatch"}
+    assert {row["cumulative_attrs"][0] for row in rows} == {"hb1", "hb2"}
 
 
 def test_static_playthrough_conflict_uses_base_or_native_screen(tmp_path: Path) -> None:
@@ -845,6 +973,89 @@ def test_duplicate_definition_playthrough_uses_nearest_site(tmp_path: Path) -> N
     assert created["output_path"] == "out/playthrough.webp"
 
 
+def test_manifest_identity_routes_same_name_outputs_to_one_definition(
+    tmp_path: Path,
+) -> None:
+    from converter.composite.fingerprint import composite_identity
+
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first = records[1]
+    second = json.loads(json.dumps(first))
+    second["kind"] = "screen"
+    records.insert(2, second)
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "identified-duplicates.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    manifest = {"schema": 2, "composites": []}
+    for ordinal, (kind, output) in enumerate(
+        (("layeredimage", "out/first.webp"), ("screen", "out/second.webp"))
+    ):
+        record = _manifest_for_valid_sample()["composites"][0]
+        record["composite_id"] = composite_identity("ha", kind, None, ordinal)
+        record["kind"] = kind
+        record["states"][0]["output_path"] = output
+        manifest["composites"].append(record)
+    manifest_path = tmp_path / "identified-composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    stats = ingest_composites_manifest(conn, "run", manifest_path)
+    assert stats.states_matched == 2
+    assert stats.findings == 0
+    rows = conn.execute(
+        """
+        SELECT d.kind, s.output_path FROM states s
+        JOIN definitions d ON d.definition_id = s.definition_id
+        WHERE s.attrs_json = '["hb1"]'
+        """
+    ).fetchall()
+    assert {row["kind"]: row["output_path"] for row in rows} == {
+        "layeredimage": "out/first.webp",
+        "screen": "out/second.webp",
+    }
+
+
+def test_manifest_creates_nonvisual_empty_state_with_changed_coverage(
+    tmp_path: Path,
+) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = [
+        {
+            "state_tag": "default",
+            "coverage": "runtime-resolved",
+            "components": [],
+        }
+    ]
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "raw-empty.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    manifest = _manifest_for_valid_sample()
+    entry = manifest["composites"][0]["states"][0]
+    entry["state"] = {
+        "state_tag": "default",
+        "coverage": "empty",
+        "renderable": False,
+    }
+    entry["status"] = "skipped"
+    entry["output_path"] = None
+    manifest_path = tmp_path / "empty-composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    stats = ingest_composites_manifest(conn, "run", manifest_path)
+    assert stats.states_created == 1
+    assert stats.findings == 0
+    state = conn.execute(
+        "SELECT coverage, status, output_path FROM states WHERE coverage = 'empty'"
+    ).fetchone()
+    assert dict(state) == {
+        "coverage": "empty",
+        "status": "skipped",
+        "output_path": None,
+    }
+
+
 def test_output_path_dedupe_requires_same_dispatch_identity(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()
@@ -894,6 +1105,7 @@ def test_rendered_invalid_manifest_state_is_suppressed(tmp_path: Path) -> None:
     record = manifest["composites"][0]
     record["name"] = record["tag"] = "ghXS1"
     record["states"][0]["state"]["state_tag"] = "bad"
+    record["states"][0]["state"]["renderable"] = False
     record["states"][0]["state"]["attrs"] = []
     record["states"][0]["state"]["symbolic_overrides"] = {
         "ghXS1Body": "1",
@@ -1296,6 +1508,131 @@ def test_valid_pending_state_uses_exact_visual_output_alias(tmp_path: Path) -> N
     assert states[0].overrides != states[1].overrides
 
 
+def test_same_visual_different_overrides_remain_dispatch_states(tmp_path: Path) -> None:
+    """Identical pixels may alias, but their exact conditions must survive."""
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first = records[1]["states"][0]
+    first["attrs"] = []
+    first["symbolic_overrides"] = {"outfit": "0"}
+    records[1]["states"] = [first]
+    records[2]["attributes"] = []
+    records[2]["name"] = "ha"
+    records = [record for record in records if record["type"] != "error"]
+    shard = _write_shard(tmp_path / "same_visual_dispatch.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+
+    manifest = _manifest_for_valid_sample()
+    rendered = manifest["composites"][0]["states"][0]
+    rendered["state"].update(
+        {
+            "coverage": "playthrough",
+            "attrs": [],
+            "symbolic_overrides": {"outfit": "0"},
+        }
+    )
+    rendered["components"] = first["components"]
+    aliased = json.loads(json.dumps(rendered))
+    aliased["suffix"] = "__pt_outfit1"
+    aliased["state"]["symbolic_overrides"] = {"outfit": "1"}
+    manifest["composites"][0]["states"].append(aliased)
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    stats = ingest_composites_manifest(conn, "run", manifest_path)
+    assert stats.states_created == 1
+    result = refresh_substitution_matrix(conn, "run")
+    assert result.blocked_usages == 0
+    assert finalize_run(conn, "run", require_apply_ready=True).apply_ready
+
+    from converter.composite.apply.dispatch import load_definition_states
+
+    definition_id = conn.execute(
+        "SELECT definition_id FROM definitions WHERE name = 'ha'"
+    ).fetchone()[0]
+    states = load_definition_states(conn, definition_id)
+    assert {state.overrides.get("outfit") for state in states} == {"0", "1"}
+    assert states[0].output_path == states[1].output_path
+
+
+def test_playthrough_identity_preserves_distinct_visuals_without_overrides(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first = records[1]["states"][0]
+    first.update({"attrs": [], "coverage": "playthrough", "symbolic_overrides": {}})
+    records[1]["states"] = [first]
+    records[2]["attributes"] = []
+    records[2]["name"] = "ha"
+    records = [record for record in records if record["type"] != "error"]
+    assert ingest_shard(conn, "run", _write_shard(tmp_path / "visuals.ndjson", records)).complete
+
+    manifest = _manifest_for_valid_sample()
+    rendered = manifest["composites"][0]["states"][0]
+    rendered["state"].update(
+        {"coverage": "playthrough", "attrs": [], "symbolic_overrides": {}}
+    )
+    rendered["components"] = first["components"]
+    other = json.loads(json.dumps(rendered))
+    other["suffix"] = "__pt_other"
+    other["output_path"] = "out/other.webp"
+    other["components"] = [{"source": "a/head2.png", "kind": "file", "zorder": 1}]
+    manifest["composites"][0]["states"].append(other)
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    stats = ingest_composites_manifest(conn, "run", manifest_path)
+    assert stats.states_created == 1
+    rows = conn.execute(
+        """
+        SELECT output_path FROM states
+        WHERE coverage = 'playthrough' ORDER BY output_path
+        """
+    ).fetchall()
+    assert [row["output_path"] for row in rows] == ["out/ha__hb1.webp", "out/other.webp"]
+
+
+def test_manifest_match_canonicalizes_stripped_playthrough_components(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first = records[1]["states"][0]
+    first.update({"attrs": [], "coverage": "playthrough", "symbolic_overrides": {}})
+    records[1]["states"] = [first]
+    records[1]["kind"] = "screen"
+    records[1]["control_assets"] = ["a/head1.png"]
+    records[2]["statement"] = "show_screen"
+    records[2]["attributes"] = []
+    records[2]["name"] = "ha"
+    records = [record for record in records if record["type"] != "error"]
+    assert ingest_shard(conn, "run", _write_shard(tmp_path / "stripped.ndjson", records)).complete
+
+    manifest = _manifest_for_valid_sample()
+    record = manifest["composites"][0]
+    record["kind"] = "screen"
+    record["metadata"]["interaction_control_sources"] = ["a/head1.png"]
+    rendered = record["states"][0]
+    rendered["state"].update(
+        {"coverage": "playthrough", "attrs": [], "symbolic_overrides": {}}
+    )
+    rendered["components"] = [first["components"][0]]
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    stats = ingest_composites_manifest(conn, "run", manifest_path)
+    assert stats.states_created == 0
+    assert stats.states_matched == 1
+    row = conn.execute(
+        "SELECT components_json, visual_key FROM states WHERE coverage = 'playthrough'"
+    ).fetchone()
+    assert json.loads(row["components_json"]) == [first["components"][0]]
+
+    from converter.composite.storage.db import stable_hash
+    from converter.composite.storage.ingest import visual_components
+
+    assert row["visual_key"] == stable_hash(
+        visual_components([first["components"][0]])
+    )
+
+
 def test_static_screen_uses_interaction_preserving_wrapper(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()
@@ -1343,6 +1680,57 @@ def test_multi_state_screen_requires_complete_background_dispatch(tmp_path: Path
     assert row["status"] == "definition-dispatch"
     assert row["strategy"] == "screen-wrapper"
     assert len(row["reason"]["dispatch_state_ids"]) == 2
+
+
+def test_conflicting_screen_visuals_are_retained_natively(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first = records[1]["states"][0]
+    first["attrs"] = []
+    first["symbolic_overrides"] = {"frame": "0"}
+    second = dict(first)
+    second["output_path"] = "out/conflict.webp"
+    second["components"] = [{"source": "a/other.png", "kind": "file", "zorder": 0}]
+    records[1]["states"] = [first, second]
+    records[1]["kind"] = "screen"
+    records[1]["name"] = records[1]["tag"] = "ghXS1"
+    records[2]["statement"] = "show_screen"
+    records[2]["name"] = records[2]["tag"] = "ghXS1"
+    records[2]["attributes"] = []
+    records = [record for record in records if record["type"] != "error"]
+    assert ingest_shard(conn, "run", _write_shard(tmp_path / "conflict.ndjson", records)).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "native-retained"
+    assert row["strategy"] == "scene-group"
+    assert "conflicting visuals" in row["reason"]["reason"]
+
+
+def test_manifest_empty_playthrough_components_are_authoritative(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records = [record for record in records if record["type"] != "error"]
+    assert ingest_shard(conn, "run", _write_shard(tmp_path / "empty.ndjson", records)).complete
+
+    manifest = _manifest_for_valid_sample()
+    record = manifest["composites"][0]
+    record["components"] = [{"source": "a/stale-definition.png", "kind": "file"}]
+    state = record["states"][0]
+    state["state"].update({"coverage": "playthrough", "interaction_only": True})
+    state["components"] = []
+    state["status"] = "skipped"
+    state["output_path"] = None
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    ingest_composites_manifest(conn, "run", manifest_path)
+
+    row = conn.execute(
+        "SELECT components_json FROM states WHERE coverage = 'playthrough'"
+    ).fetchone()
+    assert json.loads(row["components_json"]) == []
 
 
 def test_static_attribute_states_use_attribute_dispatch(tmp_path: Path) -> None:
@@ -1619,6 +2007,60 @@ def test_native_animated_overlay_is_retained_as_scene_group(tmp_path: Path) -> N
     row = substitution_matrix(conn, "run")[0]
     assert result.blocked_usages == 1
     assert row["status"] == "blocked-asset"
+
+
+def test_missing_required_components_retain_native_definition(tmp_path: Path) -> None:
+    from converter.composite.storage.matrix import _native_incomplete_scene_result
+
+    result = _native_incomplete_scene_result(
+        {
+            "states": [
+                {
+                    "row": {
+                        "output_path": None,
+                        "error": "missing components: bgs/museum/bgMuseum.jpg",
+                        "integrity": "valid",
+                        "components_json": "[]",
+                    },
+                    "metadata": {},
+                }
+            ]
+        },
+        tmp_path,
+    )
+    assert result is not None
+    assert result[:3] == (
+        "native-retained",
+        "scene-group",
+        None,
+    )
+
+
+def test_native_generic_animation_is_retained_as_scene_group(tmp_path: Path) -> None:
+    from converter.composite.storage.matrix import _native_animation_result
+
+    game = tmp_path / "game"
+    (game / "fx").mkdir(parents=True)
+    (game / "fx/a.png").write_bytes(b"fake")
+    (game / "fx/b.png").write_bytes(b"fake")
+    result = _native_animation_result(
+        {
+            "metadata": {
+                "animation": {
+                    "role": "animation",
+                    "frames": ["fx/a.png", "fx/b.png"],
+                    "representative_frame": "fx/a.png",
+                    "full_animation_exported": False,
+                    "full_static_scene": False,
+                },
+                "standalone": {"standalone": True, "role": "animation"},
+            }
+        },
+        game,
+    )
+    assert result is not None
+    assert result[:2] == ("direct-file", "scene-group")
+    assert result[2].replace("\\", "/").endswith("fx/a.png")
 
 
 def test_native_screen_without_visual_dependencies_is_nonvisual(tmp_path: Path) -> None:

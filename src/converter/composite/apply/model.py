@@ -75,6 +75,16 @@ class SubstitutionRecord:
         )
 
     @property
+    def render_origin(self) -> tuple[int, int]:
+        raw = self.reason.get("render_origin") or {}
+        if not isinstance(raw, dict):
+            raise TypeError(f"invalid render origin for {self.usage_id}")
+        try:
+            return int(raw.get("x", 0) or 0), int(raw.get("y", 0) or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"invalid render origin for {self.usage_id}") from exc
+
+    @property
     def apply_eligible(self) -> bool:
         if self.status not in _ACCEPTED:
             return False

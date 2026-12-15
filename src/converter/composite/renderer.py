@@ -41,6 +41,10 @@ class RenderResult:
     # an unresolvable image reference). Reported so nothing is dropped
     # silently.
     skipped_components: list[str] | None = None
+    # Game-space origin of the output canvas. Negative values mean the
+    # renderer shifted the stack into non-negative space to avoid clipping.
+    origin_x: int = 0
+    origin_y: int = 0
 
 
 # WebP output profile (P1.2): fast defaults, tunable via CLI
@@ -262,6 +266,10 @@ def _render_vips(layers: list[tuple[Path, tuple[int, int], float | None, float |
         im = _ensure_rgba_vips(im)
         x, y = _apply_anchor(x, y, im.width, im.height, xa, ya)
         imgs.append((im, x, y, p))
+    ox = min([0] + [x for _im, x, _y, _p in imgs])
+    oy = min([0] + [y for _im, _x, y, _p in imgs])
+    if ox or oy:
+        imgs = [(im, x - ox, y - oy, p) for im, x, y, p in imgs]
     w = max(x + im.width for im, x, y, _ in imgs)
     h = max(y + im.height for im, x, y, _ in imgs)
     canvas = pyvips.Image.black(w, h, bands=4).cast("uchar")
@@ -274,7 +282,13 @@ def _render_vips(layers: list[tuple[Path, tuple[int, int], float | None, float |
         _write_webp(canvas, out_path, *webp_profile())
     else:
         canvas.write_to_file(str(out_path), compression=6, strip=True)
-    return RenderResult(output_path=out_path, status="rendered", rendered_components=[str(p) for _, _, _, p in imgs])
+    return RenderResult(
+        output_path=out_path,
+        status="rendered",
+        rendered_components=[str(p) for _, _, _, p in imgs],
+        origin_x=ox,
+        origin_y=oy,
+    )
 
 
 def _render_pillow(layers: list[tuple[Path, tuple[int, int], float | None, float | None]], out_path: Path) -> RenderResult:
@@ -285,6 +299,10 @@ def _render_pillow(layers: list[tuple[Path, tuple[int, int], float | None, float
         im = Image.open(p).convert("RGBA")
         x, y = _apply_anchor(x, y, im.width, im.height, xa, ya)
         opened.append((im, x, y, p))
+    ox = min([0] + [x for _im, x, _y, _p in opened])
+    oy = min([0] + [y for _im, _x, y, _p in opened])
+    if ox or oy:
+        opened = [(im, x - ox, y - oy, p) for im, x, y, p in opened]
     w = max(x + im.width for im, x, y, _ in opened)
     h = max(y + im.height for im, x, y, _ in opened)
     canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -295,7 +313,13 @@ def _render_pillow(layers: list[tuple[Path, tuple[int, int], float | None, float
         canvas.save(out_path, format="WEBP", quality=90, method=6)
     else:
         canvas.save(out_path)
-    return RenderResult(output_path=out_path, status="rendered", rendered_components=[str(p) for _, _, _, p in opened])
+    return RenderResult(
+        output_path=out_path,
+        status="rendered",
+        rendered_components=[str(p) for _, _, _, p in opened],
+        origin_x=ox,
+        origin_y=oy,
+    )
 
 
 def render_file_stack(
@@ -314,18 +338,23 @@ def render_file_stack(
             layers.append((pth, _pos_from_component(comp), comp.xanchor, comp.yanchor))
         else:
             missing.append(comp.source)
+    if missing:
+        return RenderResult(
+            output_path=None,
+            status="error",
+            error="missing components: " + ", ".join(missing[:8]),
+        )
     if not layers:
-        err = "no renderable file components"
-        if missing:
-            err += "; missing: " + ", ".join(missing[:8])
-        return RenderResult(output_path=None, status="skipped", error=err)
+        return RenderResult(
+            output_path=None,
+            status="skipped",
+            error="no renderable file components",
+        )
     try:
         if HAS_PYVIPS:
             rr = _render_vips(layers, out_path)
         else:
             rr = _render_pillow(layers, out_path)
-        if missing and rr.status == "rendered":
-            rr.error = "missing components: " + ", ".join(missing[:8])
         return rr
     except Exception as exc:  # noqa: BLE001
         return RenderResult(output_path=None, status="error", error=str(exc))
@@ -397,13 +426,15 @@ def _prep_placement(
     _zoom = placement.get("zoom")
     _zoom_y = placement.get("zoom_y")
     _alpha = placement.get("alpha")
+    zoom_key = float(_zoom) if _zoom is not None else 1.0
+    zoom_y_key = float(_zoom_y) if _zoom_y is not None else zoom_key
     cache_key = (
         key,
         placement.get("crop"),
         bool(placement.get("flip_x")),
         bool(placement.get("flip_y")),
-        float(_zoom) if _zoom else 0.0,
-        float(_zoom_y) if _zoom_y else 0.0,
+        zoom_key,
+        zoom_y_key,
         float(_alpha) if _alpha is not None and float(_alpha) < 1.0 else None,
     )
     if cache is not None and cache_key in cache:
@@ -423,11 +454,17 @@ def _prep_placement(
         img = img.flip("vertical")
     zoom = placement.get("zoom")
     zoom_y = placement.get("zoom_y")
-    if zoom or zoom_y:
+    if zoom is not None or zoom_y is not None:
         # `zoom 2` scales both axes, `yzoom 2` scales height only. libvips
-        # resize takes separate horizontal/vertical scales.
-        zx = float(zoom) if zoom else 1.0
-        zy = float(zoom_y) if zoom_y else zx
+        # resize takes separate horizontal/vertical scales. zoom 0 is
+        # invisible, not a request to retain the original size.
+        zx = float(zoom) if zoom is not None else 1.0
+        zy = float(zoom_y) if zoom_y is not None else zx
+        if zx == 0.0 or zy == 0.0:
+            img = pyvips.Image.black(1, 1, bands=4).cast("uchar")
+            if cache is not None:
+                cache[cache_key] = img
+            return img
         try:
             img = img.resize(zx, vscale=zy)
         except TypeError:
@@ -498,6 +535,8 @@ def _composite_memory(
             output_path=out_path,
             status="rendered",
             rendered_components=[key for _img, _x, _y, key in prepped],
+            origin_x=ox,
+            origin_y=oy,
         )
     except Exception as exc:  # noqa: BLE001
         return RenderResult(output_path=None, status="error", error=str(exc))
@@ -569,6 +608,19 @@ def render_sprite_task(
     for idx in range(lo, hi):
         state = all_states[idx]
         out_path = Path(state[0])
+        missing = missing_by_state.get(idx, [])
+        if missing:
+            results.append(
+                {
+                    "index": idx,
+                    "output_path": None,
+                    "status": "error",
+                    "error": "missing components: " + ", ".join(missing[:8]),
+                    "rendered_components": [],
+                    "timing": {"decode_s": round(decode_s, 4), "state_s": 0.0},
+                }
+            )
+            continue
         placements = []
         for (
             li,
@@ -610,19 +662,15 @@ def render_sprite_task(
             decoded, placements, out_path, prep_cache=prep_cache, decode_fn=_get
         )
         state_s = time.monotonic() - t0
-        missing = missing_by_state.get(idx, [])
-        error = rr.error
-        if rr.status == "rendered" and missing:
-            error = "missing components: " + ", ".join(missing[:8])
-        elif rr.status == "skipped" and missing:
-            error = (error or "") + "; missing: " + ", ".join(missing[:8])
         results.append(
             {
                 "index": idx,
                 "output_path": str(rr.output_path) if rr.output_path else None,
                 "status": rr.status,
-                "error": error,
+                "error": rr.error,
                 "rendered_components": rr.rendered_components or [],
+                "origin_x": rr.origin_x,
+                "origin_y": rr.origin_y,
                 "timing": {
                     "decode_s": round(decode_s, 4),
                     "state_s": round(state_s, 4),

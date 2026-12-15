@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -52,6 +53,7 @@ def rewrite_source(
     definitions: dict[str, str] = {}
     blocked: list[str] = []
     by_line: dict[int, SubstitutionRecord] = {}
+    candidates_by_line: dict[int, list[SubstitutionRecord]] = {}
     for record in records:
         if record.statement not in ("show", "scene"):
             blocked.append(f"{record.source_file}:{record.source_line}: unsupported statement {record.statement}")
@@ -62,7 +64,20 @@ def rewrite_source(
         if not record.output_path:
             blocked.append(f"{record.source_file}:{record.source_line}: missing output")
             continue
-        by_line[record.source_line] = record
+        candidates_by_line.setdefault(record.source_line, []).append(record)
+
+    for source_line, candidates in candidates_by_line.items():
+        outcomes = {
+            (candidate.output_path, candidate.render_origin, candidate.statement)
+            for candidate in candidates
+        }
+        if len(outcomes) > 1:
+            blocked.append(
+                f"{candidates[0].source_file}:{source_line}: "
+                "conflicting site variants require definition dispatch"
+            )
+            continue
+        by_line[source_line] = candidates[0]
 
     for record in by_line.values():
         name = image_name(record)
@@ -124,6 +139,7 @@ def rewrite_screen_source(
     screen_name: str,
     states: tuple[DispatchState, ...],
     game_folder: Path | None = None,
+    nested_states: Mapping[str, tuple[DispatchState, ...]] | None = None,
 ) -> RewriteResult:
     """Replace one screen definition while leaving all call/show sites intact."""
     interaction_name = f"ce_{screen_name}_interactions"
@@ -155,6 +171,7 @@ def rewrite_screen_source(
             definition.body,
             states,
             game_folder=game_folder,
+            nested_states=nested_states,
         )
     except (TypeError, ValueError) as exc:
         return RewriteResult(
@@ -192,6 +209,7 @@ def rewrite_screen_file(
     screen_name: str,
     states: tuple[DispatchState, ...],
     game_folder: Path | None = None,
+    nested_states: Mapping[str, tuple[DispatchState, ...]] | None = None,
     write: bool = False,
 ) -> RewriteResult:
     """Atomically wrap one screen in a source file, retaining a backup."""
@@ -202,6 +220,7 @@ def rewrite_screen_file(
         screen_name=screen_name,
         states=states,
         game_folder=game_folder,
+        nested_states=nested_states,
     )
     if not write or result.source == original:
         return result

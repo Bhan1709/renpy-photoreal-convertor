@@ -299,6 +299,93 @@ def test_multi_file_screen_application_keeps_call_site(tmp_path: Path) -> None:
     assert 'add "old.png"' not in final_source
 
 
+def test_zero_usage_nested_control_gets_screen_local_hover_dispatch(tmp_path: Path) -> None:
+    conn, game, source = _fixture(tmp_path, statement="show_screen")
+    source.write_text(
+        "screen inventory:\n"
+        '    add "old.png"\n'
+        "    drag:\n"
+        '        child "itemGraphic"\n'
+        "        draggable True\n"
+        '        hovered SetVariable("active", True)\n'
+        '        unhovered SetVariable("active", False)\n'
+        '    key "game_menu" action Return("done")\n'
+        "label start:\n"
+        "    call screen inventory\n",
+        encoding="utf-8",
+    )
+    conn.execute(
+        "UPDATE definitions SET metadata_json = ? WHERE definition_id = 'def1'",
+        (json.dumps({"control_assets": ["itemGraphic"], "uses_images": ["itemGraphic"]}),),
+    )
+    conn.execute(
+        """
+        INSERT INTO definitions(
+            definition_id, definition_key, run_id, name, tag, kind,
+            standalone_role, metadata_json, raw_json
+        ) VALUES ('child', 'child-key', 'run', 'itemGraphic', 'itemGraphic',
+                  'layeredimage', 'full-composite', ?, '{}')
+        """,
+        (json.dumps({"part_of": ["inventory"]}),),
+    )
+    for state_id, active, visual in (("idle", "False", "idle-visual"), ("hover", "True", "hover-visual")):
+        output = game / "composites" / f"{state_id}.webp"
+        output.write_bytes(b"image")
+        conn.execute(
+            """
+            INSERT INTO states(
+                state_id, definition_id, state_key, visual_key, attrs_json,
+                components_json, coverage, integrity, standalone_eligibility,
+                status, output_path, metadata_json
+            ) VALUES (?, 'child', ?, ?, '[]', '[{"source":"chars/item.png","kind":"file"}]',
+                      'runtime-resolved', 'valid', 'full-composite', 'rendered', ?, ?)
+            """,
+            (
+                state_id,
+                state_id,
+                visual,
+                str(output),
+                json.dumps({"symbolic_overrides": {"active": active}}),
+            ),
+        )
+
+    planned = apply_to_game(conn, "run", game)
+
+    assert planned.apply_ready, planned.blockers
+    final_source = planned.sources[-1].result.source
+    assert "child DynamicDisplayable(ce_nested_" in final_source
+    assert "str(ce_values.get('active')) == 'False'" in final_source
+    assert "str(ce_values.get('active')) == 'True'" in final_source
+    assert "return 'itemGraphic', None" in final_source
+    assert "draggable True" in final_source
+    assert 'hovered SetVariable("active", True)' in final_source
+    assert conn.execute("SELECT COUNT(*) FROM definition_usages").fetchone()[0] == 1
+    assert source.read_text(encoding="utf-8").startswith("screen inventory:")
+
+
+def test_interaction_only_screen_is_native_without_placeholder_output(tmp_path: Path) -> None:
+    conn, game, _source = _fixture(tmp_path, statement="show_screen")
+    conn.execute(
+        "UPDATE definitions SET metadata_json = ? WHERE definition_id = 'def1'",
+        (json.dumps({"interaction_only": True}),),
+    )
+    conn.execute(
+        """
+        UPDATE states SET status = 'skipped', output_path = NULL,
+            components_json = '[]', metadata_json = ?
+        WHERE state_id = 's1'
+        """,
+        (json.dumps({"interaction_only": True, "symbolic_overrides": {"tab": "1"}}),),
+    )
+
+    planned = apply_to_game(conn, "run", game)
+
+    assert planned.apply_ready, planned.blockers
+    assert planned.sources == ()
+    assert "u1: scene-group" in planned.unchanged
+    assert not list(game.glob("zzzz_ce_*.rpy"))
+
+
 def test_missing_target_output_refuses_every_write(tmp_path: Path) -> None:
     conn, game, source = _fixture(tmp_path)
     original = source.read_text(encoding="utf-8")

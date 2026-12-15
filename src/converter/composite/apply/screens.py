@@ -8,15 +8,22 @@ chimeric original-plus-composite render.
 
 from __future__ import annotations
 
+import ast
 import json
 import keyword
 import re
 import textwrap
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..storage.db import stable_hash
-from .dispatch import DispatchState, _relpath, _validate, state_image_name
+from .dispatch import (
+    DispatchState,
+    _validate,
+    state_image_definition,
+    state_image_name,
+)
 
 _SCREEN_HEADER = re.compile(r"screen\s+([A-Za-z_]\w*)\s*(\(.*\))?\s*:")
 _CONTROL_FLOW = frozenset({"if", "elif", "else", "for", "while"})
@@ -178,25 +185,121 @@ def _condition(overrides: dict[str, object]) -> str:
     return " and ".join(terms)
 
 
-def _interaction_lines(interaction_body: str) -> list[str]:
+_NESTED_PROPERTY = re.compile(
+    r"^(?P<prefix>\s*(?:child|idle|hover|selected_idle|selected_hover|insensitive)\s+)"
+    r"(?P<literal>\"(?:\\.|[^\"\\])*\"|'(?:\\.|[^'\\])*')"
+    r"(?P<suffix>\s*(?:#.*)?)$"
+)
+
+
+def _nested_plan(
+    screen_name: str,
+    image_name: str,
+    states: tuple[DispatchState, ...],
+    *,
+    game_folder: Path | None,
+) -> tuple[str, list[str], list[str]] | None:
+    """Build a screen-local child substitution with a safe native fallback.
+
+    Only exact execution states are converted. Any unobserved condition returns
+    the original registered child, so a partial hover capture can never break a
+    drag/button or select an invented default. Attribute-bearing children stay
+    native here; their global attribute adapter remains the correct adapter when
+    they also have a direct usage.
+    """
+    if not states or any(state.empty or state.attributes for state in states):
+        return None
+    definitions = [
+        state_image_definition(state, game_folder=game_folder) for state in states
+    ]
+    if len(states) == 1 and not states[0].overrides:
+        return json.dumps(state_image_name(states[0])), definitions, []
+    if any(not state.overrides for state in states):
+        return None
+    dimensions = sorted(set().union(*(state.overrides.keys() for state in states)))
+    if any(not name.isidentifier() or keyword.iskeyword(name) for name in dimensions):
+        return None
+    seen: dict[tuple[tuple[str, str], ...], tuple[object, ...]] = {}
+    for state in states:
+        identity = tuple(
+            sorted((str(key), str(value)) for key, value in state.overrides.items())
+        )
+        outcome = (state.output_path, state.origin_x, state.origin_y)
+        if identity in seen and seen[identity] != outcome:
+            return None
+        seen[identity] = outcome
+    ordered = sorted(states, key=lambda state: (-len(state.overrides), state.state_id))
+    function_name = "ce_nested_" + stable_hash(
+        {"screen": screen_name, "child": image_name}
+    )[:16]
+    init_lines = [f"    def {function_name}(st, at, ce_values):"]
+    emitted: set[tuple[tuple[str, str], ...]] = set()
+    for state in ordered:
+        identity = tuple(
+            sorted((str(key), str(value)) for key, value in state.overrides.items())
+        )
+        if identity in emitted:
+            continue
+        emitted.add(identity)
+        condition = " and ".join(
+            f"str(ce_values.get({key!r})) == {str(value)!r}"
+            for key, value in identity
+        )
+        keyword_ = "if" if len(emitted) == 1 else "elif"
+        init_lines.append(f"        {keyword_} {condition}:")
+        init_lines.append(f"            return {state_image_name(state)!r}, None")
+    # Native fallback is deliberate: it is the original child, never a default
+    # composite. Unknown values therefore remain interactive and visually whole.
+    init_lines.append(f"        return {image_name!r}, None")
+    values = ", ".join(f"{name!r}: {name}" for name in dimensions)
+    expression = f"DynamicDisplayable({function_name}, ce_values={{{values}}})"
+    return expression, definitions, init_lines
+
+
+def _replace_nested_image(
+    line: str,
+    expressions: Mapping[str, str],
+) -> str:
+    """Replace one simple screen-language image property, preserving layout."""
+    match = _NESTED_PROPERTY.fullmatch(line)
+    if match is None:
+        return line
+    try:
+        image_name = ast.literal_eval(match.group("literal"))
+    except (SyntaxError, ValueError):
+        return line
+    if not isinstance(image_name, str):
+        return line
+    expression = expressions.get(image_name)
+    if expression is None:
+        return line
+    return match.group("prefix") + expression + match.group("suffix")
+
+
+def _interaction_lines(
+    interaction_body: str,
+    nested_expressions: Mapping[str, str] | None = None,
+) -> list[str]:
     if not interaction_body.strip():
         raise ValueError("an interaction wrapper requires a non-empty retained body")
     body = textwrap.dedent(interaction_body).strip("\n")
     if not any(line.strip() and not line.lstrip().startswith("#") for line in body.splitlines()):
         raise ValueError("an interaction wrapper requires retained executable statements")
     lines: list[str] = []
+    nested_expressions = nested_expressions or {}
     for line in body.splitlines():
         stripped = line.strip()
         if stripped == "add" or stripped.startswith("add "):
             raise ValueError("interaction body contains a baked add statement")
         if stripped.startswith("screen "):
             raise ValueError("nested screen definitions are not valid interaction bodies")
+        line = _replace_nested_image(line, nested_expressions)
         lines.append("    " + line if line.strip() else "")
     return lines
 
 
 def _validate_partial(states: tuple[DispatchState, ...]) -> None:
-    seen: dict[tuple[tuple[str, str], ...], tuple[str | None, str]] = {}
+    seen: dict[tuple[tuple[str, str], ...], tuple[object, ...]] = {}
     grounded_base_id: str | None = None
     for state in states:
         if not state.overrides:
@@ -207,7 +310,12 @@ def _validate_partial(states: tuple[DispatchState, ...]) -> None:
             grounded_base_id = state.state_id
             continue
         identity = tuple(sorted((str(key), str(value)) for key, value in state.overrides.items()))
-        outcome = (state.visual_key, state.output_path)
+        outcome = (
+            state.visual_key,
+            state.output_path,
+            state.origin_x,
+            state.origin_y,
+        )
         if identity in seen and seen[identity] != outcome:
             raise ValueError(f"duplicate dispatch condition for state {state.state_id}")
         seen[identity] = outcome
@@ -219,6 +327,7 @@ def emit_screen_wrapper(
     states: tuple[DispatchState, ...],
     *,
     game_folder: Path | None = None,
+    nested_states: Mapping[str, tuple[DispatchState, ...]] | None = None,
 ) -> str:
     """Wrap a dynamic/static composite behind retained screen interactions.
 
@@ -240,15 +349,36 @@ def emit_screen_wrapper(
             _validate_partial(states)
         else:
             _validate(screen_name, states)
-    retained = _interaction_lines(interaction_body)
+    nested_expressions: dict[str, str] = {}
+    nested_definitions: list[str] = []
+    nested_init: list[str] = []
+    for image_name, child_states in sorted((nested_states or {}).items()):
+        plan = _nested_plan(
+            screen_name,
+            image_name,
+            child_states,
+            game_folder=game_folder,
+        )
+        if plan is None:
+            continue
+        expression, definitions, init_lines = plan
+        nested_expressions[image_name] = expression
+        nested_definitions.extend(definitions)
+        nested_init.extend(init_lines)
+    retained = _interaction_lines(interaction_body, nested_expressions)
     interaction_name = f"ce_{screen_name}_interactions"
     error_function = "ce_unmapped_screen_" + stable_hash({"screen": screen_name})[:16]
     ambiguous_function = "ce_ambiguous_screen_" + stable_hash({"screen": screen_name})[:16]
 
     lines = [
-        f"image {state_image_name(state)} = {json.dumps(_relpath(state.output_path, game_folder))}"
+        state_image_definition(state, game_folder=game_folder)
         for state in states
+        if not state.empty
     ]
+    lines.extend(nested_definitions)
+    lines = list(dict.fromkeys(lines))
+    if nested_init:
+        lines.extend(["", "init python:", *nested_init])
     if not static:
         dimensions = sorted(
             set().union(*(state.overrides.keys() for state in states))
@@ -276,7 +406,8 @@ def emit_screen_wrapper(
 
     lines.extend(["", screen_header.strip()])
     if static:
-        lines.append(f'    add "{state_image_name(states[0])}"')
+        if not states[0].empty:
+            lines.append(f'    add "{state_image_name(states[0])}"')
     elif partial:
         matches = "ce_matches_" + stable_hash({"screen": screen_name})[:16]
         selected = "ce_selected_" + stable_hash({"screen": screen_name})[:16]
@@ -291,26 +422,33 @@ def emit_screen_wrapper(
         )
         for state in ordered_states:
             lines.append(f"    if {_condition(state.overrides)}:")
-            lines.append(f'        $ {matches}.append("{state_image_name(state)}")')
+            selected_image = "" if state.empty else state_image_name(state)
+            lines.append(f'        $ {matches}.append("{selected_image}")')
         lines.append(f"    if len({matches}) == 0:")
         if grounded_base is None:
             lines.append(f"        $ {error_function}({{{values}}})")
-        else:
+        elif not grounded_base.empty:
             lines.append(f'        add "{state_image_name(grounded_base)}"')
+        else:
+            lines.append("        pass")
         lines.extend(
             [
                 f"    elif len({matches}) > 1:",
                 f"        $ {ambiguous_function}({matches})",
                 "    else:",
                 f"        $ {selected} = {matches}[0]",
-                f"        add {selected}",
+                f"        if {selected}:",
+                f"            add {selected}",
             ]
         )
     else:
         for index, state in enumerate(states):
             keyword_ = "if" if index == 0 else "elif"
             lines.append(f"    {keyword_} {_condition(state.overrides)}:")
-            lines.append(f'        add "{state_image_name(state)}"')
+            if state.empty:
+                lines.append("        pass")
+            else:
+                lines.append(f'        add "{state_image_name(state)}"')
         lines.extend(["    else:", f"        $ {error_function}({{{values}}})"])
     lines.extend([f"    use {interaction_name}", "", f"screen {interaction_name}:"])
     lines.extend(retained)
@@ -323,6 +461,7 @@ def emit_screen_wrapper_from_body(
     states: tuple[DispatchState, ...],
     *,
     game_folder: Path | None = None,
+    nested_states: Mapping[str, tuple[DispatchState, ...]] | None = None,
 ) -> str:
     """Extract safe interaction statements and emit a complete screen wrapper."""
     interaction = extract_interaction_body(original_body)
@@ -331,4 +470,5 @@ def emit_screen_wrapper_from_body(
         interaction.source,
         states,
         game_folder=game_folder,
+        nested_states=nested_states,
     )

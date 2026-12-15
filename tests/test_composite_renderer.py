@@ -47,6 +47,112 @@ def test_composite_memory_stacks_by_zorder_not_y(tmp_path: Path) -> None:
     assert img.getpixel((4, 0)) == (255, 0, 0, 255)
 
 
+def test_missing_required_component_is_an_error_not_a_sprite(tmp_path: Path) -> None:
+    from converter.composite.renderer import render_sprite_task
+
+    task = {
+        "layers": [],
+        "states": [(str(tmp_path / "bad.webp"), [])],
+        "missing": [(0, "chars/face/missing.png")],
+    }
+    result = render_sprite_task(task)[0]
+    assert result["status"] == "error"
+    assert "missing components" in result["error"]
+    assert not (tmp_path / "bad.webp").exists()
+
+
+def test_negative_origin_is_recorded(tmp_path: Path) -> None:
+    source = _png(tmp_path, "layer.png", (255, 0, 0, 255))
+    decoded = {
+        str(source): __import__("pyvips").Image.new_from_file(
+            str(source), access="random"
+        )
+    }
+    out = tmp_path / "negative.png"
+    result = _composite_memory(
+        decoded,
+        [{"key": str(source), "zorder": 0, "x": -3, "y": -2}],
+        out,
+    )
+    assert result.status == "rendered"
+    assert (result.origin_x, result.origin_y) == (-3, -2)
+
+    from converter.composite.renderer import render_sprite_task
+
+    task_result = render_sprite_task(
+        {
+            "layers": [str(source)],
+            "states": [
+                (
+                    str(tmp_path / "task.png"),
+                    [(0, 0, -3, -2, False, False, None, None, None, None, None, None)],
+                )
+            ],
+            "missing": [],
+        }
+    )[0]
+    assert (task_result["origin_x"], task_result["origin_y"]) == (-3, -2)
+
+
+def test_static_stack_with_missing_component_does_not_write_output(
+    tmp_path: Path,
+) -> None:
+    from converter.composite.models import ComponentRef
+    from converter.composite.renderer import render_file_stack
+
+    source = _png(tmp_path, "present.png", (255, 0, 0, 255))
+    output = tmp_path / "incomplete.png"
+    result = render_file_stack(
+        [
+            ComponentRef(source=source.name, kind="file"),
+            ComponentRef(source="missing.png", kind="file"),
+        ],
+        tmp_path,
+        output,
+    )
+    assert result.status == "error"
+    assert "missing components" in (result.error or "")
+    assert not output.exists()
+
+
+def test_zoom_zero_produces_transparent_pixel_not_full_size(tmp_path: Path) -> None:
+    from converter.composite.renderer import _prep_placement
+
+    source = _png(tmp_path, "layer.png", (255, 0, 0, 255))
+    decoded = {
+        str(source): __import__("pyvips").Image.new_from_file(
+            str(source), access="random"
+        )
+    }
+    result = _prep_placement(decoded, str(source), {"zoom": 0.0})
+    assert result.width == 1
+    assert result.height == 1
+    assert max(result[3]) == 0
+
+
+def test_zoom_y_inheritance_cannot_reuse_square_scaled_cache(
+    tmp_path: Path,
+) -> None:
+    from converter.composite.renderer import _prep_placement
+
+    source = _png(tmp_path, "layer.png", (255, 0, 0, 255))
+    decoded = {
+        str(source): __import__("pyvips").Image.new_from_file(
+            str(source), access="random"
+        )
+    }
+    cache = {}
+    inherited = _prep_placement(decoded, str(source), {"zoom": 2.0}, cache=cache)
+    independent = _prep_placement(
+        decoded,
+        str(source),
+        {"zoom": 2.0, "zoom_y": 1.0},
+        cache=cache,
+    )
+    assert (inherited.width, inherited.height) == (16, 16)
+    assert (independent.width, independent.height) == (16, 8)
+
+
 def test_resolve_component_path_is_deterministic_when_ambiguous(
     tmp_path: Path,
 ) -> None:

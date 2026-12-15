@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import sqlite3
 from dataclasses import dataclass, replace
@@ -118,6 +119,72 @@ def _definition_name(conn: sqlite3.Connection, definition_id: str) -> str:
     return str(row[0])
 
 
+def _nested_screen_states(
+    conn: sqlite3.Connection,
+    screen_definition_id: str,
+    states_cache: dict[str, tuple[DispatchState, ...]],
+) -> dict[str, tuple[DispatchState, ...]]:
+    """Resolve unique, eligible registered controls referenced by one screen.
+
+    Nested controls have no statement-level usage row, so application discovers
+    them from the parent's runtime metadata instead of inventing usages. Any
+    ambiguity or ineligibility simply keeps that child native; the parent
+    background remains safe because control pixels were excluded upstream.
+    """
+    screen = conn.execute(
+        "SELECT run_id, name, metadata_json FROM definitions WHERE definition_id = ?",
+        (screen_definition_id,),
+    ).fetchone()
+    if screen is None:
+        return {}
+    try:
+        metadata = json.loads(screen["metadata_json"] or "{}")
+    except json.JSONDecodeError:
+        return {}
+    names = set(metadata.get("control_assets") or ()) & set(
+        metadata.get("uses_images") or ()
+    )
+    nested: dict[str, tuple[DispatchState, ...]] = {}
+    for name in sorted(names):
+        rows = conn.execute(
+            """
+            SELECT definition_id, metadata_json FROM definitions
+            WHERE run_id = ? AND name = ? ORDER BY rowid
+            """,
+            (screen["run_id"], name),
+        ).fetchall()
+        if len(rows) != 1:
+            continue
+        row = rows[0]
+        try:
+            child_metadata = json.loads(row["metadata_json"] or "{}")
+        except json.JSONDecodeError:
+            continue
+        standalone = child_metadata.get("standalone") or {}
+        animation = child_metadata.get("animation") or {}
+        if (
+            child_metadata.get("gui_filtered")
+            or standalone.get("standalone") is False
+            or (
+                animation
+                and not animation.get("full_animation_exported", False)
+            )
+            or screen["name"] not in (child_metadata.get("part_of") or ())
+        ):
+            continue
+        definition_id = str(row["definition_id"])
+        try:
+            states = states_cache.get(definition_id)
+            if states is None:
+                states = load_definition_states(conn, definition_id)
+                states_cache[definition_id] = states
+        except (TypeError, ValueError):
+            continue
+        if states:
+            nested[name] = states
+    return nested
+
+
 def _atomic_text_write(path: Path, content: str) -> None:
     if path.exists() and path.read_text(encoding="utf-8") == content:
         return
@@ -168,6 +235,8 @@ def _check_state_outputs(
 ) -> list[str]:
     blockers: list[str] = []
     for state in states:
+        if state.empty:
+            continue
         target = _target_output(game_folder, _relpath(state.output_path, game_folder))
         if not target.is_file():
             blockers.append(f"{definition_id}: missing target output for {state.state_id}: {target}")
@@ -257,7 +326,11 @@ def apply_to_game(
     states_cache: dict[str, tuple[DispatchState, ...]] = {}
     for definition_id in sorted(dispatch_definitions | screen_definitions):
         try:
-            states = load_definition_states(conn, definition_id)
+            states = load_definition_states(
+                conn,
+                definition_id,
+                include_interaction_empty=definition_id in screen_definitions,
+            )
         except (TypeError, ValueError) as exc:
             blockers.append(f"{definition_id}: {exc}")
             continue
@@ -295,6 +368,11 @@ def apply_to_game(
         definition_states = states_cache.get(definition_id)
         if definition_states is None:
             continue
+        nested_states = _nested_screen_states(conn, definition_id, states_cache)
+        for child_name, child_states in sorted(nested_states.items()):
+            blockers.extend(
+                _check_state_outputs(game_folder, child_name, child_states)
+            )
         try:
             name = _definition_name(conn, definition_id)
         except ValueError as exc:
@@ -313,6 +391,7 @@ def apply_to_game(
             screen_name=name,
             states=definition_states,
             game_folder=game_folder,
+            nested_states=nested_states,
         )
         if result.blocked:
             # A screen whose conservative extractor cannot safely separate art

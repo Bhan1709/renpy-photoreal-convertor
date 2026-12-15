@@ -7,19 +7,23 @@ after GUI component stripping.  Invalid states remain in manifests for audit,
 but are never eligible for rendering, render-cache reuse, or dedupe canonical
 selection.
 
-The named rules below are regression overrides for ambiguous screen/layer
-structures in the current staged game.  They are not universal "zero is bad"
-heuristics.  In particular, background-only resets and transparent overlays
-remain valid.
+Reviewed completeness contracts and branch-contradiction certificates live in
+``validation/integrity_rules.json``. The evaluator is declarative and contains
+no game-name, asset-name, or source-line branches. Background-only resets and
+transparent overlays remain valid; missing values are never inferred merely to
+make a contract pass.
 """
 
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterable, Mapping
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Literal
 
-INTEGRITY_VALIDATOR_VERSION = "phase0-integrity-v1"
+INTEGRITY_VALIDATOR_VERSION = "phase0-integrity-v3"
 
 IntegrityStatus = Literal[
     "valid",
@@ -85,19 +89,6 @@ def _source_sites(state: Mapping[str, Any]) -> list[dict[str, Any]]:
     return sites
 
 
-def _at_site(state: Mapping[str, Any], name: str, line: int) -> bool:
-    expected = name.lower()
-    for site in _source_sites(state):
-        if _as_int(site.get("line")) != line:
-            continue
-        label = str(site.get("label") or "").lower()
-        source = str(site.get("file") or "").replace("\\", "/").rsplit("/", 1)[-1]
-        source = re.sub(r"\.rpym?c?$|\.rpy$", "", source.lower())
-        if label == expected or source == expected:
-            return True
-    return False
-
-
 def _component_sources(components: Iterable[Any] | None) -> list[str]:
     sources: list[str] = []
     for component in components or ():
@@ -141,6 +132,173 @@ def _verdict(
     return result
 
 
+@lru_cache(maxsize=1)
+def _integrity_rules() -> tuple[Mapping[str, Any], ...]:
+    """Load and validate the reviewed declarative integrity contracts."""
+    path = Path(__file__).with_name("validation") / "integrity_rules.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if payload.get("schema") != 1 or not isinstance(payload.get("rules"), list):
+        raise ValueError(f"invalid integrity rule pack: {path}")
+    rules: list[Mapping[str, Any]] = []
+    ids: set[str] = set()
+    for rule in payload["rules"]:
+        if not isinstance(rule, Mapping):
+            raise TypeError("integrity rules must be objects")
+        rule_id = str(rule.get("id") or "")
+        if not rule_id or rule_id in ids:
+            raise ValueError("integrity rule IDs must be non-empty and unique")
+        ids.add(rule_id)
+        if rule.get("phase", "completeness") not in ("reachability", "completeness"):
+            raise ValueError(f"invalid phase for integrity rule {rule_id}")
+        verdict = rule.get("verdict") or {}
+        if verdict.get("status") not in ("invalid-unreachable", "invalid-incomplete"):
+            raise ValueError(f"invalid verdict for integrity rule {rule_id}")
+        for predicate in _rule_predicates(rule):
+            if predicate.get("source"):
+                re.compile(str(predicate["source"]))
+        rules.append(rule)
+    return tuple(rules)
+
+
+def _rule_predicates(rule: Mapping[str, Any]) -> Iterable[Mapping[str, Any]]:
+    for group_name in ("all", "any"):
+        for predicate in rule.get(group_name) or ():
+            if not isinstance(predicate, Mapping):
+                raise TypeError("integrity predicates must be objects")
+            nested = predicate.get("any") or predicate.get("all")
+            if nested:
+                for child in nested:
+                    if not isinstance(child, Mapping):
+                        raise TypeError("nested integrity predicates must be objects")
+                    yield child
+            else:
+                yield predicate
+
+
+def _rule_matches(
+    rule: Mapping[str, Any], name: str, state: Mapping[str, Any]
+) -> bool:
+    match = rule.get("match") or {}
+    if str(match.get("name") or "") != name:
+        return False
+    site = match.get("site") or {}
+    if not site:
+        return True
+    line = _as_int(site.get("line"))
+    for source_site in _source_sites(state):
+        if line is not None and _as_int(source_site.get("line")) != line:
+            continue
+        label = str(site.get("label") or "").lower()
+        source = str(site.get("file") or "").lower()
+        site_label = str(source_site.get("label") or "").lower()
+        site_file = str(source_site.get("file") or "").replace("\\", "/").rsplit("/", 1)[-1]
+        site_file = re.sub(r"\.rpymc$|\.rpyc$|\.rpy$", "", site_file.lower())
+        if label and label != site_label:
+            continue
+        if source and source != site_file:
+            continue
+        return True
+    return False
+
+
+def _predicate_matches(
+    predicate: Mapping[str, Any],
+    values: Mapping[str, Any],
+    selected_sources: list[str],
+) -> bool:
+    nested_any = predicate.get("any")
+    if nested_any:
+        return any(
+            _predicate_matches(child, values, selected_sources)
+            for child in nested_any
+        )
+    nested_all = predicate.get("all")
+    if nested_all:
+        return all(
+            _predicate_matches(child, values, selected_sources)
+            for child in nested_all
+        )
+    if "source" in predicate:
+        source_texts = selected_sources
+        if predicate.get("basename"):
+            source_texts = [source.replace("\\", "/").rsplit("/", 1)[-1] for source in source_texts]
+        flags = re.IGNORECASE if predicate.get("ignore_case") else 0
+        found = any(
+            re.search(str(predicate["source"]), source, flags) is not None
+            for source in source_texts
+        )
+        return found is bool(predicate.get("present", True))
+
+    dimensions = predicate.get("dimension") or ()
+    if isinstance(dimensions, str):
+        dimensions = (dimensions,)
+    value = _dimension(values, *(str(name) for name in dimensions))
+    operation = str(predicate.get("op") or "present")
+    if operation == "present":
+        return value is not None
+    if operation == "zero":
+        return _is_zero(value)
+    if operation == "present_zero":
+        return value is not None and _is_zero(value)
+    if operation == "nonzero":
+        return value is not None and not _is_zero(value)
+    if operation == "one":
+        return _is_one(value)
+    if operation == "not_one":
+        return value is not None and not _is_one(value)
+    if operation == "equals":
+        return str(value).strip() == str(predicate.get("value"))
+    if operation == "invalid_int_domain":
+        number = _as_int(value)
+        minimum = _as_int(predicate.get("minimum"))
+        maximum = _as_int(predicate.get("maximum"))
+        return (
+            _is_zero(value)
+            or number is None
+            or (minimum is not None and number < minimum)
+            or (maximum is not None and number > maximum)
+        )
+    raise ValueError(f"unknown integrity predicate operation: {operation}")
+
+
+def _declarative_verdict(
+    phase: str,
+    *,
+    image_def: Mapping[str, Any],
+    state: Mapping[str, Any],
+    values: Mapping[str, Any],
+    selected_sources: list[str],
+    evidence: Any,
+) -> dict[str, Any] | None:
+    name = str(image_def.get("name") or image_def.get("tag") or "")
+    for rule in _integrity_rules():
+        if rule.get("phase", "completeness") != phase or not _rule_matches(rule, name, state):
+            continue
+        required = rule.get("all") or ()
+        alternatives = rule.get("any") or ()
+        if not all(
+            _predicate_matches(predicate, values, selected_sources)
+            for predicate in required
+        ):
+            continue
+        if alternatives and not any(
+            _predicate_matches(predicate, values, selected_sources)
+            for predicate in alternatives
+        ):
+            continue
+        verdict = rule["verdict"]
+        proof = evidence([str(group) for group in verdict.get("required_groups") or ()])
+        proof["rule_id"] = str(rule["id"])
+        if rule.get("certificate"):
+            proof["certificate"] = dict(rule["certificate"])
+        return _verdict(
+            verdict["status"],
+            reason=str(verdict.get("reason") or rule["id"]),
+            evidence=proof,
+        )
+    return None
+
+
 def validate_state(
     image_def: Mapping[str, Any],
     state: Mapping[str, Any],
@@ -152,7 +310,6 @@ def validate_state(
     records registry/resolved paths; actual file existence remains the
     renderer's existing missing-component responsibility.
     """
-    name = str(image_def.get("name") or image_def.get("tag") or "")
     values = {
         str(key): value
         for key, value in (state.get("symbolic_overrides") or {}).items()
@@ -179,31 +336,16 @@ def validate_state(
             },
         }
 
-    # A visually complete stack can still combine mutually exclusive branches.
-    # Keep this narrowly scoped to the evidenced second-meeting site.  A general
-    # predecessor-chain/branch-assignment solver belongs to the explorer.
-    if name == "giXS1" and _at_site(state, "emGibblySex", 1440):
-        outfit = _dimension(values, "giXS1EmmaOutfit")
-        player_body = _dimension(values, "giXS1PlayerBody")
-        player_cock = _dimension(values, "giXS1PlayerCock", "giXS1Cock")
-        frame3 = _dimension(values, "giXS1Frame3")
-        if (
-            _is_zero(outfit)
-            and player_body is not None
-            and not _is_zero(player_body)
-            and player_cock is not None
-            and not _is_zero(player_cock)
-            and str(frame3).strip() == "3"
-        ):
-            return _verdict(
-                "invalid-unreachable",
-                reason=(
-                    "second-meeting emGibblySex:1440 state carries "
-                    "PlayerBody/Cock/Frame3 values from the incompatible "
-                    "third-meeting branch"
-                ),
-                evidence=evidence(["second-meeting", "third-meeting"]),
-            )
+    reachability_verdict = _declarative_verdict(
+        "reachability",
+        image_def=image_def,
+        state=state,
+        values=values,
+        selected_sources=selected_sources,
+        evidence=evidence,
+    )
+    if reachability_verdict is not None:
+        return reachability_verdict
 
     # Widget-action expansion is a search hint, not execution evidence. A
     # symbolic Toggle/SetVariable path can describe a reachable click without
@@ -222,93 +364,24 @@ def validate_state(
             evidence=evidence(["playthrough-witness-required"]),
         )
 
-    if name == "ghXS1":
-        body = _dimension(values, "ghXS1Body")
-        head = _dimension(values, "ghXS1Head")
-        head_number = _as_int(head)
-        if _is_one(body) and head is not None:
-            invalid_domain = (
-                _is_zero(head) or head_number is None or not 1 <= head_number <= 5
-            )
-            head_selected = any(
-                re.search(r"(?:^|/)head[1-5](?:\.[^./]+)?$", source.replace("\\", "/"))
-                for source in selected_sources
-            )
-            if invalid_domain or not head_selected:
-                return _verdict(
-                    "invalid-incomplete",
-                    reason=(
-                        "ghXS1 Body=1 requires one selected Head component "
-                        "in the covered 1..5 domain; a zero/out-of-domain value "
-                        "or a post-filter stack without that component is incomplete"
-                    ),
-                    evidence=evidence(["Body", "Head"]),
-                )
-
-    if name == "deXS3":
-        body = _dimension(values, "deXS1Body")
-        if body is not None and not _is_one(body):
-            return _verdict(
-                "invalid-incomplete",
-                reason=(
-                    "deXS3 is a standalone scene only while deXS1Body=1; "
-                    "deXS1Body=2 belongs to deXS4 and leaves deXS3 as a "
-                    "background-only fragment"
-                ),
-                evidence=evidence(["deXS1Body=1"]),
-            )
-
-    if name == "ghXS2":
-        body = _dimension(values, "ghXS2Body")
-        dependent = {
-            key: values[key]
-            for key in (
-                "ghXS1Head",
-                "ghXS2Head",
-                "ghXS1Eyes",
-                "ghXS2Eyes",
-                "ghXS1Brow",
-                "ghXS2Brow",
-            )
-            if key in values and not _is_zero(values[key])
-        }
-        if _is_zero(body) and dependent:
-            return _verdict(
-                "invalid-incomplete",
-                reason=(
-                    "reachable ghXS2 journal fragment selects dependent head/face "
-                    "parts without Body; it is incomplete for standalone delivery"
-                ),
-                evidence=evidence(["Body", *sorted(dependent)]),
-            )
-
-    if name == "q1cg3":
-        upper = _dimension(values, "q1cg3UpperBody", "q1cg3Torso")
-        # The reset branch can leave Torso out of the override map while the
-        # resolved stack still selects UpperBody. Source evidence must count;
-        # otherwise the real fragment passes as "valid".
-        upper_selected = any(
-            "upperbody" in source.replace("\\", "/").rsplit("/", 1)[-1].lower()
-            for source in selected_sources
+    unsupported_reason = state.get("unsupported_reason")
+    if unsupported_reason:
+        return _verdict(
+            "unsupported",
+            reason=str(unsupported_reason),
+            evidence=evidence(["runtime-resolved-conditions-required"]),
         )
-        legs = _dimension(values, "q1cg3Legs")
-        face_values = [
-            _dimension(values, f"q1cg3{group}") for group in ("Eyes", "Mouth", "Brow")
-        ]
-        if (
-            (upper is not None and not _is_zero(upper))
-            or upper_selected
-        ) and _is_zero(legs) and all(
-            value is not None and _is_zero(value) for value in face_values
-        ):
-            return _verdict(
-                "invalid-incomplete",
-                reason=(
-                    "q1cg3 selects UpperBody without lower-body or face groups; "
-                    "the script-faithful reset fragment is not standalone character art"
-                ),
-                evidence=evidence(["UpperBody", "Legs", "Eyes", "Mouth", "Brow"]),
-            )
+
+    completeness_verdict = _declarative_verdict(
+        "completeness",
+        image_def=image_def,
+        state=state,
+        values=values,
+        selected_sources=selected_sources,
+        evidence=evidence,
+    )
+    if completeness_verdict is not None:
+        return completeness_verdict
 
     return _verdict("valid")
 
@@ -356,39 +429,25 @@ def suppression_reason(state: Mapping[str, Any]) -> str | None:
 
 
 def animation_metadata(image_def: Mapping[str, Any]) -> dict[str, Any] | None:
-    """Return explicit temporal metadata, including the riverFX regression override."""
-    name = str(image_def.get("name") or image_def.get("tag") or "")
+    """Return temporal metadata declared by runtime ATL or live witnesses."""
     declared = image_def.get("animation")
-    if name != "riverFX" and not isinstance(declared, Mapping):
+    if not isinstance(declared, Mapping):
         return None
 
-    if isinstance(declared, Mapping):
-        frames = [str(source) for source in declared.get("frames") or ()]
-        duration = declared.get("frame_duration_s", declared.get("frame_duration"))
-        repeat = bool(declared.get("repeat"))
-        role = str(declared.get("role") or "animation")
-        scene_group = [str(item) for item in declared.get("scene_group") or ()]
-    else:
-        frames = []
-        duration = 0.55
-        repeat = True
-        role = "scene-overlay"
-        scene_group = ["bgRiver", "riverFX", "riverWiggleFX", "bgRiverRocky"]
-
-    if name == "riverFX":
-        # predict_files() retains all ATL sources even though runtime flattening
-        # correctly resolves only the first frame.  Never infer extra frames or
-        # fabricate paths when the registry did not provide them.
-        discovered: dict[int, str] = {}
-        for source in _registered_sources(image_def):
-            match = re.search(r"(?:^|/)river([123])(?:\.[^./]+)?$", source.replace("\\", "/"))
-            if match:
-                discovered.setdefault(int(match.group(1)), source)
-        frames = [discovered[index] for index in sorted(discovered)]
-        duration = 0.55
-        repeat = True
-        role = "scene-overlay"
-        scene_group = ["bgRiver", "riverFX", "riverWiggleFX", "bgRiverRocky"]
+    frames = [str(source) for source in declared.get("frames") or ()]
+    duration = declared.get("frame_duration_s", declared.get("frame_duration"))
+    repeat = bool(declared.get("repeat"))
+    role = str(declared.get("role") or "animation")
+    scene_group = [str(item) for item in declared.get("scene_group") or ()]
+    representative = declared.get("representative_frame")
+    representative_sources = [
+        str(source)
+        for source in declared.get("representative_sources") or ()
+    ]
+    if not representative_sources and representative:
+        representative_sources = [str(representative)]
+    if not representative_sources and frames:
+        representative_sources = [frames[0]]
 
     try:
         duration_value = float(duration) if duration is not None else None
@@ -401,7 +460,14 @@ def animation_metadata(image_def: Mapping[str, Any]) -> dict[str, Any] | None:
         "frame_durations_s": [duration_value] * len(frames),
         "repeat": repeat,
         "static_export_policy": "representative-frame",
-        "representative_frame": frames[0] if frames else None,
+        "representative_frame": (
+            str(representative)
+            if representative
+            else representative_sources[0]
+            if representative_sources
+            else None
+        ),
+        "representative_sources": representative_sources,
         "full_animation_exported": False,
         "full_static_scene": False,
         "temporal_alternatives_stacked": False,
@@ -419,12 +485,19 @@ def representative_components(
     frames = set(animation.get("frames") or ())
     if not frames:
         return components
-    representative = animation.get("representative_frame")
+    representative_sources = set(
+        animation.get("representative_sources")
+        or (
+            [animation["representative_frame"]]
+            if animation.get("representative_frame")
+            else []
+        )
+    )
     kept = [
         component
         for component in components
         if getattr(component, "source", None) not in frames
-        or getattr(component, "source", None) == representative
+        or getattr(component, "source", None) in representative_sources
     ]
     return kept
 
@@ -439,26 +512,8 @@ def standalone_metadata(
     interactive: bool = False,
 ) -> dict[str, Any] | None:
     """Classify the two required output-role overrides; retain other behavior."""
-    name = str(image_def.get("name") or image_def.get("tag") or "")
     direct = any(usage.get("statement") in ("show", "scene") for usage in usages)
-    if name == "giXS1Makeup" and part_of and not direct:
-        own_sources = set(_registered_sources(image_def))
-        included = bool(own_sources & set(parent_sources))
-        status = "part-only" if included else "dormant-part"
-        return {
-            "status": status,
-            "role": "screen-part",
-            "standalone": False,
-            "nested_only": True,
-            "parent_inclusion_verified": included,
-            "part_of": list(part_of),
-            "reason": (
-                "nested makeup sources are included by an eligible parent state"
-                if included
-                else "nested-only makeup is dormant under current valid parent states; dormancy is not corruption"
-            ),
-        }
-    if part_of and not direct and visual_only and not interactive and name != "riverFX":
+    if part_of and not direct and visual_only and not interactive:
         own_sources = set(_registered_sources(image_def))
         included = bool(own_sources & set(parent_sources))
         status = "part-only" if included else "dormant-part"
@@ -475,13 +530,14 @@ def standalone_metadata(
                 else "nested-only part is dormant under current valid parent states; do not render as a standalone composite"
             ),
         }
-    if name == "riverFX":
+    animation = animation_metadata(image_def)
+    if animation and direct:
         return {
             "status": "valid",
-            "role": "scene-overlay",
+            "role": str(animation.get("role") or "animation"),
             "standalone": True,
             "full_static_scene": False,
-            "reason": "directly shown transparent animated scene overlay",
+            "reason": "directly shown native animation; static output is representative only",
         }
     return None
 

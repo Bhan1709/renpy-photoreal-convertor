@@ -52,6 +52,14 @@ def test_dynamic_screen_wrapper_preserves_signature_scope_and_interactions() -> 
     )
 
 
+def test_screen_wrapper_restores_negative_render_origin() -> None:
+    state = DispatchState(
+        "shifted", "out/shifted.webp", origin_x=-8, origin_y=-3
+    )
+    text = emit_screen_wrapper("screen shifted:", "    pass", (state,))
+    assert 'Transform("composites/shifted.webp", xoffset=-8, yoffset=-3)' in text
+
+
 def test_partial_screen_dimensions_evaluate_all_matches_without_default() -> None:
     states = (
         DispatchState("tab1", "out/tab1.webp", {"shopTab": "1"}),
@@ -246,6 +254,77 @@ def test_screen_wrapper_requires_valid_header_and_retained_body() -> None:
         emit_screen_wrapper("screen empty:", "  \n", _states())
 
 
+def test_nested_drag_child_uses_exact_states_with_native_fallback() -> None:
+    nested = (
+        DispatchState("idle", "out/idle.webp", {"active": "False"}),
+        DispatchState("hover", "out/hover.webp", {"active": "True"}),
+    )
+    text = emit_screen_wrapper_from_body(
+        "screen alchemy:",
+        """
+        add "old/background.png"
+        draggroup:
+            drag:
+                child "itemGraphic"
+                draggable True
+                hovered SetVariable("active", True)
+                unhovered SetVariable("active", False)
+        """,
+        (DispatchState("background", "out/background.webp"),),
+        nested_states={"itemGraphic": nested},
+    )
+
+    assert "child DynamicDisplayable(ce_nested_" in text
+    assert "ce_values={'active': active}" in text
+    assert "str(ce_values.get('active')) == 'False'" in text
+    assert "str(ce_values.get('active')) == 'True'" in text
+    assert "return 'itemGraphic', None" in text
+    assert f"return {state_image_name(nested[0])!r}, None" in text
+    assert f"return {state_image_name(nested[1])!r}, None" in text
+    assert 'child "itemGraphic"' not in text
+    assert "draggable True" in text
+    assert 'hovered SetVariable("active", True)' in text
+
+
+def test_nested_conflicting_execution_conditions_stay_native() -> None:
+    nested = (
+        DispatchState("first", "out/first.webp", {"active": "False"}),
+        DispatchState("second", "out/second.webp", {"active": "False"}),
+    )
+    text = emit_screen_wrapper_from_body(
+        "screen sample:",
+        'add "old.png"\ndrag:\n    child "itemGraphic"\n',
+        (DispatchState("background", "out/background.webp"),),
+        nested_states={"itemGraphic": nested},
+    )
+    assert 'child "itemGraphic"' in text
+    assert "ce_nested_" not in text
+
+
+def test_interaction_only_states_emit_no_static_image_or_placeholder() -> None:
+    empty = DispatchState("empty", "", {"frame": "0"}, empty=True)
+    full = DispatchState("full", "out/full.webp", {"frame": "1"})
+    text = emit_screen_wrapper(
+        "screen controls:",
+        "    timer 0.1 action Return()",
+        (empty, full),
+    )
+
+    assert "if str(frame) == '0':\n        pass" in text
+    assert f"elif str(frame) == '1':\n        add \"{state_image_name(full)}\"" in text
+    assert text.count("image ce_state_") == 1
+    assert state_image_name(empty) not in text
+
+    only_empty = emit_screen_wrapper(
+        "screen controls:",
+        "    timer 0.1 action Return()",
+        (DispatchState("empty", "", empty=True),),
+    )
+    assert "    add " not in only_empty
+    assert "image ce_state_" not in only_empty
+    assert "screen ce_controls_interactions:" in only_empty
+
+
 @pytest.mark.skipif(
     os.environ.get("RUN_ENGINE_SMOKE") != "1",
     reason="engine-backed screen compilation; set RUN_ENGINE_SMOKE=1 to run",
@@ -277,6 +356,84 @@ def test_generated_screen_compiles_with_real_renpy(tmp_path: Path) -> None:
         runtime_base=config.runtime_base,
     )
     assert result.returncode == 0, result.output
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_ENGINE_SMOKE") != "1",
+    reason="engine-backed nested child dispatch; set RUN_ENGINE_SMOKE=1 to run",
+)
+def test_nested_child_dispatch_executes_with_native_fallback(tmp_path: Path) -> None:
+    import subprocess
+
+    from converter.composite.config import load_composite_config
+    from converter.composite.storage.db import stable_hash
+
+    config = load_composite_config()
+    assert config.runtime_executable is not None
+    game = tmp_path / "game"
+    composites = game / "composites"
+    composites.mkdir(parents=True)
+    from PIL import Image
+
+    nested: list[DispatchState] = []
+    for state_id, active in (("idle", "False"), ("hover", "True")):
+        output = composites / f"{state_id}.png"
+        Image.new("RGBA", (4, 4), (20, 40, 60, 255)).save(output)
+        nested.append(DispatchState(state_id, str(output), {"active": active}))
+    generated = emit_screen_wrapper_from_body(
+        "screen alchemy:",
+        'add "old.png"\ndrag:\n    child "itemGraphic"\n    draggable True\n',
+        (DispatchState("background", str(composites / "idle.png")),),
+        game_folder=game,
+        nested_states={"itemGraphic": tuple(nested)},
+    )
+    function_name = "ce_nested_" + stable_hash(
+        {"screen": "alchemy", "child": "itemGraphic"}
+    )[:16]
+    marker = tmp_path / "nested-ok.txt"
+    (game / "nested_test.rpy").write_text(
+        generated
+        + f"""
+default active = False
+label start:
+    $ assert {function_name}(0, 0, {{'active': 'False'}})[0] == {state_image_name(nested[0])!r}
+    $ assert {function_name}(0, 0, {{'active': 'True'}})[0] == {state_image_name(nested[1])!r}
+    $ assert {function_name}(0, 0, {{'active': 'unobserved'}})[0] == 'itemGraphic'
+    $ open({str(marker)!r}, "w", encoding="utf-8").write("ok")
+    $ renpy.quit()
+""",
+        encoding="utf-8",
+    )
+    env = os.environ.copy()
+    env.update(
+        {
+            "SDL_AUDIODRIVER": "dummy",
+            "RENPY_LESS_UPDATES": "1",
+            "PYTHONIOENCODING": "utf-8",
+        }
+    )
+    result = subprocess.run(
+        [
+            str(config.runtime_executable),
+            str(config.runtime_base / config.launcher_name),
+            str(tmp_path),
+            "run",
+            "--savedir",
+            str(tmp_path / "saves"),
+        ],
+        cwd=config.runtime_base,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.output
+    assert marker.read_text(encoding="utf-8") == "ok", result.output
 
 
 @pytest.mark.skipif(

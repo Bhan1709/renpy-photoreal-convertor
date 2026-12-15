@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ..storage.db import stable_hash
+from .dispatch import image_expression
 from .model import SubstitutionRecord
 
 
@@ -40,7 +41,12 @@ def emit_image_definition(record: SubstitutionRecord, *, game_folder: Path | Non
     """Emit a deterministic `image ce_* = ...` declaration."""
     if record.status not in ("covered", "direct-file", "game-missing"):
         raise ValueError(f"{record.status} cannot use direct image emission")
-    return f'image {image_name(record)} = "{output_relpath(record, game_folder=game_folder)}"'
+    if not record.output_path:
+        raise ValueError(f"no output for {record.usage_id}")
+    expression = image_expression(
+        record.output_path, game_folder, record.render_origin
+    )
+    return f"image {image_name(record)} = {expression}"
 
 
 def emit_site_statement(record: SubstitutionRecord) -> str:

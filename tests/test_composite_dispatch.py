@@ -42,6 +42,7 @@ def _insert_state(
     integrity: str = "valid",
     attributes: tuple[str, ...] = (),
     visual_key: str = "visual",
+    render_origin: tuple[int, int] | None = None,
 ) -> None:
     conn.execute(
         """
@@ -63,6 +64,16 @@ def _insert_state(
                 {
                     "state_tag": f"v_outfit_{outfit}",
                     "symbolic_overrides": {"giXS1EmmaOutfit": outfit},
+                    **(
+                        {
+                            "render_origin": {
+                                "x": render_origin[0],
+                                "y": render_origin[1],
+                            }
+                        }
+                        if render_origin is not None
+                        else {}
+                    ),
                 }
             ),
         ),
@@ -131,6 +142,22 @@ def test_definition_states_use_exact_visual_output_aliases(tmp_path: Path) -> No
     assert states[0].overrides != states[1].overrides
     text = emit_definition_dispatch("ha", states)
     assert "giXS1EmmaOutfit" in text
+
+
+def test_definition_dispatch_restores_negative_origin_and_alias_geometry(
+    tmp_path: Path,
+) -> None:
+    conn = _database(tmp_path)
+    _insert_state(conn, "s1", "0", render_origin=(-3, -2))
+    _insert_state(conn, "s2", "1", status="pending", integrity="valid")
+
+    states = load_definition_states(conn, "def1")
+    assert [(state.origin_x, state.origin_y) for state in states] == [
+        (-3, -2),
+        (-3, -2),
+    ]
+    text = emit_definition_dispatch("ha", states)
+    assert text.count('Transform("composites/ha0.webp", xoffset=-3, yoffset=-2)') == 2
 
 
 def test_definition_states_ignore_explicitly_unreachable_states(tmp_path: Path) -> None:
@@ -241,7 +268,9 @@ def test_priority_definition_dispatch_compiles_with_real_renpy(tmp_path: Path) -
     game = tmp_path / "game"
     game.mkdir()
     states = (
-        DispatchState("s0", "out/ha0.webp", {"outfit": "0"}),
+        DispatchState(
+            "s0", "out/ha0.webp", {"outfit": "0"}, origin_x=-3, origin_y=-2
+        ),
         DispatchState("s1", "out/ha1.webp", {"outfit": "1"}),
     )
     generated = emit_definition_dispatch("ha", states)

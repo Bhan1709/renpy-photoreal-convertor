@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ..fingerprint import composite_identity, pixel_fp
 from ..integrity import validate_state
 from .db import canonical_json, stable_hash, transaction
 from .ingest import visual_components
@@ -28,19 +29,33 @@ class ManifestIngestStats:
     findings: int = 0
 
 
-def _state_identity(state: dict[str, Any]) -> str:
+def _state_identity(
+    state: dict[str, Any],
+    components: list[dict[str, Any]] | None = None,
+) -> str:
     """Identity shared by shard states and manifest states.
 
-    Component lists are deliberately absent because schema-2 manifests keep
-    them on the definition rather than on each rendered state.
+    Component lists are absent for planned states because schema-2 manifests
+    keep them on the definition. Playthrough states are different: their static
+    visual fingerprint distinguishes execution sites that share attributes and
+    overrides. Recompute it from components when available so historical shard
+    hash versions and control-stripped parents still match correctly.
     """
+    coverage = state.get("coverage")
+    fingerprint = None
+    if coverage == "playthrough":
+        fingerprint = (
+            pixel_fp(components)
+            if components is not None
+            else state.get("fingerprint")
+        )
     return stable_hash(
         {
             "assumed_dims": state.get("assumed_dims") or [],
             "assumptions": state.get("assumptions") or 0,
             "attrs": state.get("attrs") or [],
-            "coverage": state.get("coverage"),
-            "renderable": state.get("renderable", True),
+            "coverage": coverage,
+            "fingerprint": fingerprint,
             "state_tag": state.get("state_tag"),
             "symbolic_overrides": state.get("symbolic_overrides") or {},
         }
@@ -52,6 +67,24 @@ def _metadata_of(row: sqlite3.Row) -> dict[str, Any]:
         return json.loads(row["metadata_json"] or "{}")
     except (TypeError, json.JSONDecodeError):
         return {}
+
+
+def _static_playthrough_components(
+    components: list[dict[str, Any]],
+    definition_metadata: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Apply the parent's recorded control policy to a raw witness stack."""
+    if definition_metadata.get("kind") != "screen":
+        return components
+    controls = set(definition_metadata.get("interaction_control_sources") or ())
+    ambiguous = set(definition_metadata.get("interaction_ambiguous_sources") or ())
+    return [
+        component
+        for component in components
+        if not component.get("interactive")
+        and str(component.get("source") or "") not in controls
+        and str(component.get("source") or "") not in ambiguous
+    ]
 
 
 def _add_finding(
@@ -103,12 +136,20 @@ def _insert_playthrough_definition(
     tag = record.get("tag")
     kind = str(record.get("kind") or "playthrough")
     definition_key = stable_hash(
-        {"run_id": run_id, "name": name, "tag": tag, "kind": kind}
+        {
+            "run_id": run_id,
+            "name": name,
+            "tag": tag,
+            "kind": kind,
+            "composite_id": record.get("composite_id"),
+        }
     )
     definition_id = stable_hash(
         {"kind": "manifest-definition", "run_id": run_id, "key": definition_key}
     )
-    defined_at = record.get("defined_at") or {}
+    defined_at = record.get("defined_at") or (record.get("metadata") or {}).get(
+        "defined_at"
+    ) or {}
     conn.execute(
         """
         INSERT INTO definitions(
@@ -161,7 +202,7 @@ def _insert_manifest_state(
     proves the planned state exists.
     """
     state_meta = manifest_state.get("state") or {}
-    state_key = _state_identity(state_meta)
+    state_key = _state_identity(state_meta, components)
     state_id = stable_hash(
         {"kind": "state", "definition_id": definition_id, "key": state_key}
     )
@@ -250,6 +291,7 @@ def _update_state(
     run_id: str,
     state: sqlite3.Row,
     manifest_state: dict[str, Any],
+    components: list[dict[str, Any]] | None = None,
 ) -> bool:
     metadata = _metadata_of(state)
     metadata.update(
@@ -264,8 +306,14 @@ def _update_state(
     raw_definition = json.loads(state["definition_raw_json"])
     raw_state = json.loads(state["metadata_json"])
     # states.components_json is the canonical ordered payload; metadata_json
-    # intentionally excludes components to avoid duplicating them.
-    raw_state["components"] = json.loads(state["components_json"] or "[]")
+    # intentionally excludes components to avoid duplicating them. A matched
+    # playthrough witness may have a newly stripped static stack, so canonicalize
+    # both it and the visual key alongside the output path.
+    raw_state["components"] = (
+        components
+        if components is not None
+        else json.loads(state["components_json"] or "[]")
+    )
     verdict = validate_state(raw_definition, raw_state)
     integrity = str(verdict.get("status"))
     manifest_status = str(manifest_state.get("status") or "pending")
@@ -302,21 +350,27 @@ def _update_state(
     if status not in _RENDERED_STATUSES:
         output_path = None
     metadata["integrity"] = verdict
+    component_update = ", components_json = ?, visual_key = ?" if components is not None else ""
+    parameters: list[Any] = [
+        integrity,
+        status,
+        output_path,
+        manifest_state.get("error"),
+        canonical_json(metadata),
+    ]
+    if components is not None:
+        parameters.extend(
+            [canonical_json(components), stable_hash(visual_components(components))]
+        )
+    parameters.append(state["state_id"])
     conn.execute(
-        """
+        f"""
         UPDATE states
         SET integrity = ?, status = ?, output_path = ?,
-            error = ?, metadata_json = ?
+            error = ?, metadata_json = ?{component_update}
         WHERE state_id = ?
         """,
-        (
-            integrity,
-            status,
-            output_path,
-            manifest_state.get("error"),
-            canonical_json(metadata),
-            state["state_id"],
-        ),
+        parameters,
     )
     return status in _RENDERED_STATUSES and output_path is not None
 
@@ -346,13 +400,27 @@ def _ingest_composites_manifest(
         candidates = conn.execute(
             f"""
             SELECT s.state_id, s.definition_id, s.metadata_json, s.components_json,
-                   s.standalone_eligibility, d.raw_json AS definition_raw_json
+                   s.standalone_eligibility, d.raw_json AS definition_raw_json,
+                   d.metadata_json AS definition_metadata_json
             FROM states s JOIN definitions d ON d.definition_id = s.definition_id
             WHERE s.definition_id IN ({placeholders})
             """,
             definition_ids,
         ).fetchall()
-        cached = [(row, _state_identity(_metadata_of(row))) for row in candidates]
+        cached = []
+        for row in candidates:
+            try:
+                components = json.loads(row["components_json"] or "[]")
+                definition_metadata = json.loads(
+                    row["definition_metadata_json"] or "{}"
+                )
+            except json.JSONDecodeError:
+                components = []
+                definition_metadata = {}
+            components = _static_playthrough_components(
+                components, definition_metadata
+            )
+            cached.append((row, _state_identity(_metadata_of(row), components)))
         candidate_cache[key] = cached
         return cached
 
@@ -362,9 +430,39 @@ def _ingest_composites_manifest(
         if not name:
             continue
         definitions = conn.execute(
-            "SELECT definition_id FROM definitions WHERE run_id = ? AND name = ?",
+            """
+            SELECT definition_id, kind, raw_json FROM definitions
+            WHERE run_id = ? AND name = ? ORDER BY rowid
+            """,
             (run_id, name),
         ).fetchall()
+        record_identity = record.get("composite_id")
+        if definitions and record_identity:
+            identity_matches = []
+            for definition_ordinal, definition in enumerate(definitions):
+                try:
+                    raw_definition = json.loads(definition["raw_json"] or "{}")
+                except json.JSONDecodeError:
+                    raw_definition = {}
+                candidate_identity = composite_identity(
+                    name,
+                    str(raw_definition.get("kind") or definition["kind"] or "displayable"),
+                    raw_definition.get("defined_at"),
+                    definition_ordinal,
+                )
+                if candidate_identity == record_identity:
+                    identity_matches.append(definition)
+            if not identity_matches:
+                _add_finding(
+                    conn,
+                    run_id,
+                    code="manifest-identity-unmatched",
+                    message=f"manifest definition identity has no shard match: {name}",
+                    evidence={"name": name, "composite_id": record_identity},
+                )
+                counts["findings"] += 1
+                continue
+            definitions = identity_matches
         if not definitions:
             if any(
                 (state.get("state") or {}).get("coverage") == "playthrough"
@@ -394,14 +492,16 @@ def _ingest_composites_manifest(
             state_meta = manifest_state.get("state") or {}
             state_components = record.get("components") or []
             if state_meta.get("coverage") == "playthrough":
-                if manifest_state.get("components"):
-                    state_components = list(manifest_state["components"])
+                if "components" in manifest_state:
+                    # An empty list is authoritative for interaction-only states;
+                    # falling back to the definition would invent static artwork.
+                    state_components = list(manifest_state["components"] or [])
                 elif manifest_state.get("rendered_components"):
                     state_components = [
                         _normalized_rendered_component(str(path), game_folder)
                         for path in manifest_state["rendered_components"]
                     ]
-            identity = _state_identity(state_meta)
+            identity = _state_identity(state_meta, state_components)
             matches = [
                 row
                 for row, candidate_identity in _candidates(definition_ids)
@@ -430,30 +530,38 @@ def _ingest_composites_manifest(
                                         best = (distance, candidate_id)
                         if best is not None:
                             target_definition_id = best[1]
+                host_planned_coverage = state_meta.get("coverage") in (
+                    "registry-default",
+                    "registry-variant",
+                    "empty",
+                )
+                nonvisual_manifest_state = (
+                    not manifest_state.get("output_path")
+                    and (
+                        not state_components
+                        or (record.get("metadata") or {}).get("gui_emptied")
+                    )
+                )
                 if (
                     not matches
                     and (
                         (len(definition_ids) == 1 and not _candidates(definition_ids))
                         or state_meta.get("coverage") == "playthrough"
+                        or (
+                            len(definition_ids) == 1
+                            and (host_planned_coverage or nonvisual_manifest_state)
+                        )
                     )
                 ):
                     if state_meta.get("coverage") == "playthrough":
-                        visual_key = stable_hash(
-                            visual_components(state_components)
-                        )
                         output_path = manifest_state.get("output_path")
-                        visual_twin = conn.execute(
-                            """
-                            SELECT 1 FROM states
-                            WHERE definition_id = ?
-                              AND visual_key = ?
-                              AND integrity IN ('valid', 'game-missing')
-                              AND status IN ('rendered', 'cached')
-                              AND output_path IS NOT NULL
-                            """,
-                            (target_definition_id, visual_key),
-                        ).fetchone()
-                        if visual_twin is None and output_path:
+                        # A visual twin alone is NOT an execution duplicate:
+                        # another symbolic value may need the same pixels in a
+                        # different exact-dispatch branch. Only the output-row
+                        # check below, which also compares attrs and overrides,
+                        # may suppress a manifest state as redundant.
+                        visual_twin = None
+                        if output_path:
                             output_rows = conn.execute(
                                 """
                                 SELECT attrs_json, metadata_json FROM states
@@ -518,6 +626,11 @@ def _ingest_composites_manifest(
                         run_id=run_id,
                         state=created,
                         manifest_state=manifest_state,
+                        components=(
+                            state_components
+                            if state_meta.get("coverage") == "playthrough"
+                            else None
+                        ),
                     )
                     counts["outputs_updated"] += int(updated)
                     continue
@@ -537,6 +650,11 @@ def _ingest_composites_manifest(
                 run_id=run_id,
                 state=matches[0],
                 manifest_state=manifest_state,
+                components=(
+                    state_components
+                    if state_meta.get("coverage") == "playthrough"
+                    else None
+                ),
             )
             counts["states_matched"] += 1
             counts["outputs_updated"] += int(updated)

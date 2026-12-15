@@ -10,13 +10,12 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
-import re
 import sqlite3
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from ..fingerprint import ordered_visual_components
 from .db import canonical_json, stable_hash, transaction
 
 DEFAULT_BATCH_SIZE = 100
@@ -105,7 +104,6 @@ def _state_payload(state: dict[str, Any]) -> dict[str, Any]:
         "attrs": state.get("attrs"),
         "components": state.get("components"),
         "coverage": state.get("coverage"),
-        "renderable": state.get("renderable"),
         "state_tag": state.get("state_tag"),
         "symbolic_overrides": state.get("symbolic_overrides") or {},
     }
@@ -240,67 +238,9 @@ def _upsert_definition(
     return definition_id, key
 
 
-_VISUAL_COMPONENT_KEYS = (
-    "source",
-    "kind",
-    "x",
-    "y",
-    "flip_x",
-    "flip_y",
-    "alpha",
-    "zoom",
-    "zoom_y",
-    "crop",
-    "xanchor",
-    "yanchor",
-)
-
-
 def visual_components(components: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """Normalize components to the engine's rendered-content identity.
-
-    The field set mirrors the runtime hook's visual fingerprint: stacking order
-    is normalized by numeric zorder, then the numeric value is omitted. This
-    lets live playthrough captures (which expose tree order, not the AST's
-    zorder integer) match static layer stacks. Semantic fields such as
-    ``group`` and ``attribute`` are excluded too.
-    """
-    def _zorder(component: dict[str, Any]) -> float:
-        value = component.get("zorder")
-        return value if isinstance(value, (int, float)) else 0
-
-    ordered = sorted(
-        (component for component in components or [] if isinstance(component, dict)),
-        key=_zorder,
-    )
-    normalized: list[dict[str, Any]] = []
-    for component in ordered:
-        row = {
-            key: component.get(key)
-            if component.get(key) is not None
-            else (
-                0
-                if key in ("x", "y")
-                else False
-                if key in ("flip_x", "flip_y")
-                else None
-            )
-            for key in _VISUAL_COMPONENT_KEYS
-        }
-        # Windows resolves ArmL/armL and Gate/gate to the same files. Preserve
-        # case sensitivity on POSIX while using the host's actual path identity.
-        source = re.sub(r"/+", "/", str(row["source"] or "").replace("\\", "/"))
-        row["source"] = os.path.normcase(source)
-        normalized.append(row)
-    # Repeating the exact same visual placement is redundant: drawing the
-    # same source with the same transform twice cannot change the result.
-    # Collapse it while retaining the first placement's order.
-    return [
-        json.loads(row)
-        for row in dict.fromkeys(
-            json.dumps(component, sort_keys=True) for component in normalized
-        )
-    ]
+    """Normalize with the same pixel semantics as planner and playthrough."""
+    return ordered_visual_components(components or [])
 
 
 def _upsert_state(

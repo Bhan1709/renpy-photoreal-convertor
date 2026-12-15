@@ -317,7 +317,7 @@ def _native_animation_result(
     definition: dict[str, Any],
     game_folder: Any,
 ) -> tuple[str, str, str | None, str | None] | None:
-    """Retain a native scene-overlay animation instead of flattening it."""
+    """Retain a native animation instead of substituting one static frame."""
     metadata = definition.get("metadata") or {}
     animation = metadata.get("animation") or {}
     standalone = metadata.get("standalone") or {}
@@ -326,7 +326,7 @@ def _native_animation_result(
         or animation.get("full_animation_exported", False)
         or animation.get("full_static_scene") is not False
         or standalone.get("standalone") is not True
-        or standalone.get("role") != "scene-overlay"
+        or standalone.get("role") not in ("animation", "scene-overlay")
         or game_folder is None
     ):
         return None
@@ -358,7 +358,10 @@ def _native_incomplete_scene_result(
     )
     missing = any(
         not state["row"]["output_path"]
-        and "missing:" in str(state["row"]["error"] or "")
+        and (
+            "missing:" in str(state["row"]["error"] or "")
+            or "missing components:" in str(state["row"]["error"] or "")
+        )
         for state in states
     )
     nested_only = any(
@@ -574,6 +577,16 @@ def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[s
             row_data["output_path"], target_id = alias
             row_data["status"] = "rendered"
             metadata["output_alias_state_id"] = target_id
+            target = conn.execute(
+                "SELECT metadata_json FROM states WHERE state_id = ?", (target_id,)
+            ).fetchone()
+            if target is not None:
+                try:
+                    target_metadata = json.loads(target["metadata_json"] or "{}")
+                except json.JSONDecodeError:
+                    target_metadata = {}
+                if target_metadata.get("render_origin"):
+                    metadata["render_origin"] = target_metadata["render_origin"]
             if definition_id not in witness_overrides_by_definition:
                 witness_overrides_by_definition[definition_id] = (
                     execution_witness_dispatch_overrides(conn, definition_id)
@@ -772,6 +785,21 @@ def refresh_substitution_matrix(
         """,
         (run_id,),
     ).fetchall()
+    resolved_usage_definitions: dict[str, str | None] = {}
+    usage_site_groups: dict[tuple[Any, ...], list[sqlite3.Row]] = {}
+    for usage in usages:
+        definition_id = _resolve_usage_definition_id(
+            usage, definition_ids_by_name, definitions
+        )
+        resolved_usage_definitions[str(usage["usage_id"])] = definition_id
+        site_group_key = (
+            definition_id or str(usage["raw_name"] or ""),
+            usage["source_file"],
+            usage["source_line"],
+            usage["statement"],
+        )
+        usage_site_groups.setdefault(site_group_key, []).append(usage)
+
     covered = blocked = gui_filtered = non_visual = 0
     animation_cache: dict[str, tuple[str, str, str | None, str | None] | None] = {}
     native_cache: dict[str, tuple[str, str, str | None, str | None] | None] = {}
@@ -797,9 +825,14 @@ def refresh_substitution_matrix(
 
     with transaction(conn):
         for usage in usages:
-            definition_id = _resolve_usage_definition_id(
-                usage, definition_ids_by_name, definitions
+            definition_id = resolved_usage_definitions[str(usage["usage_id"])]
+            site_group_key = (
+                definition_id or str(usage["raw_name"] or ""),
+                usage["source_file"],
+                usage["source_line"],
+                usage["statement"],
             )
+            shared_site_has_variants = len(usage_site_groups[site_group_key]) > 1
             definition = definitions.get(definition_id or "") or {"metadata": {}, "states": []}
             metadata = definition["metadata"]
             state_rows = definition["states"]
@@ -808,6 +841,10 @@ def refresh_substitution_matrix(
                 for state in state_rows
                 if not is_gui_emptied_state(metadata, state["metadata"])
                 and state["row"]["integrity"] != "invalid-unreachable"
+                and not (
+                    state["row"]["integrity"] == "unsupported"
+                    and state["metadata"].get("grounded_by")
+                )
                 and (
                     state["row"]["coverage"] != "unresolved"
                     or _has_dispatch_output(state)
@@ -866,6 +903,26 @@ def refresh_substitution_matrix(
                 status = "gui-filtered"
                 strategy = "gui-filtered"
                 gui_filtered += 1
+            elif usage["statement"] == "show_screen" and metadata.get(
+                "interaction_ambiguous"
+            ):
+                status = "native-retained"
+                strategy = "scene-group"
+                reason = (
+                    "native screen retained; legacy interactive/static artwork "
+                    "ownership is ambiguous"
+                )
+            elif (
+                usage["statement"] == "show_screen"
+                and metadata.get("interaction_only")
+                and not rendered
+            ):
+                status = "native-retained"
+                strategy = "scene-group"
+                reason = (
+                    "native interactions retained; execution found no static "
+                    "background artwork"
+                )
             elif _is_empty_nonvisual_definition(usage, definition) or _is_nonvisual_usage(usage, definition):
                 status = "non-visual-noop"
                 strategy = "non-visual-noop"
@@ -916,7 +973,11 @@ def refresh_substitution_matrix(
                                 reason = None
                                 break
             elif invalid_matches:
-                if same_site_rendered and usage["statement"] != "show_screen":
+                if (
+                    same_site_rendered
+                    and not shared_site_has_variants
+                    and usage["statement"] != "show_screen"
+                ):
                     chosen = same_site_rendered[0]
                     output_path = chosen["row"]["output_path"]
                     state_id = chosen["row"]["state_id"]
@@ -988,6 +1049,18 @@ def refresh_substitution_matrix(
                     native_scene = _native_incomplete_scene_result(definition, game_folder)
                     if native_scene is not None:
                         status, strategy, output_path, reason = native_scene
+                    elif "duplicates another dispatch condition" in dispatch_ineligibility or "duplicates a static attribute outcome" in dispatch_ineligibility:
+                        # Identical conditions with different captured visuals
+                        # are conflicting execution evidence. Picking either
+                        # output would be speculative; retain the native screen.
+                        status = "native-retained"
+                        strategy = "scene-group"
+                        output_path = None
+                        state_id = None
+                        reason = (
+                            "native screen retained; execution states have "
+                            "conflicting visuals under identical dispatch conditions"
+                        )
                     else:
                         status = "blocked-output"
                         strategy = "blocked-output"
@@ -1006,7 +1079,7 @@ def refresh_substitution_matrix(
                     else:
                         status = "definition-dispatch"
                         reason = "use the screen's complete state dispatch behind its interactions"
-            elif same_site_rendered:
+            elif same_site_rendered and not shared_site_has_variants:
                 chosen = same_site_rendered[0]
                 output_path = chosen["row"]["output_path"]
                 state_id = chosen["row"]["state_id"]
@@ -1021,6 +1094,7 @@ def refresh_substitution_matrix(
                     dispatch_ineligibility
                     and registry_base is not None
                     and "duplicates a static attribute outcome" in dispatch_ineligibility
+                    and not shared_site_has_variants
                     and all(
                         state is registry_base or state["row"]["coverage"] == "playthrough"
                         for state in dispatch_state_rows
@@ -1105,6 +1179,16 @@ def refresh_substitution_matrix(
                     if state["metadata"].get("output_alias_state_id")
                 },
             }
+            selected_state = next(
+                (
+                    state
+                    for state in state_rows
+                    if str(state["row"]["state_id"]) == str(state_id)
+                ),
+                None,
+            )
+            if selected_state and selected_state["metadata"].get("render_origin"):
+                evidence["render_origin"] = selected_state["metadata"]["render_origin"]
             conn.execute(
                 """
                 UPDATE definition_usages

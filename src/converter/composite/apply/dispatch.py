@@ -32,6 +32,11 @@ class DispatchState:
     visual_key: str | None = None
     output_state_id: str | None = None
     grounded_base: bool = False
+    origin_x: int = 0
+    origin_y: int = 0
+    # Execution proved this screen state has no static artwork. It needs an
+    # explicit no-add branch, not a transparent placeholder or a native screen.
+    empty: bool = False
 
 
 def state_image_name(state: DispatchState) -> str:
@@ -50,9 +55,21 @@ def _json_object(raw: str, *, state_id: str) -> dict[str, Any]:
     return value
 
 
+def _render_origin(metadata: dict[str, Any], *, state_id: str) -> tuple[int, int]:
+    raw = metadata.get("render_origin") or {}
+    if not isinstance(raw, dict):
+        raise TypeError(f"invalid render origin for dispatch state {state_id}")
+    try:
+        return int(raw.get("x", 0) or 0), int(raw.get("y", 0) or 0)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"invalid render origin for dispatch state {state_id}") from exc
+
+
 def load_definition_states(
     conn: sqlite3.Connection,
     definition_id: str,
+    *,
+    include_interaction_empty: bool = False,
 ) -> tuple[DispatchState, ...]:
     """Load a complete variable-only dispatch or explain why it is ineligible."""
     definition = conn.execute(
@@ -90,6 +107,10 @@ def load_definition_states(
         if (
             is_gui_emptied_state(definition_metadata, metadata)
             or row["integrity"] == "invalid-unreachable"
+            or (
+                row["integrity"] == "unsupported"
+                and metadata.get("grounded_by")
+            )
         ):
             continue
         output_path = row["output_path"]
@@ -99,17 +120,35 @@ def load_definition_states(
         if alias is not None:
             output_path, output_state_id = alias
             status = "rendered"
+            target = conn.execute(
+                "SELECT metadata_json FROM states WHERE state_id = ?",
+                (output_state_id,),
+            ).fetchone()
+            if target is not None:
+                target_metadata = _json_object(
+                    target["metadata_json"], state_id=output_state_id
+                )
+                if target_metadata.get("render_origin"):
+                    metadata["render_origin"] = target_metadata["render_origin"]
         if row["coverage"] == "unresolved" and not output_path:
             continue
+        interaction_empty = bool(
+            include_interaction_empty
+            and metadata.get("interaction_only")
+            and row["integrity"] in ("valid", "game-missing")
+            and (row["components_json"] or "[]") == "[]"
+            and not output_path
+        )
         if (
             row["integrity"] in ("valid", "game-missing")
             and (row["components_json"] or "[]") == "[]"
             and not output_path
+            and not interaction_empty
         ):
             continue
         if not metadata.get("symbolic_overrides") and state_id in witness_overrides:
             metadata["symbolic_overrides"] = witness_overrides[state_id]
-        if (
+        if not interaction_empty and (
             status not in ("rendered", "cached")
             or row["integrity"] not in ("valid", "game-missing", "unresolved")
             or not output_path
@@ -124,10 +163,11 @@ def load_definition_states(
             raise ValueError(f"invalid attributes for dispatch state {state_id}") from exc
         if not isinstance(attributes, list):
             raise TypeError(f"non-list attributes for dispatch state {state_id}")
+        origin_x, origin_y = _render_origin(metadata, state_id=state_id)
         states.append(
             DispatchState(
                 state_id=state_id,
-                output_path=str(output_path),
+                output_path=str(output_path or ""),
                 overrides=dict(metadata.get("symbolic_overrides") or {}),
                 state_tag=metadata.get("state_tag"),
                 attributes=tuple(str(attribute) for attribute in attributes),
@@ -137,6 +177,9 @@ def load_definition_states(
                     metadata.get("suffix") == "__base"
                     and not metadata.get("symbolic_overrides")
                 ),
+                origin_x=origin_x,
+                origin_y=origin_y,
+                empty=interaction_empty,
             )
         )
     unique: dict[tuple[Any, ...], DispatchState] = {}
@@ -145,6 +188,8 @@ def load_definition_states(
             state.attributes,
             tuple(sorted((str(key), str(value)) for key, value in state.overrides.items())),
             state.output_path,
+            state.origin_x,
+            state.origin_y,
         )
         unique.setdefault(identity, state)
     return tuple(unique.values())
@@ -172,6 +217,33 @@ def _relpath(output_path: str, game_folder: Path | None) -> str:
     return "composites/" + Path(raw).name
 
 
+def image_expression(
+    output_path: str,
+    game_folder: Path | None,
+    origin: tuple[int, int] = (0, 0),
+) -> str:
+    """Return an image expression that restores the renderer's game-space origin."""
+    path = json.dumps(_relpath(output_path, game_folder))
+    origin_x, origin_y = origin
+    if origin_x or origin_y:
+        return (
+            f"Transform({path}, xoffset={int(origin_x)}, "
+            f"yoffset={int(origin_y)})"
+        )
+    return path
+
+
+def state_image_definition(
+    state: DispatchState, *, game_folder: Path | None = None
+) -> str:
+    expression = image_expression(
+        state.output_path,
+        game_folder,
+        (state.origin_x, state.origin_y),
+    )
+    return f"image {state_image_name(state)} = {expression}"
+
+
 def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
     if not states:
         raise ValueError(f"no valid rendered states for {image_name}")
@@ -182,7 +254,7 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
         raise ValueError(f"invalid Ren'Py image name: {image_name!r}")
 
     dimensions: frozenset[str] | None = None
-    seen: dict[tuple[tuple[str, str], ...], tuple[str | None, str]] = {}
+    seen: dict[tuple[tuple[str, str], ...], tuple[Any, ...]] = {}
     for state in states:
         if state.attributes:
             raise ValueError("attribute-bearing states require the attribute dispatch emitter")
@@ -197,7 +269,12 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
         elif keys != dimensions:
             raise ValueError("dispatch states use inconsistent symbolic dimensions")
         identity = tuple(sorted((str(key), str(value)) for key, value in state.overrides.items()))
-        outcome = (state.visual_key, state.output_path)
+        outcome = (
+            state.visual_key,
+            state.output_path,
+            state.origin_x,
+            state.origin_y,
+        )
         if identity in seen:
             if seen[identity] != outcome:
                 raise ValueError(f"duplicate dispatch condition for state {state.state_id}")
@@ -217,12 +294,13 @@ def emit_definition_dispatch(
     default or incomplete composite. Attribute-bearing states are rejected by
     ``load_definition_states`` until their dedicated adapter is available.
     """
+    if any(state.empty for state in states):
+        raise ValueError("interaction-only empty states require a screen wrapper")
     _validate(image_name, states)
     function_name = "ce_dispatch_" + stable_hash({"image": image_name})[:16]
     lines: list[str] = []
     for state in states:
-        path = _relpath(state.output_path, game_folder)
-        lines.append(f"image {state_image_name(state)} = {json.dumps(path)}")
+        lines.append(state_image_definition(state, game_folder=game_folder))
     lines.extend(["", "init python:", f"    def {function_name}(st, at):"])
     for index, state in enumerate(states):
         keyword_ = "if" if index == 0 else "elif"

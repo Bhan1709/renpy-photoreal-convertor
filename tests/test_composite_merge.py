@@ -98,7 +98,7 @@ def test_plan_states_collapses_atl_animation_frames() -> None:
     assert states[0].state["atl_frames_collapsed"] == 1
 
 
-def test_plan_states_partition_gated_layers_never_stacked() -> None:
+def test_plan_states_rejects_unresolved_independent_condition_combinations() -> None:
     image_def = {
         "name": "em",
         "tag": "em",
@@ -113,16 +113,17 @@ def test_plan_states_partition_gated_layers_never_stacked() -> None:
         ],
     }
     states = plan_states(image_def)
-    # base + one variant per distinct condition (arm1, arm2, witch);
-    # the two witch outfit pieces share one variant.
     assert len(states) == 4
     base = states[0]
     assert base.suffix == ""
     assert [c.source for c in base.components] == ["body.png", "brow.png"]
-    arm1 = next(s for s in states if "emmaArmL_1" in s.suffix)
-    assert [c.source for c in arm1.components] == ["body.png", "brow.png", "arm1.png"]
-    arm2 = next(s for s in states if "emmaArmL_2" in s.suffix)
-    assert [c.source for c in arm2.components] == ["body.png", "brow.png", "arm2.png"]
+    variants = states[1:]
+    assert all(state.state["coverage"] == "unresolved" for state in variants)
+    assert all(state.state["renderable"] is False for state in variants)
+    assert all(
+        state.state["integrity"]["status"] == "unsupported"
+        for state in variants
+    )
     witch = next(s for s in states if "witch" in s.suffix)
     assert [c.source for c in witch.components] == [
         "body.png",
@@ -130,7 +131,12 @@ def test_plan_states_partition_gated_layers_never_stacked() -> None:
         "outfit_top.png",
         "outfit_leg.png",
     ]
-    assert witch.state["coverage"] == "registry-variant"
+    assert not any(
+        {"arm1.png", "outfit_top.png"}.issubset(
+            {component.source for component in state.components}
+        )
+        for state in states
+    )
 
 
 def test_plan_states_gated_only_has_no_base_state() -> None:
@@ -147,6 +153,8 @@ def test_plan_states_gated_only_has_no_base_state() -> None:
     assert len(states) == 2
     assert all(s.suffix.startswith("__if_") for s in states)
     assert all(s.components for s in states)
+    assert all(s.state["coverage"] == "registry-variant" for s in states)
+    assert all(s.state["integrity"]["status"] == "valid" for s in states)
 
 
 def test_plan_states_uses_worker_full_stacks_and_dedups() -> None:
@@ -235,6 +243,33 @@ def test_map_usages_attaches_by_tag_and_dedups(tmp_path: Path) -> None:
     assert mapped["bgRoom"][0]["statement"] == "scene"
 
 
+def test_map_usages_preserves_shared_site_attribute_variants(tmp_path: Path) -> None:
+    records = _shard_fixture()
+    records.append(
+        {
+            "type": "usage",
+            "statement": "show",
+            "name": "ha he5",
+            "tag": "ha",
+            "attributes": ["he5"],
+            "cumulative_attrs": ["he5", "hb1"],
+            "source_file": "game/a.rpy",
+            "line": 10,
+        }
+    )
+    shard = load_shard(_write_shard(tmp_path / "variants.ndjson", records))
+    shows = [
+        usage
+        for usage in map_usages(shard.image_defs, shard.usages)["ha"]
+        if usage["statement"] == "show"
+    ]
+    assert len(shows) == 2
+    assert {tuple(usage["cumulative_attrs"]) for usage in shows} == {
+        (),
+        ("he5", "hb1"),
+    }
+
+
 def test_map_usages_unwraps_quoted_expression_name(tmp_path: Path) -> None:
     records = _shard_fixture() + [
         {
@@ -264,6 +299,12 @@ def test_nested_image_part_with_states_renders_standalone(tmp_path: Path) -> Non
             "tag": "bgHome",
             "kind": "layeredimage",
             "components": [{"source": "bgs/home/day.jpg", "kind": "file"}],
+            "states": [
+                {
+                    "coverage": "runtime-resolved",
+                    "components": [{"source": "bgs/home/day.jpg", "kind": "file"}],
+                }
+            ],
             "nested_images": ["homeFurniture"],
         },
         {
@@ -391,7 +432,12 @@ def test_merge_playthrough_states_adds_and_dedups(tmp_path: Path) -> None:
     ha = next(c for c in composites if c.name == "ha")
     assert len(ha.states) == base_count + 1
     st = ha.states[-1]
-    assert st.suffix.startswith("__pt_abc123def456")
+    from converter.composite.fingerprint import pixel_fp
+
+    expected_fp = pixel_fp(pt_state["components"])
+    assert expected_fp != "abc123def456"
+    assert st.suffix.startswith(f"__pt_{expected_fp}")
+    assert st.state["fingerprint"] == expected_fp
     assert st.state["coverage"] == "playthrough"
     assert st.state["speaker"] == "h"
     assert [c.source for c in st.components] == ["chars/ha/body.png", "chars/ha/arm2.png"]
@@ -442,6 +488,41 @@ def test_merge_playthrough_states_creates_dynamic_tag(tmp_path: Path) -> None:
     new = next(c for c in composites if c.tag == "mysteryGirl")
     assert new.metadata.get("dynamic_name") is True
     assert new.states[0].state["coverage"] == "playthrough"
+
+
+def test_merge_playthrough_quoted_tag_prefers_registered_image(tmp_path: Path) -> None:
+    shard = load_shard(_write_shard(tmp_path / "s.ndjson", _shard_fixture()))
+    composites, _summaries = plan_composites(shard)
+    before = len(composites)
+
+    added = merge_playthrough_states(
+        composites,
+        [
+            {
+                "type": "state",
+                "tag": '"bgRoom"',
+                "attrs": [],
+                "components": [{"source": "bgs/room-variant.png", "kind": "file"}],
+            },
+            {
+                "type": "state",
+                "tag": '"bgs/home/letter.png"',
+                "attrs": [],
+                "components": [{"source": "bgs/home/letter.png", "kind": "file"}],
+            },
+        ],
+    )
+
+    assert added == 2
+    assert len(composites) == before + 1
+    room = next(c for c in composites if c.tag == "bgRoom")
+    assert any(
+        component.source == "bgs/room-variant.png"
+        for state in room.states
+        for component in state.components
+    )
+    direct = next(c for c in composites if c.tag == '"bgs/home/letter.png"')
+    assert direct.metadata["dynamic_name"] is True
 
 
 def test_merge_playthrough_states_preserves_native_empty_dynamic_tag(tmp_path: Path) -> None:
@@ -1100,6 +1181,288 @@ def test_unresolved_review_omits_art_gaps_when_shard_lacks_them() -> None:
     assert review["summary"]["art_gap_findings"] == 0
     assert review["art_gaps"] == []
     shard_path.unlink()
+
+
+def test_screen_plan_excludes_only_interactive_occurrences() -> None:
+    """A static add and a Drag may share a source without sharing ownership."""
+    from converter.composite.fingerprint import pixel_fp
+
+    static = {"source": "bgs/room.png", "kind": "file", "zorder": 0}
+    same_source_static = {"source": "chars/item.png", "kind": "file", "x": 10}
+    dragged = {
+        "source": "chars/item.png",
+        "kind": "file",
+        "x": 200,
+        "interactive": True,
+        "nested_image": "itemGraphic",
+    }
+    hovered = {
+        "source": "chars/item-hover.png",
+        "kind": "file",
+        "x": 200,
+        "interactive": True,
+        "nested_image": "itemGraphic",
+    }
+    raw = [static, same_source_static, dragged, hovered]
+    states = plan_states(
+        {
+            "name": "sample",
+            "tag": "sample",
+            "kind": "screen",
+            "states": [{"attrs": [], "components": raw}],
+        }
+    )
+
+    assert [component.source for component in states[0].components] == [
+        "bgs/room.png",
+        "chars/item.png",
+    ]
+    assert states[0].state["fingerprint"] == pixel_fp(
+        [static, same_source_static]
+    )
+    assert states[0].state["captured_component_count"] == 4
+    assert states[0].state["interactive_components_stripped"] == 2
+    assert states[0].state["interactive_control_images"] == ["itemGraphic"]
+    assert states[0].state["interactive_capture_provenance"] == "execution"
+
+
+def test_legacy_screen_controls_strip_and_interaction_only_stays_empty(tmp_path: Path) -> None:
+    records = [
+        _meta(),
+        {
+            "type": "image_def",
+            "name": "sample",
+            "tag": "sample",
+            "kind": "screen",
+            "uses_images": ["itemGraphic"],
+            "control_assets": ["itemGraphic"],
+            "states": [
+                {
+                    "attrs": [],
+                    "components": [
+                        {"source": "bgs/room.png", "kind": "file"},
+                        {"source": "chars/item.png", "kind": "file"},
+                    ],
+                }
+            ],
+        },
+        {
+            "type": "image_def",
+            "name": "itemGraphic",
+            "tag": "itemGraphic",
+            "kind": "layeredimage",
+            "components": [{"source": "chars/item.png", "kind": "file"}],
+            "states": [
+                {
+                    "attrs": [],
+                    "components": [{"source": "chars/item.png", "kind": "file"}],
+                }
+            ],
+        },
+    ]
+    shard = load_shard(_write_shard(tmp_path / "controls.ndjson", records))
+    composites, _ = plan_composites(shard)
+    parent = next(record for record in composites if record.name == "sample")
+    child = next(record for record in composites if record.name == "itemGraphic")
+
+    assert [component.source for component in parent.states[0].components] == [
+        "bgs/room.png"
+    ]
+    assert parent.states[0].state["interactive_capture_provenance"] == "control-assets"
+    assert child.metadata["part_of"] == ["sample"]
+    assert child.states[0].components[0].source == "chars/item.png"
+
+    empty = plan_states(
+        {
+            "name": "controlsOnly",
+            "tag": "controlsOnly",
+            "kind": "screen",
+            "states": [
+                {
+                    "attrs": [],
+                    "symbolic_overrides": {"tab": "1"},
+                    "components": [
+                        {
+                            "source": "chars/item.png",
+                            "kind": "file",
+                            "interactive": True,
+                        }
+                    ],
+                }
+            ],
+        }
+    )[0]
+    assert empty.components == []
+    assert empty.state["interaction_only"] is True
+    assert empty.state["renderable"] is False
+
+
+def test_legacy_shared_control_and_static_source_retains_native_screen(tmp_path: Path) -> None:
+    records = [
+        _meta(),
+        {
+            "type": "image_def",
+            "name": "ambiguous",
+            "tag": "ambiguous",
+            "kind": "screen",
+            "control_assets": ["chars/item.png"],
+            "art_guards": [{"file": "chars/item.png", "raw": "True", "atoms": []}],
+            "states": [
+                {
+                    "attrs": [],
+                    "components": [
+                        {"source": "bgs/room.png", "kind": "file"},
+                        {"source": "chars/item.png", "kind": "file"},
+                    ],
+                }
+            ],
+        },
+    ]
+    shard = load_shard(_write_shard(tmp_path / "ambiguous.ndjson", records))
+    composites, _ = plan_composites(shard)
+    parent = composites[0]
+
+    assert parent.metadata["interaction_ambiguous"] is True
+    assert parent.states[0].state["interactive_control_ambiguous"] is True
+    assert parent.states[0].state["renderable"] is False
+
+
+def test_playthrough_parent_fingerprint_excludes_legacy_controls(tmp_path: Path) -> None:
+    records = [
+        _meta(),
+        {
+            "type": "image_def",
+            "name": "sample",
+            "tag": "sample",
+            "kind": "screen",
+            "control_assets": ["chars/item.png"],
+            "states": [
+                {
+                    "attrs": [],
+                    "symbolic_overrides": {"tab": "0"},
+                    "components": [{"source": "bgs/room.png", "kind": "file"}],
+                }
+            ],
+        },
+    ]
+    shard = load_shard(_write_shard(tmp_path / "replay.ndjson", records))
+    composites, _ = plan_composites(shard)
+    static = [{"source": "bgs/room.png", "kind": "file"}]
+    captured = static + [{"source": "chars/item.png", "kind": "file"}]
+
+    assert merge_playthrough_states(
+        composites,
+        [
+            {
+                "tag": "sample",
+                "kind": "screen",
+                "components": captured,
+                "symbolic_overrides": {"tab": "1"},
+            }
+        ],
+    ) == 1
+    from converter.composite.fingerprint import pixel_fp
+
+    state = composites[0].states[-1]
+    assert [component.source for component in state.components] == ["bgs/room.png"]
+    assert state.state["fingerprint"] == pixel_fp(static)
+    assert state.suffix == f"__pt_{pixel_fp(static)}"
+    assert state.state["interactive_components_stripped"] == 1
+
+
+def test_replay_prescan_strips_child_variants_from_later_shards(tmp_path: Path) -> None:
+    records = [
+        _meta(),
+        {
+            "type": "image_def",
+            "name": "sample",
+            "tag": "sample",
+            "kind": "screen",
+            "uses_images": ["itemGraphic"],
+            "control_assets": ["itemGraphic"],
+            "states": [
+                {
+                    "attrs": [],
+                    "symbolic_overrides": {"tab": "0"},
+                    "components": [{"source": "bgs/room.png", "kind": "file"}],
+                }
+            ],
+        },
+        {
+            "type": "image_def",
+            "name": "itemGraphic",
+            "tag": "itemGraphic",
+            "kind": "layeredimage",
+            "components": [{"source": "chars/item.png", "kind": "file"}],
+            "states": [
+                {
+                    "attrs": [],
+                    "components": [{"source": "chars/item.png", "kind": "file"}],
+                }
+            ],
+        },
+    ]
+    shard = load_shard(_write_shard(tmp_path / "variant_prescan.ndjson", records))
+    composites, _ = plan_composites(shard)
+    witnesses = [
+        {
+            "tag": "sample",
+            "kind": "screen",
+            "components": [
+                {"source": "bgs/room.png", "kind": "file"},
+                {"source": "chars/item-hover.png", "kind": "file"},
+            ],
+            "symbolic_overrides": {"tab": "1"},
+        },
+        {
+            "tag": "itemGraphic",
+            "kind": "layeredimage",
+            "nested_of": "sample",
+            "components": [{"source": "chars/item-hover.png", "kind": "file"}],
+            "symbolic_overrides": {"active": "True"},
+        },
+    ]
+
+    assert merge_playthrough_states(composites, witnesses) == 2
+    parent = next(record for record in composites if record.name == "sample")
+    captured = next(
+        state for state in parent.states if state.state.get("coverage") == "playthrough"
+    )
+    assert [component.source for component in captured.components] == ["bgs/room.png"]
+    assert captured.state["interactive_component_sources"] == ["chars/item-hover.png"]
+    assert "chars/item-hover.png" in parent.metadata["interaction_control_sources"]
+
+
+def test_duplicate_interaction_only_witnesses_are_deduped(tmp_path: Path) -> None:
+    records = [
+        _meta(),
+        {
+            "type": "image_def",
+            "name": "sample",
+            "tag": "sample",
+            "kind": "screen",
+            "control_assets": ["chars/item.png"],
+            "states": [
+                {
+                    "attrs": [],
+                    "symbolic_overrides": {"tab": "0"},
+                    "components": [{"source": "bgs/room.png", "kind": "file"}],
+                }
+            ],
+        },
+    ]
+    shard = load_shard(_write_shard(tmp_path / "empty_replay.ndjson", records))
+    composites, _ = plan_composites(shard)
+    witness = {
+        "tag": "sample",
+        "kind": "screen",
+        "components": [{"source": "chars/item.png", "kind": "file"}],
+        "symbolic_overrides": {"tab": "1"},
+    }
+
+    assert merge_playthrough_states(composites, [witness, dict(witness)]) == 1
+    empty = [state for state in composites[0].states if state.state.get("interaction_only")]
+    assert len(empty) == 1
 
 
 def _part_of_shard_records() -> list[dict]:

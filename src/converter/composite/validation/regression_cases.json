@@ -235,6 +235,7 @@
           "name": "giXS1",
           "tag": "giXS1",
           "kind": "screen",
+          "uses_images": ["giXS1Makeup"],
           "nested_images": ["giXS1Makeup"],
           "components": [],
           "states": [
@@ -299,6 +300,18 @@
           "name": "riverFX",
           "tag": "riverFX",
           "kind": "displayable",
+          "animation": {
+            "role": "scene-overlay",
+            "frames": [
+              "bgs/river/river1.png",
+              "bgs/river/river2.png",
+              "bgs/river/river3.png"
+            ],
+            "frame_duration_s": 0.55,
+            "repeat": true,
+            "representative_frame": "bgs/river/river1.png",
+            "scene_group": ["bgRiver", "riverFX", "riverWiggleFX", "bgRiverRocky"]
+          },
           "files": [
             "bgs/river/river1.png",
             "bgs/river/river2.png",

@@ -75,6 +75,8 @@ def _skip_reason(metadata: Mapping[str, Any]) -> str:
     has no visible layers under game defaults. The review file collects
     each bucket by its own marker text.
     """
+    if metadata.get("unused"):
+        return "no execution usage or inclusion by a used composite; render skipped"
     if metadata.get("gui_emptied"):
         return (
             "every component is a gui/ asset: stripped by the "
@@ -110,13 +112,112 @@ def _skip_reason(metadata: Mapping[str, Any]) -> str:
     )
 
 
+def _prune_unused_composites(composites: list[Any]) -> int:
+    """Skip render work outside the execution/dependency closure.
+
+    Runtime discovery and manifest evidence remain intact. Duplicate names are
+    retained conservatively, and playthrough-only definitions are roots because
+    their live witness is independent execution evidence.
+    """
+    by_name: dict[str, list[Any]] = {}
+    for rec in composites:
+        by_name.setdefault(str(rec.name), []).append(rec)
+
+    needed: set[int] = set()
+    queue: list[Any] = []
+    for rec in composites:
+        witnessed = any(
+            state.state.get("coverage") == "playthrough" for state in rec.states
+        )
+        if rec.usages or witnessed:
+            needed.add(id(rec))
+            queue.append(rec)
+
+    while queue:
+        rec = queue.pop()
+        references: set[str] = set()
+        for key in (
+            "uses_images",
+            "uses_images_static",
+            "nested_images",
+            "control_assets",
+        ):
+            references.update(str(value) for value in rec.metadata.get(key) or ())
+        for component in rec.components:
+            if isinstance(component, Mapping) and component.get("kind") == "image":
+                references.add(str(component.get("source") or ""))
+        for state in rec.states:
+            for component in state.components:
+                if component.kind == "image":
+                    references.add(str(component.source))
+        for reference in references:
+            for dependency in by_name.get(reference, []):
+                if id(dependency) in needed:
+                    continue
+                needed.add(id(dependency))
+                queue.append(dependency)
+
+    pruned = 0
+    for rec in composites:
+        if id(rec) in needed or not rec.metadata.get("renderable"):
+            continue
+        rec.metadata["renderable"] = False
+        rec.metadata["unused"] = True
+        pruned += 1
+    return pruned
+
+
+def _safe_name_text(name: str) -> str:
+    return name.replace('"', "").replace("/", "__").replace(" ", "_")
+
+
+def _safe_output_name(rec: Any) -> str:
+    safe = _safe_name_text(rec.name)
+    if len(safe) > 96:
+        safe = safe[:80] + "__" + rec.identity
+    if rec.metadata.get("definition_ordinal", 0) or rec.metadata.get("filename_disambiguate"):
+        safe += "__" + rec.identity
+    return safe
+
+
+def _cache_origin(cache_path: Path) -> tuple[int, int] | None:
+    """Read renderer geometry alongside a cached image; bytes alone are not enough."""
+    import json
+
+    metadata_path = Path(str(cache_path) + ".json")
+    try:
+        payload = json.loads(metadata_path.read_text(encoding="utf-8"))
+        return int(payload["origin_x"]), int(payload["origin_y"])
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+
+
+def _store_cache_origin(cache_path: Path, origin_x: int, origin_y: int) -> None:
+    import json
+
+    metadata_path = Path(str(cache_path) + ".json")
+    temporary = Path(str(metadata_path) + ".tmp")
+    temporary.write_text(
+        json.dumps({"origin_x": int(origin_x), "origin_y": int(origin_y)}),
+        encoding="utf-8",
+    )
+    os.replace(temporary, metadata_path)
+
+
 def _dedupe_output_files(
     records: list[dict[str, Any]],
     output_dir: Path,
 ) -> int:
     """Keep one output path per byte-identical image and alias every reference."""
     groups: dict[str, list[Path]] = {}
-    for path in sorted(output_dir.rglob("*.webp")):
+    current_outputs = {
+        Path(state["output_path"]).resolve()
+        for record in records
+        for state in record.get("states") or []
+        if state.get("output_path")
+        and Path(state["output_path"]).suffix.lower() in {".webp", ".png"}
+    }
+    for path in sorted(current_outputs):
         if not path.is_file():
             continue
         digest = hashlib.sha256()
@@ -398,6 +499,7 @@ class CompositeGenerator:
         playthrough_targets: tuple[str, ...] | None = None,
         playthrough_target_stores: Mapping[str, Mapping[str, Any]] | None = None,
         playthrough_shards: tuple[Path, ...] | None = None,
+        render_cache_dir: Path | None = None,
     ) -> dict[str, Any]:
         """Generate composites.
 
@@ -461,6 +563,7 @@ class CompositeGenerator:
                 playthrough_targets=playthrough_targets,
                 playthrough_target_stores=playthrough_target_stores,
                 playthrough_shards=playthrough_shards,
+                render_cache_dir=render_cache_dir,
             )
             if summary.get("engine") == "runtime":
                 return summary
@@ -517,6 +620,7 @@ class CompositeGenerator:
         playthrough_targets: tuple[str, ...] | None = None,
         playthrough_target_stores: Mapping[str, Mapping[str, Any]] | None = None,
         playthrough_shards: tuple[Path, ...] | None = None,
+        render_cache_dir: Path | None = None,
     ) -> dict[str, Any]:
         cfg = self.config
         fmt = output_format.lower().lstrip(".")
@@ -687,6 +791,10 @@ class CompositeGenerator:
                 )
                 _pt_strict_failed = True
 
+        unused_pruned = _prune_unused_composites(composites)
+        if unused_pruned:
+            kv("Unused composites skipped", str(unused_pruned))
+
         gui_filtered_recs = [
             c for c in composites if c.metadata.get("gui_filtered")
         ]
@@ -734,9 +842,15 @@ class CompositeGenerator:
 
         # Per-sprite tasks: decode each unique layer ONCE, then composite every
         # state of that sprite from memory (see renderer.render_sprite_task).
+        safe_name_counts: dict[tuple[str, str], int] = {}
+        for rec in renderable:
+            key = (rec.character or "shared", _safe_name_text(rec.name))
+            safe_name_counts[key] = safe_name_counts.get(key, 0) + 1
         sprite_tasks: list[dict[str, Any]] = []
         sprite_recs: list[Any] = []
         for rec in renderable:
+            if safe_name_counts[(rec.character or "shared", _safe_name_text(rec.name))] > 1:
+                rec.metadata["filename_disambiguate"] = True
             sprite_tasks.append(self._build_sprite_task(rec, fmt, quality, effort))
             sprite_recs.append(rec)
 
@@ -745,8 +859,10 @@ class CompositeGenerator:
         # rendered - the cached file is the state's output. New outputs are
         # hardlinked into the cache after the render (copy on link
         # failure). The cache lives outside the --clean-wiped tree.
-        _rc_root = self.config.output_dir.parent / "composite-cache" / "render"
-        _rc_hits: dict[tuple[int, int], tuple[str, str]] = {}
+        _rc_root = render_cache_dir or (
+            self.config.output_dir.parent / "composite-cache" / "render"
+        )
+        _rc_hits: dict[tuple[int, int], tuple[str, str, int, int]] = {}
         _rc_pending: dict[tuple[int, int], str] = {}
         for sprite_i, task in enumerate(sprite_tasks):
             for state_idx, rck in enumerate(
@@ -755,7 +871,8 @@ class CompositeGenerator:
                 if not rck:
                     continue
                 _rc_path = _rc_root / f"{rck}.{fmt}"
-                if _rc_path.exists():
+                cached_origin = _cache_origin(_rc_path) if _rc_path.exists() else None
+                if _rc_path.exists() and cached_origin is not None:
                     # COPY-THROUGH: the state's output is its NORMAL path in
                     # output_dir (hardlinked to the cached bytes where the
                     # volume allows) - output_dir stays fully populated for
@@ -770,6 +887,8 @@ class CompositeGenerator:
                         _rc_hits[(sprite_i, state_idx)] = (
                             str(_rc_path),
                             str(_orig),
+                            cached_origin[0],
+                            cached_origin[1],
                         )
                         # Keep the ORIGINAL output path in the task: the
                         # dedupe's canonical mapping and every record must
@@ -961,6 +1080,7 @@ class CompositeGenerator:
                 for res in renderer.render_sprite_task(sprite_tasks[si], start, end):
                     bucket[int(res["index"])] = res
 
+        render_origins: dict[str, tuple[int, int]] = {}
         for sprite_i, rec in enumerate(sprite_recs):
             bucket = completed_results.get(sprite_i, {})
             task_skipped: dict[int, list[str]] = {}
@@ -986,7 +1106,8 @@ class CompositeGenerator:
                     # Cache hit: populate the state's NORMAL output path
                     # from the cached bytes (hardlink, copy on link
                     # failure), then record through the standard helper.
-                    _rc_cached, _rc_out = _rc_hit
+                    _rc_cached, _rc_out, origin_x, origin_y = _rc_hit
+                    render_origins[_rc_out] = (origin_x, origin_y)
                     try:
                         Path(_rc_out).parent.mkdir(
                             parents=True, exist_ok=True
@@ -1012,6 +1133,8 @@ class CompositeGenerator:
                             rendered_components=[],
                             duplicate_of=None,
                             skipped_components=None,
+                            origin_x=origin_x,
+                            origin_y=origin_y,
                         ),
                         records,
                     )
@@ -1021,6 +1144,8 @@ class CompositeGenerator:
                 if dup_info is not None:
                     # Content dedupe: identical pixels already on disk under
                     # the first state's name; no separate file is written.
+                    duplicate_path = str(dup_info["output_path"])
+                    origin_x, origin_y = render_origins.get(duplicate_path, (0, 0))
                     rr = RenderResult(
                         output_path=Path(dup_info["output_path"]),
                         status="rendered",
@@ -1028,6 +1153,8 @@ class CompositeGenerator:
                         rendered_components=[],
                         duplicate_of=dup_info.get("duplicate_of"),
                         skipped_components=task_skipped.get(state_idx) or None,
+                        origin_x=origin_x,
+                        origin_y=origin_y,
                     )
                 else:
                     default_res: dict[str, Any] = {
@@ -1043,7 +1170,11 @@ class CompositeGenerator:
                         error=chunk_res["error"],
                         rendered_components=chunk_res["rendered_components"] or None,
                         skipped_components=task_skipped.get(state_idx) or None,
+                        origin_x=int(chunk_res.get("origin_x", 0) or 0),
+                        origin_y=int(chunk_res.get("origin_y", 0) or 0),
                     )
+                    if rr.output_path is not None:
+                        render_origins[str(rr.output_path)] = (rr.origin_x, rr.origin_y)
                 if rr.status == "rendered":
                     rendered += 1
                     _rck_pending = _rc_pending.get((sprite_i, state_idx))
@@ -1060,6 +1191,9 @@ class CompositeGenerator:
                                 _shutil.copyfile(
                                     rr.output_path, _rck_pending
                                 )
+                            _store_cache_origin(
+                                Path(_rck_pending), rr.origin_x, rr.origin_y
+                            )
                         except OSError:
                             pass
                     if rr.duplicate_of:
@@ -1115,6 +1249,7 @@ class CompositeGenerator:
             records.append(
                 {
                     "name": rec.name,
+                    "composite_id": rec.identity,
                     "tag": rec.tag,
                     "kind": rec.kind,
                     "character": rec.character,
@@ -1171,6 +1306,7 @@ class CompositeGenerator:
             records.append(
                 {
                     "name": rec.name,
+                    "composite_id": rec.identity,
                     "tag": rec.tag,
                     "kind": rec.kind,
                     "character": rec.character,
@@ -1570,7 +1706,7 @@ class CompositeGenerator:
             kv(f"Timing {stage}", f"{secs:.2f}s")
         return summary
 
-    RENDER_CACHE_VERSION = 2
+    RENDER_CACHE_VERSION = 4
 
     def _render_cache_key(
         self,
@@ -1628,7 +1764,7 @@ class CompositeGenerator:
         # Strip quotes too: playthrough dynamic tags carry the raw
         # expression (`show image "…"`), and a quote in the filename is
         # an illegal path on Windows (libvips failed to open for write).
-        safe_name = rec.name.replace('"', "").replace("/", "__").replace(" ", "_")
+        safe_name = _safe_output_name(rec)
         out_dir = self.config.output_dir / (rec.character or "shared")
         for state_idx, state in enumerate(rec.states):
             # The suffix is used verbatim: an EMPTY suffix must keep naming
@@ -1639,7 +1775,8 @@ class CompositeGenerator:
                 # Windows MAX_PATH guard: a long cumulative attribute set
                 # must never produce an un-writable path. Keep the head and
                 # disambiguate with the state index.
-                head = (state.suffix or "")[: 220 - len(safe_name) - len(fmt) - 12]
+                head_limit = max(0, 220 - len(safe_name) - len(fmt) - 12)
+                head = (state.suffix or "")[:head_limit]
                 out_path = out_dir / f"{safe_name}{head}__s{state_idx}.{fmt}"
             if not is_render_eligible(state.state):
                 # Keep positional alignment for manifest recording, but do not
@@ -1705,16 +1842,20 @@ class CompositeGenerator:
             )
             # Render-cache key: only for states that would actually render.
             _rck = None
-            if deduped:
+            missing_for_state = any(index == state_idx for index, _source in missing)
+            if deduped and not missing_for_state:
                 cache_integrity = dict(state.state.get("integrity") or {})
                 if state.state.get("standalone"):
                     cache_integrity["standalone"] = state.state["standalone"]
+                cache_placements = tuple(
+                    (layers[p[0]], *p[1:]) for p in deduped
+                )
                 _rck = self._render_cache_key(
                     fmt,
                     quality,
                     effort,
                     [layers[p[0]] for p in deduped],
-                    tuple(deduped),
+                    cache_placements,
                     cache_integrity,
                 )
             render_cache_keys.append(_rck)
@@ -1739,9 +1880,15 @@ class CompositeGenerator:
         records: list[dict[str, Any]],
     ) -> None:
         """Append/merge a rendered-state entry into the runtime manifest records."""
+        state_metadata = dict(state.state)
+        if getattr(rr, "origin_x", 0) or getattr(rr, "origin_y", 0):
+            state_metadata["render_origin"] = {
+                "x": int(rr.origin_x),
+                "y": int(rr.origin_y),
+            }
         entry = {
             "suffix": state.suffix or "__base",
-            "state": state.state,
+            "state": state_metadata,
             "status": rr.status,
             "error": rr.error,
             "output_path": (
@@ -1756,7 +1903,7 @@ class CompositeGenerator:
         if rr.duplicate_of:
             entry["duplicate_of"] = rr.duplicate_of
         for existing in records:
-            if existing["name"] == rec.name:
+            if existing.get("composite_id") == rec.identity:
                 existing["states"].append(entry)
                 if rr.status == "rendered" and existing.get("output_path") is None:
                     existing["output_path"] = entry["output_path"]
@@ -1766,6 +1913,7 @@ class CompositeGenerator:
         records.append(
             {
                 "name": rec.name,
+                "composite_id": rec.identity,
                 "tag": rec.tag,
                 "kind": rec.kind,
                 "character": rec.character,

@@ -35,10 +35,10 @@ def execution_witness_aliases(
     """Map an unresolved state to a nearby same-attribute execution witness.
 
     A visual twin is not always possible: abstract walking can omit layers
-    whose values were unknown. A real playthrough at the same source site and
-    attribute set is the direct execution witness for that state. Matching is
-    deliberately bounded by file and line distance to avoid borrowing a
-    sibling branch's output.
+    whose values were unknown. A runtime-resolved state or live playthrough at
+    the same source site and attribute set is direct execution evidence.
+    Matching is deliberately bounded by file and line distance to avoid
+    borrowing a sibling branch's output.
     """
     rows = conn.execute(
         """
@@ -51,7 +51,7 @@ def execution_witness_aliases(
     candidates: list[tuple[sqlite3.Row, set[str], dict[str, Any]]] = []
     for row in rows:
         if (
-            row["coverage"] != "playthrough"
+            row["coverage"] not in ("playthrough", "runtime-resolved")
             or row["status"] not in ("rendered", "cached")
             or row["integrity"] not in ("valid", "game-missing")
             or not row["output_path"]
@@ -69,7 +69,7 @@ def execution_witness_aliases(
         if (
             row["output_path"]
             or row["coverage"] == "playthrough"
-            or row["integrity"] not in ("valid", "game-missing", "unresolved")
+            or row["integrity"] != "unresolved"
         ):
             continue
         try:
@@ -89,16 +89,20 @@ def execution_witness_aliases(
             for candidate, candidate_attrs, candidate_meta in candidates:
                 if attrs != candidate_attrs:
                     continue
-                if candidate_meta.get("file") != source_file:
-                    continue
-                candidate_line = candidate_meta.get("line")
-                if not isinstance(candidate_line, int):
-                    continue
-                distance = abs(candidate_line - line)
-                if distance > _MAX_SITE_LINE_DISTANCE:
-                    continue
-                if best is None or distance < best[0]:
-                    best = (distance, candidate)
+                candidate_sites = candidate_meta.get("produced_by") or [candidate_meta]
+                for candidate_site in candidate_sites:
+                    if not isinstance(candidate_site, dict):
+                        continue
+                    if candidate_site.get("file") != source_file:
+                        continue
+                    candidate_line = candidate_site.get("line")
+                    if not isinstance(candidate_line, int):
+                        continue
+                    distance = abs(candidate_line - line)
+                    if distance > _MAX_SITE_LINE_DISTANCE:
+                        continue
+                    if best is None or distance < best[0]:
+                        best = (distance, candidate)
         if best is not None:
             target = best[1]
             aliases[str(row["state_id"])] = (

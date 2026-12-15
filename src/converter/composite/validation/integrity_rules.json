@@ -1,0 +1,105 @@
+{
+  "schema": 1,
+  "rules": [
+    {
+      "id": "second-meeting-incompatible-branch-values",
+      "phase": "reachability",
+      "certificate": {
+        "type": "reviewed-branch-contradiction",
+        "source": "game/eventReplays.rpy",
+        "second_meeting_reset": [1434, 1440],
+        "incompatible_third_meeting_values": [1462, 1510],
+        "note": "The complete joint binding cannot occur on one enabled execution path. A live witness is positive evidence; absence of a witness alone is not a contradiction."
+      },
+      "match": {
+        "name": "giXS1",
+        "site": {"label": "emGibblySex", "line": 1440}
+      },
+      "all": [
+        {"dimension": ["giXS1EmmaOutfit"], "op": "zero"},
+        {"dimension": ["giXS1PlayerBody"], "op": "nonzero"},
+        {"dimension": ["giXS1PlayerCock", "giXS1Cock"], "op": "nonzero"},
+        {"dimension": ["giXS1Frame3"], "op": "equals", "value": "3"}
+      ],
+      "verdict": {
+        "status": "invalid-unreachable",
+        "reason": "second-meeting emGibblySex:1440 state carries PlayerBody/Cock/Frame3 values from the incompatible third-meeting branch",
+        "required_groups": ["second-meeting", "third-meeting"]
+      }
+    },
+    {
+      "id": "enabled-body-requires-covered-head",
+      "phase": "completeness",
+      "match": {"name": "ghXS1"},
+      "all": [
+        {"dimension": ["ghXS1Body"], "op": "one"},
+        {"dimension": ["ghXS1Head"], "op": "present"}
+      ],
+      "any": [
+        {"dimension": ["ghXS1Head"], "op": "invalid_int_domain", "minimum": 1, "maximum": 5},
+        {"source": "(?:^|/)head[1-5](?:\\.[^./]+)?$", "present": false}
+      ],
+      "verdict": {
+        "status": "invalid-incomplete",
+        "reason": "ghXS1 Body=1 requires one selected Head component in the covered 1..5 domain; a zero/out-of-domain value or a post-filter stack without that component is incomplete",
+        "required_groups": ["Body", "Head"]
+      }
+    },
+    {
+      "id": "standalone-fragment-requires-active-body",
+      "phase": "completeness",
+      "match": {"name": "deXS3"},
+      "all": [
+        {"dimension": ["deXS1Body"], "op": "not_one"}
+      ],
+      "verdict": {
+        "status": "invalid-incomplete",
+        "reason": "deXS3 is a standalone scene only while deXS1Body=1; deXS1Body=2 belongs to deXS4 and leaves deXS3 as a background-only fragment",
+        "required_groups": ["deXS1Body=1"]
+      }
+    },
+    {
+      "id": "dependent-parts-require-body",
+      "phase": "completeness",
+      "match": {"name": "ghXS2"},
+      "all": [
+        {"dimension": ["ghXS1Body", "ghXS2Body"], "op": "zero"}
+      ],
+      "any": [
+        {"dimension": ["ghXS1Head"], "op": "nonzero"},
+        {"dimension": ["ghXS2Head"], "op": "nonzero"},
+        {"dimension": ["ghXS1Eyes"], "op": "nonzero"},
+        {"dimension": ["ghXS2Eyes"], "op": "nonzero"},
+        {"dimension": ["ghXS1Brow"], "op": "nonzero"},
+        {"dimension": ["ghXS2Brow"], "op": "nonzero"}
+      ],
+      "verdict": {
+        "status": "invalid-incomplete",
+        "reason": "reachable ghXS2 journal fragment selects dependent head/face parts without Body; it is incomplete for standalone delivery",
+        "required_groups": ["Body", "Head", "Eyes", "Brow"]
+      }
+    },
+    {
+      "id": "upper-body-reset-is-not-standalone-character-art",
+      "phase": "completeness",
+      "match": {"name": "q1cg3"},
+      "all": [
+        {
+          "any": [
+            {"dimension": ["q1cg3UpperBody", "q1cg3Torso"], "op": "nonzero"},
+            {"source": "upperbody", "present": true, "basename": true, "ignore_case": true}
+          ]
+        },
+        {"dimension": ["q1cg3Legs"], "op": "zero"},
+        {"dimension": ["q1cg3Eyes"], "op": "present_zero"},
+        {"dimension": ["q1cg3Mouth"], "op": "present_zero"},
+        {"dimension": ["q1cg3Brow"], "op": "present_zero"}
+      ],
+      "verdict": {
+        "status": "invalid-incomplete",
+        "reason": "q1cg3 selects UpperBody without lower-body or face groups; the script-faithful reset fragment is not standalone character art",
+        "required_groups": ["UpperBody", "Legs", "Eyes", "Mouth", "Brow"]
+      }
+    }
+  ]
+}

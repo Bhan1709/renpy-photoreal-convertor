@@ -13,6 +13,58 @@ def _write_png(path: Path, color=(255, 0, 0, 255)) -> None:
     Image.new("RGBA", (16, 16), color).save(path)
 
 
+def test_unused_render_prune_preserves_execution_dependency_closure() -> None:
+    from converter.composite.generator import _prune_unused_composites
+    from converter.composite.merge import RuntimeComposite, RuntimeState
+    from converter.composite.models import ComponentRef
+
+    def rec(
+        name: str,
+        *,
+        usages: list[dict] | None = None,
+        metadata: dict | None = None,
+        coverage: str = "runtime-resolved",
+        component: ComponentRef | None = None,
+    ) -> RuntimeComposite:
+        return RuntimeComposite(
+            name=name,
+            tag=name,
+            kind="layeredimage",
+            character=None,
+            states=[
+                RuntimeState(
+                    "",
+                    [component or ComponentRef(source=f"{name}.png", kind="file")],
+                    {"coverage": coverage},
+                )
+            ],
+            usages=usages or [],
+            components=[],
+            metadata={"renderable": True, **(metadata or {})},
+        )
+
+    parent = rec(
+        "parent",
+        usages=[{"statement": "show"}],
+        metadata={"nested_images": ["child"]},
+        component=ComponentRef(source="child", kind="image"),
+    )
+    first_child = rec("child")
+    duplicate_child = rec("child")
+    witnessed = rec("dynamic", coverage="playthrough")
+    unused = rec("unused")
+
+    assert _prune_unused_composites(
+        [parent, first_child, duplicate_child, witnessed, unused]
+    ) == 1
+    assert all(
+        candidate.metadata["renderable"]
+        for candidate in (parent, first_child, duplicate_child, witnessed)
+    )
+    assert unused.metadata["renderable"] is False
+    assert unused.metadata["unused"] is True
+
+
 def test_generator_creates_manifests_and_renders(tmp_path: Path) -> None:
     project = tmp_path
     game = project / "game"
@@ -114,9 +166,11 @@ def test_dedupe_output_files_aliases_all_duplicate_paths(tmp_path: Path) -> None
     first = output / "first.webp"
     second = output / "second.webp"
     third = output / "third.webp"
+    fourth = output / "fourth.png"
     first.write_bytes(b"same")
     second.write_bytes(b"same")
     third.write_bytes(b"unique")
+    fourth.write_bytes(b"same")
     records = [
         {
             "name": "demo",
@@ -124,15 +178,17 @@ def test_dedupe_output_files_aliases_all_duplicate_paths(tmp_path: Path) -> None
             "states": [
                 {"suffix": "__base", "output_path": str(first)},
                 {"suffix": "__pt_site", "output_path": str(second)},
+                {"suffix": "__pt_png", "output_path": str(fourth)},
             ],
         }
     ]
 
     removed = _dedupe_output_files(records, output)
 
-    assert removed == 1
+    assert removed == 2
     assert first.exists()
     assert not second.exists()
+    assert not fourth.exists()
     assert third.exists()
     assert records[0]["output_path"] == str(first.resolve())
     assert records[0]["states"][0]["output_path"] == str(first.resolve())

@@ -55,6 +55,13 @@ def test_nested_image_capture_inspects_unselected_layers() -> None:
     assert 'getattr(layer, "conditions", None)' in HOOK_RPY
 
 
+def test_direct_atl_animations_export_generic_temporal_metadata() -> None:
+    assert "def _ce_atl_animation(d):" in HOOK_RPY
+    assert '"representative_sources": representative_sources' in HOOK_RPY
+    assert "animation = _ce_atl_animation(disp)" in HOOK_RPY
+    assert 'rec["animation"] = animation' in HOOK_RPY
+
+
 def test_ungrounded_default_check_is_narrow() -> None:
     """Do not reject a state when another grounded dim explains the branch."""
     assert "if _cv in _active_cond_vars:" in HOOK_RPY
@@ -68,20 +75,21 @@ def test_hook_bodies_compile_as_python3() -> None:
     catches unbalanced blocks before that. Ren'Py compiles the whole .rpy at
     startup, so the Python-3 requirement is real for every Ren'Py 7.x (all
     Python 2.7, 7.6 included) — see require_python3_runtime."""
-    from converter.composite.playthrough import PLAYTHROUGH_HOOK_RPY
+    from converter.composite.playthrough import generated_playthrough_hook_text
+    from converter.composite.runtime_export import generated_hook_text
 
-    def _python_body(hook: str, placeholder: str = "@@") -> str:
+    def _python_body(hook: str) -> str:
         # Ren'Py compiles the `init 999 python hide:` block: drop the header
-        # lines, dedent one level, and substitute the host-side placeholders.
-        lines = hook.replace(placeholder, "('sub','stituted')").split("\n")
+        # lines and dedent one level after all host-side code is injected.
+        lines = hook.split("\n")
         start = next(i for i, line in enumerate(lines) if line and line[0] in " \t")
         return "\n".join(
             line.removeprefix("    ") for line in lines[start:]
         )
 
-    compile(_python_body(HOOK_RPY), "export_hook", "exec")
+    compile(_python_body(generated_hook_text()), "export_hook", "exec")
     compile(
-        _python_body(PLAYTHROUGH_HOOK_RPY, "@@GUI_SCREEN_NAMES@@"),
+        _python_body(generated_playthrough_hook_text()),
         "playthrough_hook",
         "exec",
     )
@@ -552,6 +560,127 @@ def test_playthrough_persistence_guard_removed() -> None:
     assert "screen_visits" not in body
 
 
+def test_playthrough_nested_layered_witnesses_use_local_components() -> None:
+    """A nested hover sprite is witnessed without its parent Drag offset."""
+    from types import SimpleNamespace
+
+    from converter.composite.playthrough import PLAYTHROUGH_HOOK_RPY
+
+    start = PLAYTHROUGH_HOOK_RPY.index("    def _ce_collect_nested_layered")
+    end = PLAYTHROUGH_HOOK_RPY.index("    def _ce_effective_store", start)
+    source = PLAYTHROUGH_HOOK_RPY[start:end]
+    source = "\n".join(line[4:] for line in source.splitlines())
+
+    class LayeredImage:
+        def __init__(self, components):
+            self.components = components
+            self.children = []
+            self.child = None
+
+    class MultiBox:
+        def __init__(self, components):
+            self.components = components
+            self.children = []
+            self.child = None
+
+    class Image:
+        def __init__(self):
+            self.children = []
+            self.child = None
+
+    class ImageReference:
+        def __init__(self, name, target):
+            self.name = name
+            self.target = target
+            self.children = []
+            self.child = None
+
+        def find_target(self):
+            return None
+
+    class Container:
+        child = None
+
+        def __init__(self, *children):
+            self.children = list(children)
+
+    class Style:
+        def __init__(self, child):
+            self.child = child
+
+    class Drag:
+        def __init__(self, style_child):
+            self.children = []
+            self.child = None
+            self.style = Style(style_child)
+
+    def walk_live(displayable, _depth, components):
+        if isinstance(displayable, (LayeredImage, MultiBox)):
+            components.extend(displayable.components)
+
+    definition = LayeredImage([])
+    namespace = {
+        "_CE_LIST": list,
+        "_CE_TUPLE": tuple,
+        "_MAX_DEPTH": 14,
+        "_st": {"depth_truncated": False},
+        "_ce_walk_live": walk_live,
+        "renpy": SimpleNamespace(
+            display=SimpleNamespace(
+                image=SimpleNamespace(
+                    images={("acorn1Graphic",): definition},
+                )
+            )
+        ),
+    }
+    exec(source, namespace)  # noqa: S102
+    hover = [{"source": "bgs/home/alchemy/acorn1-hover.png", "x": 0, "y": 0}]
+    root = Container(
+        Drag(ImageReference(("acorn1Graphic",), MultiBox(hover))),
+        ImageReference("bgs/home/alchemy/acorn1.png", Image()),
+    )
+    found = []
+    namespace["_ce_collect_nested_layered"](root, 0, found)
+
+    assert found == [("acorn1Graphic", hover)]
+    assert "_ce_snapshot_nested_layered(root, name)" in PLAYTHROUGH_HOOK_RPY
+    assert '"nested_of": parent' in PLAYTHROUGH_HOOK_RPY
+
+
+def test_capture_wrappers_mark_only_new_control_subtree_components() -> None:
+    """Control provenance is occurrence-based and leaves prior static art alone."""
+    from converter.composite.playthrough import PLAYTHROUGH_HOOK_RPY
+
+    start = PLAYTHROUGH_HOOK_RPY.index("    def _ce_walk_live(d, depth, comps):")
+    end = PLAYTHROUGH_HOOK_RPY.index("    def _ce_collect_nested_layered", start)
+    source = "\n".join(
+        line[4:] for line in PLAYTHROUGH_HOOK_RPY[start:end].splitlines()
+    )
+
+    def walk_impl(displayable, _depth, components):
+        components.append({"source": "chars/item.png", "kind": "file"})
+
+    namespace = {
+        "_ce_walk_live_impl": walk_impl,
+        "_CE_LIST": list,
+        "_CE_TUPLE": tuple,
+    }
+    exec(source, namespace)  # noqa: S102
+    walk = namespace["_ce_walk_live"]
+    drag = type("Drag", (), {})()
+    components = [{"source": "bgs/static.png", "kind": "file"}]
+    walk(drag, 0, components)
+
+    assert "interactive" not in components[0]
+    assert components[1]["interactive"] is True
+    assert components[1]["control_kind"] == "Drag"
+
+    reference = type("ImageReference", (), {"name": ("itemGraphic",)})()
+    walk(reference, 0, components)
+    assert components[-1]["nested_image"] == "itemGraphic"
+    assert "interactive" not in components[-1]
+
+
 def test_playthrough_hook_still_compiles() -> None:
     from converter.composite.playthrough import PLAYTHROUGH_HOOK_RPY
 
@@ -666,7 +795,10 @@ def test_ambient_animation_frames_do_not_count_as_progress() -> None:
     only a tag's first captures count as progress."""
     body = _pt_full_body()
     assert '"tag_counts"' in body
-    assert "> 24:" in body
+    assert "RENPY_EXPORT_TAG_STATE_CAP" in body
+    assert ">= _TAG_STATE_CAP:" in body
+    assert '"capture_truncated": bool(' in body
+    assert '"candidates_truncated": action_truncated[0]' in body
     assert "<= 8:" in body
 
 
