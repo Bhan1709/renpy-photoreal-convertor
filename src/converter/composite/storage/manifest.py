@@ -111,9 +111,9 @@ def _update_definition_metadata(
     conn: sqlite3.Connection,
     definition_id: str,
     manifest_metadata: dict[str, Any],
-) -> tuple[dict[str, Any], dict[str, Any]]:
+) -> dict[str, Any]:
     row = conn.execute(
-        "SELECT metadata_json, raw_json FROM definitions WHERE definition_id = ?",
+        "SELECT metadata_json FROM definitions WHERE definition_id = ?",
         (definition_id,),
     ).fetchone()
     metadata = _metadata_of(row)
@@ -122,7 +122,7 @@ def _update_definition_metadata(
         "UPDATE definitions SET metadata_json = ? WHERE definition_id = ?",
         (canonical_json(metadata), definition_id),
     )
-    return metadata, json.loads(row["raw_json"])
+    return metadata
 
 
 def _insert_playthrough_definition(
@@ -292,6 +292,8 @@ def _update_state(
     state: sqlite3.Row,
     manifest_state: dict[str, Any],
     components: list[dict[str, Any]] | None = None,
+    raw_definition: dict[str, Any] | None = None,
+    raw_state: dict[str, Any] | None = None,
 ) -> bool:
     metadata = _metadata_of(state)
     metadata.update(
@@ -303,8 +305,9 @@ def _update_state(
     )
     manifest_meta = manifest_state.get("state") or {}
     metadata.update(manifest_meta)
-    raw_definition = json.loads(state["definition_raw_json"])
-    raw_state = json.loads(state["metadata_json"])
+    if raw_definition is None:
+        raw_definition = json.loads(state["definition_raw_json"])
+    raw_state = dict(raw_state) if raw_state is not None else json.loads(state["metadata_json"])
     # states.components_json is the canonical ordered payload; metadata_json
     # intentionally excludes components to avoid duplicating them. A matched
     # playthrough witness may have a newly stripped static stack, so canonicalize
@@ -389,6 +392,8 @@ def _ingest_composites_payload(
     stats = ManifestIngestStats()
     counts = stats.__dict__
     candidate_cache: dict[tuple[str, ...], list[tuple[sqlite3.Row, str]]] = {}
+    raw_definitions: dict[str, dict[str, Any]] = {}
+    raw_states: dict[str, dict[str, Any]] = {}
 
     def _candidates(definition_ids: list[str]) -> list[tuple[sqlite3.Row, str]]:
         key = tuple(sorted(definition_ids))
@@ -408,6 +413,12 @@ def _ingest_composites_payload(
         ).fetchall()
         cached = []
         for row in candidates:
+            definition_id = str(row["definition_id"])
+            state_id = str(row["state_id"])
+            if definition_id not in raw_definitions:
+                raw_definitions[definition_id] = json.loads(
+                    row["definition_raw_json"] or "{}"
+                )
             try:
                 components = json.loads(row["components_json"] or "[]")
                 definition_metadata = json.loads(
@@ -416,10 +427,12 @@ def _ingest_composites_payload(
             except json.JSONDecodeError:
                 components = []
                 definition_metadata = {}
+            state_metadata = _metadata_of(row)
+            raw_states[state_id] = state_metadata
             components = _static_playthrough_components(
                 components, definition_metadata
             )
-            cached.append((row, _state_identity(_metadata_of(row), components)))
+            cached.append((row, _state_identity(state_metadata, components)))
         candidate_cache[key] = cached
         return cached
 
@@ -630,6 +643,7 @@ def _ingest_composites_payload(
                             if state_meta.get("coverage") == "playthrough"
                             else None
                         ),
+                        raw_definition=raw_definitions.get(target_definition_id),
                     )
                     counts["outputs_updated"] += int(updated)
                     continue
@@ -654,6 +668,8 @@ def _ingest_composites_payload(
                     if state_meta.get("coverage") == "playthrough"
                     else None
                 ),
+                raw_definition=raw_definitions.get(str(matches[0]["definition_id"])),
+                raw_state=raw_states.get(str(matches[0]["state_id"])),
             )
             counts["states_matched"] += 1
             counts["outputs_updated"] += int(updated)
@@ -693,7 +709,7 @@ def validate_run_integrity(conn: sqlite3.Connection, run_id: str) -> int:
     """
     rows = conn.execute(
         """
-        SELECT s.state_id, s.metadata_json, s.components_json,
+        SELECT s.state_id, s.definition_id, s.metadata_json, s.components_json,
                d.raw_json AS definition_raw_json
         FROM states s JOIN definitions d ON d.definition_id = s.definition_id
         WHERE d.run_id = ? AND s.integrity = 'unknown'
@@ -701,9 +717,13 @@ def validate_run_integrity(conn: sqlite3.Connection, run_id: str) -> int:
         (run_id,),
     ).fetchall()
     updated = 0
+    raw_definitions: dict[str, dict[str, Any]] = {}
     with transaction(conn):
         for row in rows:
-            raw_definition = json.loads(row["definition_raw_json"])
+            definition_id = str(row["definition_id"])
+            if definition_id not in raw_definitions:
+                raw_definitions[definition_id] = json.loads(row["definition_raw_json"])
+            raw_definition = raw_definitions[definition_id]
             raw_state = json.loads(row["metadata_json"])
             raw_state["components"] = json.loads(row["components_json"] or "[]")
             verdict = validate_state(raw_definition, raw_state)

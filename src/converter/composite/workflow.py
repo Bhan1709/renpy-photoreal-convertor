@@ -48,6 +48,8 @@ def _replay_sources(config: CompositeConfig) -> ReplaySources:
     witnesses: list[Path] = []
     missing: list[Path] = []
     for path in paths:
+        if path.name == introspection.name:
+            continue
         try:
             if path.resolve() == resolved_introspection:
                 continue

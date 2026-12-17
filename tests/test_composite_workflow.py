@@ -40,6 +40,13 @@ def test_replay_sources_stages_report_local_witnesses_before_clean(tmp_path: Pat
             "INSERT INTO ingest_sources(run_id,path,sha256,records_read,complete) VALUES ('run',?,'x',1,1)",
             (str(path),),
         )
+    old_introspection = tmp_path / "old" / "introspect.ndjson"
+    old_introspection.parent.mkdir()
+    old_introspection.write_text("{}\n", encoding="utf-8")
+    conn.execute(
+        "INSERT INTO ingest_sources(run_id,path,sha256,records_read,complete) VALUES ('run',?,'x',1,1)",
+        (str(old_introspection),),
+    )
     conn.commit()
     conn.close()
 

@@ -11,6 +11,7 @@ from typing import Any
 
 from cli import loading, progress_bar
 
+from ..integrity import INTEGRITY_VALIDATOR_VERSION
 from .db import (
     canonical_json,
     connect,
@@ -23,6 +24,9 @@ from .db import (
 from .ingest import ingest_shard
 from .manifest import ingest_composites_payload
 from .matrix import refresh_substitution_matrix
+from .schema import SCHEMA_VERSION
+
+STORAGE_PIPELINE_VERSION = 1
 
 
 def shard_identity(path: Path) -> dict[str, str]:
@@ -41,6 +45,85 @@ def runtime_run_id(shard_path: Path, options: dict[str, Any]) -> str:
     )[:16]
 
 
+def _checkpoint_key(
+    *,
+    run_id: str,
+    shard_path: Path,
+    composite_payload: dict[str, Any] | list[Any],
+    game_folder: Path,
+    options: dict[str, Any],
+    playthrough_shards: tuple[Path, ...],
+) -> str:
+    """Identify the exact inputs of all derived SQLite products."""
+    return stable_hash(
+        {
+            "run_id": run_id,
+            "evidence": {
+                "introspection": shard_identity(shard_path),
+                "playthrough": [
+                    shard_identity(path)
+                    for path in sorted(playthrough_shards, key=lambda item: str(item))
+                ],
+            },
+            "composite_payload": composite_payload,
+            "game_folder": str(game_folder.resolve()),
+            "schema_version": SCHEMA_VERSION,
+            "integrity_validator": INTEGRITY_VALIDATOR_VERSION,
+            "storage_pipeline": STORAGE_PIPELINE_VERSION,
+            "options": options,
+        }
+    )
+
+
+def _load_derived_checkpoint(conn, run_id: str) -> dict[str, Any]:
+    row = conn.execute(
+        "SELECT metrics_json FROM runs WHERE run_id = ?", (run_id,)
+    ).fetchone()
+    if row is None:
+        return {}
+    try:
+        metrics = json.loads(row["metrics_json"] or "{}")
+    except json.JSONDecodeError:
+        return {}
+    checkpoint = metrics.get("derived_checkpoint")
+    if not isinstance(checkpoint, dict) or not checkpoint.get("complete"):
+        return {}
+    return checkpoint
+
+
+def _no_op_result(
+    *,
+    database: Path,
+    run_id: str,
+    checkpoint: dict[str, Any],
+    started: float,
+) -> dict[str, Any]:
+    """Rebuild the public result from the completed derived-run marker."""
+    storage = checkpoint.get("storage") or {}
+    lifecycle = str(checkpoint.get("lifecycle") or storage.get("finalize", {}).get("lifecycle") or "partial")
+    return {
+        "run_id": run_id,
+        "database": str(database),
+        "lifecycle": lifecycle,
+        "apply_ready": bool(checkpoint.get("apply_ready")),
+        "blockers": list(storage.get("finalize", {}).get("blockers") or []),
+        "ingest": storage.get("ingest") or {},
+        "playthrough": storage.get("playthrough") or {
+            "shards": 0,
+            "records_read": 0,
+            "states": 0,
+        },
+        "manifest": storage.get("manifest") or {},
+        "matrix": storage.get("matrix") or {},
+        "integrity": str(storage.get("integrity") or "unknown"),
+        "foreign_key_violations": list(storage.get("foreign_key_violations") or []),
+        "database_bytes": database.stat().st_size,
+        "timings": storage.get("timings") or {},
+        "elapsed_s": round(time.perf_counter() - started, 2),
+        "no_op": True,
+    }
+
+
 def persist_runtime_run(
     *,
     database: Path,
@@ -54,17 +137,37 @@ def persist_runtime_run(
 ) -> dict[str, Any]:
     """Ingest, refresh, finalize, and compact one runtime generation run."""
     started = time.perf_counter()
+    checkpoint_key = _checkpoint_key(
+        run_id=run_id,
+        shard_path=shard_path,
+        composite_payload=composite_payload,
+        game_folder=game_folder,
+        options=options,
+        playthrough_shards=playthrough_shards,
+    )
+    stage_timings: dict[str, float] = {}
     conn = connect(database)
     try:
+        checkpoint = _load_derived_checkpoint(conn, run_id)
+        if checkpoint.get("key") == checkpoint_key:
+            return _no_op_result(
+                database=database,
+                run_id=run_id,
+                checkpoint=checkpoint,
+                started=started,
+            )
         existing = conn.execute(
             "SELECT 1 FROM runs WHERE run_id = ?", (run_id,)
         ).fetchone()
         if existing is None:
             create_run(conn, provider="runtime", run_id=run_id, options=options)
+        stage_started = time.perf_counter()
         with loading("Ingesting introspection evidence into SQLite"):
             shard_stats = ingest_shard(
                 conn, run_id, shard_path, source_root=game_folder
             )
+        stage_timings["ingest_s"] = round(time.perf_counter() - stage_started, 2)
+        stage_started = time.perf_counter()
         playthrough_stats = []
         for witness_path in progress_bar(
             playthrough_shards,
@@ -74,14 +177,28 @@ def persist_runtime_run(
             playthrough_stats.append(
                 ingest_shard(conn, run_id, witness_path, source_root=game_folder)
             )
+        stage_timings["witness_ingest_s"] = round(time.perf_counter() - stage_started, 2)
+        stage_started = time.perf_counter()
         with loading("Ingesting composite manifest into SQLite"):
             manifest_stats = ingest_composites_payload(
                 conn, run_id, composite_payload, game_folder=game_folder
             )
+        stage_timings["manifest_ingest_s"] = round(time.perf_counter() - stage_started, 2)
+        stage_started = time.perf_counter()
         with loading("Refreshing substitution matrix"):
             matrix = refresh_substitution_matrix(conn, run_id, game_folder=game_folder)
+        stage_timings["matrix_s"] = round(time.perf_counter() - stage_started, 2)
+        stage_started = time.perf_counter()
         with loading("Finalizing run and compacting SQLite"):
             finalized = finalize_run(conn, run_id)
+        stage_timings["finalize_s"] = round(time.perf_counter() - stage_started, 2)
+        stage_started = time.perf_counter()
+        with loading("Compacting SQLite database"):
+            conn.execute("ANALYZE")
+            conn.execute("VACUUM")
+        stage_timings["compact_s"] = round(time.perf_counter() - stage_started, 2)
+        checks = database_checks(conn)
+
         metrics_row = conn.execute(
             "SELECT metrics_json FROM runs WHERE run_id = ?", (run_id,)
         ).fetchone()
@@ -108,16 +225,22 @@ def persist_runtime_run(
             "manifest": asdict(manifest_stats),
             "matrix": asdict(matrix),
             "finalize": asdict(finalized),
+            "integrity": checks.integrity,
+            "foreign_key_violations": list(checks.foreign_key_violations),
+            "timings": stage_timings,
+        }
+        metrics["derived_checkpoint"] = {
+            "complete": True,
+            "key": checkpoint_key,
+            "lifecycle": finalized.lifecycle,
+            "apply_ready": finalized.apply_ready,
+            "storage": metrics["storage"],
         }
         with transaction(conn):
             conn.execute(
                 "UPDATE runs SET options_json = ?, metrics_json = ? WHERE run_id = ?",
                 (canonical_json(options), canonical_json(metrics), run_id),
             )
-        with loading("Compacting SQLite database"):
-            conn.execute("ANALYZE")
-            conn.execute("VACUUM")
-        checks = database_checks(conn)
     finally:
         conn.close()
     return {
@@ -137,5 +260,7 @@ def persist_runtime_run(
         "integrity": checks.integrity,
         "foreign_key_violations": list(checks.foreign_key_violations),
         "database_bytes": database.stat().st_size,
+        "timings": stage_timings,
         "elapsed_s": round(time.perf_counter() - started, 2),
+        "no_op": False,
     }

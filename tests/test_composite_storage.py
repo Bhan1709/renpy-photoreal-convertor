@@ -286,6 +286,156 @@ def test_changed_shard_cannot_resume_the_same_run(tmp_path: Path) -> None:
         ingest_shard(conn, "run", changed)
 
 
+def test_runtime_storage_checkpoint_skips_unchanged_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from converter.composite.storage import pipeline
+
+    shard = _write_shard(tmp_path / "shard.ndjson", _sample_records())
+    witness = _write_shard(tmp_path / "witness.ndjson", _sample_records())
+    kwargs = {
+        "database": tmp_path / "runtime.sqlite",
+        "run_id": "runtime-run",
+        "shard_path": shard,
+        "composite_payload": [],
+        "game_folder": tmp_path / "game",
+        "options": {},
+        "run_summary": {},
+        "playthrough_shards": (witness,),
+    }
+    first = pipeline.persist_runtime_run(**kwargs)
+    assert first["no_op"] is False
+
+    def forbidden(*args: object, **kwargs: object) -> None:
+        raise AssertionError("an exact checkpoint replay performed derived work")
+
+    for name in (
+        "ingest_shard",
+        "ingest_composites_payload",
+        "refresh_substitution_matrix",
+        "finalize_run",
+        "database_checks",
+    ):
+        monkeypatch.setattr(pipeline, name, forbidden)
+
+    second = pipeline.persist_runtime_run(**kwargs)
+    assert second["no_op"] is True
+    for key in (
+        "lifecycle",
+        "apply_ready",
+        "blockers",
+        "ingest",
+        "playthrough",
+        "manifest",
+        "matrix",
+        "integrity",
+        "foreign_key_violations",
+        "timings",
+    ):
+        assert second[key] == first[key]
+
+
+def test_runtime_storage_checkpoint_rebuilds_for_changed_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from converter.composite.storage import pipeline
+
+    shard = _write_shard(tmp_path / "shard.ndjson", _sample_records())
+    kwargs = {
+        "database": tmp_path / "runtime.sqlite",
+        "run_id": "runtime-run",
+        "shard_path": shard,
+        "composite_payload": [],
+        "game_folder": tmp_path / "game",
+        "options": {},
+        "run_summary": {},
+    }
+    assert pipeline.persist_runtime_run(**kwargs)["no_op"] is False
+
+    refreshes = 0
+    original_refresh = pipeline.refresh_substitution_matrix
+
+    def counted_refresh(*args: object, **kwargs: object) -> object:
+        nonlocal refreshes
+        refreshes += 1
+        return original_refresh(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "refresh_substitution_matrix", counted_refresh)
+    kwargs["composite_payload"] = {"composites": []}
+    assert pipeline.persist_runtime_run(**kwargs)["no_op"] is False
+    assert refreshes == 1
+    assert pipeline.persist_runtime_run(**kwargs)["no_op"] is True
+    assert refreshes == 1
+
+
+def test_runtime_storage_checkpoint_includes_witness_evidence(tmp_path: Path) -> None:
+    from converter.composite.storage import pipeline
+
+    shard = _write_shard(tmp_path / "shard.ndjson", _sample_records())
+    first_witness = _write_shard(tmp_path / "witness-a.ndjson", _sample_records())
+    changed_records = _sample_records()[:-1]
+    second_witness = _write_shard(tmp_path / "witness-b.ndjson", changed_records)
+    kwargs = {
+        "database": tmp_path / "runtime.sqlite",
+        "run_id": "runtime-run",
+        "shard_path": shard,
+        "composite_payload": [],
+        "game_folder": tmp_path / "game",
+        "options": {},
+        "run_summary": {},
+        "playthrough_shards": (first_witness,),
+    }
+    assert pipeline.persist_runtime_run(**kwargs)["no_op"] is False
+
+    kwargs["playthrough_shards"] = (second_witness,)
+    assert pipeline.persist_runtime_run(**kwargs)["no_op"] is False
+    assert pipeline.persist_runtime_run(**kwargs)["no_op"] is True
+
+
+def test_runtime_storage_checkpoint_recovers_from_incomplete_marker(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from converter.composite.storage import pipeline
+
+    database = tmp_path / "runtime.sqlite"
+    shard = _write_shard(tmp_path / "shard.ndjson", _sample_records())
+    kwargs = {
+        "database": database,
+        "run_id": "runtime-run",
+        "shard_path": shard,
+        "composite_payload": [],
+        "game_folder": tmp_path / "game",
+        "options": {},
+        "run_summary": {},
+    }
+    assert pipeline.persist_runtime_run(**kwargs)["no_op"] is False
+    conn = connect(database)
+    metrics = json.loads(
+        conn.execute(
+            "SELECT metrics_json FROM runs WHERE run_id = 'runtime-run'"
+        ).fetchone()[0]
+    )
+    metrics["derived_checkpoint"]["complete"] = False
+    conn.execute(
+        "UPDATE runs SET metrics_json = ? WHERE run_id = 'runtime-run'",
+        (json.dumps(metrics),),
+    )
+    conn.commit()
+    conn.close()
+
+    refreshes = 0
+    original_refresh = pipeline.refresh_substitution_matrix
+
+    def counted_refresh(*args: object, **kwargs: object) -> object:
+        nonlocal refreshes
+        refreshes += 1
+        return original_refresh(*args, **kwargs)
+
+    monkeypatch.setattr(pipeline, "refresh_substitution_matrix", counted_refresh)
+    assert pipeline.persist_runtime_run(**kwargs)["no_op"] is False
+    assert refreshes == 1
+
+
 def test_invalid_states_cannot_be_marked_rendered(tmp_path: Path) -> None:
     conn = connect(tmp_path / "bad.sqlite")
     info = create_run(conn, provider="test")

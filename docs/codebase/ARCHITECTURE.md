@@ -467,6 +467,10 @@ The measured fully cached canonical regeneration was 31.14 seconds with 5,721/5,
 
 Schema v6 normalization reduced the previous `integrity-v6` store's `reason_json` from **325,504,349 to 1,697,314 bytes** and compacted that database from **457,580,544 to about 121 MB** (roughly 73.5% smaller). The before/after public-matrix digest was identical, and the normalized refresh took 28.19 seconds. Application loading uses `include_evidence=False` to avoid reconstructing large debug arrays.
 
+The first follow-up optimization slice reused prepared definition/state JSON, preserved empty alias maps, bulk-loaded alias target metadata, and size-prefiltered byte dedupe. A fresh 138-witness replay reduced storage from **129.84s to 96.39s (-25.8%)** and total replay time from **166.23s to 127.74s (-23.1%)**, with identical application closure. Stage timings are persisted in `runs.metrics_json.storage.timings`.
+
+`runs.metrics_json.derived_checkpoint` is the crash-safe no-op boundary for derived storage. Its key covers the run, introspection and witness path/SHA-256 identities, in-memory manifest, game folder, options, schema, integrity validator, and storage-pipeline version. The completed marker is committed only after compaction and database checks. An exact match returns the recorded public storage result with `no_op=true`; changed evidence or an incomplete/mismatched marker performs the full recovery path. A real already-ingested derived rebuild took **49.01s**, versus **1.35s** for the exact checkpoint replay.
+
 ## 11) A safe debugging workflow
 
 1. Find the definition in `composites.json`.

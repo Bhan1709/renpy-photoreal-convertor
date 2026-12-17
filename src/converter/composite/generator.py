@@ -239,14 +239,20 @@ def _dedupe_output_files(
         if state.get("output_path")
         and Path(state["output_path"]).suffix.lower() in {".webp", ".png"}
     }
+    size_groups: dict[int, list[Path]] = {}
     for path in sorted(current_outputs):
         if not path.is_file():
             continue
-        digest = hashlib.sha256()
-        with path.open("rb") as handle:
-            for chunk in iter(lambda: handle.read(1 << 20), b""):
-                digest.update(chunk)
-        groups.setdefault(digest.hexdigest(), []).append(path.resolve())
+        size_groups.setdefault(path.stat().st_size, []).append(path)
+    for paths in size_groups.values():
+        if len(paths) < 2:
+            continue
+        for path in paths:
+            digest = hashlib.sha256()
+            with path.open("rb") as handle:
+                for chunk in iter(lambda: handle.read(1 << 20), b""):
+                    digest.update(chunk)
+            groups.setdefault(digest.hexdigest(), []).append(path.resolve())
 
     remap: dict[str, Path] = {}
     for paths in groups.values():

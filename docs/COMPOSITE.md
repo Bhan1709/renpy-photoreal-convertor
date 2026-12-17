@@ -79,6 +79,12 @@ Compatibility is preserved:
 
 On the previous `integrity-v6` store, normalization reduced `reason_json` from **325,504,349 to 1,697,314 bytes** and compacted the database from **457,580,544 to about 121 MB**. The before/after public-matrix digest was identical.
 
+## Measured optimization
+
+The first storage/render optimization slice removed redundant definition/state decoding, preserved empty alias maps without recomputation, bulk-loaded alias target metadata, and size-prefiltered byte dedupe. A fresh replay with 138 witnesses reduced storage from **129.84s to 96.39s (-25.8%)** and total replay time from **166.23s to 127.74s (-23.1%)**, with the same 5,220 outputs, 4,838 emitted outputs, and zero application gaps. Stage timings are stored in `runs.metrics_json.storage.timings`.
+
+A crash-safe derived-storage checkpoint now recognizes exact evidence/manifest replays. It skips ingestion, matrix refresh, finalization, integrity checks, analysis, and compaction only when the evidence hashes, manifest, game folder, options, and storage/schema/integrity versions all match a completed marker. Changed evidence and incomplete markers use the full recovery path. On the real benchmark with evidence already ingested, this reduced the derived-storage pass from **49.01s to 1.35s (-97.2%)** while preserving `complete/apply_ready=true` and the same output counts.
+
 ## Current apply-ready snapshot
 
 A replay of all 138 preserved targeted witness shards restored broader apply-ready coverage. The reports directory contains only `matrix.sqlite` and `shards/`; none of the six legacy JSON reports was generated.
@@ -119,7 +125,7 @@ Do not treat an older JSON readiness verdict as authoritative when it disagrees 
 
 ## Validation
 
-- 446 host tests passed; 18 engine-gated tests skipped.
+- 452 host tests passed; 18 engine-gated tests skipped.
 - Ruff and mypy pass.
 - SQLite integrity and foreign-key checks pass.
 - Application behavior was verified before the cold cleanup with the same application ID, zero blockers/gaps, and `written=false`.

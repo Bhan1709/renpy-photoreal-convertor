@@ -571,19 +571,27 @@ def output_aliases(conn: sqlite3.Connection, definition_id: str) -> dict[str, tu
     return stored or _compute_output_aliases(conn, definition_id)
 
 
-def _refresh_output_aliases(conn: sqlite3.Connection, run_id: str, definitions: dict[str, dict[str, Any]]) -> None:
-    """Persist one alias map per definition before states are loaded."""
+def _refresh_output_aliases(
+    conn: sqlite3.Connection,
+    run_id: str,
+    definitions: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, tuple[str, str]]]:
+    """Persist and return every alias map, including legitimately empty maps."""
+    aliases_by_definition: dict[str, dict[str, tuple[str, str]]] = {}
     with transaction(conn):
         clear_run_output_aliases(conn, run_id)
         for definition_id in definitions:
-            write_output_aliases(
-                conn,
-                definition_id,
-                _compute_output_aliases(conn, definition_id),
-            )
+            aliases = _compute_output_aliases(conn, definition_id)
+            aliases_by_definition[definition_id] = aliases
+            write_output_aliases(conn, definition_id, aliases)
+    return aliases_by_definition
 
 
-def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[str, Any]]]:
+def _load_states(
+    conn: sqlite3.Connection,
+    run_id: str,
+    aliases_by_definition: dict[str, dict[str, tuple[str, str]]] | None = None,
+) -> dict[str, list[dict[str, Any]]]:
     by_definition: dict[str, list[dict[str, Any]]] = {}
     rows = conn.execute(
         """
@@ -592,33 +600,32 @@ def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[s
         """,
         (run_id,),
     ).fetchall()
-    aliases_by_definition: dict[str, dict[str, tuple[str, str]]] = {}
+    if aliases_by_definition is None:
+        aliases_by_definition = {}
+    metadata_by_state: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        try:
+            metadata_by_state[str(row["state_id"])] = json.loads(
+                row["metadata_json"] or "{}"
+            )
+        except json.JSONDecodeError:
+            metadata_by_state[str(row["state_id"])] = {}
     for row in rows:
         definition_id = str(row["definition_id"])
         state_id = str(row["state_id"])
-        try:
-            metadata = json.loads(row["metadata_json"] or "{}")
-        except json.JSONDecodeError:
-            metadata = {}
+        metadata = metadata_by_state[state_id]
         row_data = dict(row)
-        aliases = aliases_by_definition.setdefault(
-            definition_id, output_aliases(conn, definition_id)
-        )
+        aliases = aliases_by_definition.get(definition_id)
+        if aliases is None:
+            aliases = output_aliases(conn, definition_id)
         alias = aliases.get(state_id)
         if alias is not None:
             row_data["output_path"], target_id = alias
             row_data["status"] = "rendered"
-            target = conn.execute(
-                "SELECT metadata_json FROM states WHERE state_id = ?", (target_id,)
-            ).fetchone()
-            target_metadata: dict[str, Any] = {}
-            if target is not None:
-                try:
-                    target_metadata = json.loads(target["metadata_json"] or "{}")
-                except json.JSONDecodeError:
-                    target_metadata = {}
             metadata = merge_output_alias_metadata(
-                metadata, target_metadata, target_id=target_id
+                metadata,
+                metadata_by_state.get(target_id, {}),
+                target_id=target_id,
             )
         by_definition.setdefault(definition_id, []).append(
             {
@@ -804,8 +811,8 @@ def refresh_substitution_matrix(
         definition_ids_by_name.setdefault(
             str(loaded_definition["row"]["name"]), []
         ).append(loaded_definition_id)
-    _refresh_output_aliases(conn, run_id, definitions)
-    states = _load_states(conn, run_id)
+    aliases_by_definition = _refresh_output_aliases(conn, run_id, definitions)
+    states = _load_states(conn, run_id, aliases_by_definition)
     for loaded_definition_id, loaded_definition in definitions.items():
         loaded_definition["states"] = states.get(loaded_definition_id, [])
     usages = conn.execute(
