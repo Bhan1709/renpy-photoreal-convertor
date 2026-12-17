@@ -60,7 +60,7 @@
 
 | Concern | Evidence | Current symptom | Scaling risk | Suggested improvement |
 |---------|----------|-----------------|--------------|----------------------|
-| SQLite evidence growth | `storage/usage_evidence.py`, `reports/matrix.sqlite` | v6 reduced the previous database from about 458 MB to 121 MB; the current SQL-first store is about 104 MB | Larger games need cardinality and refresh-memory checks | Keep evidence normalized and benchmark refresh/export scaling |
+| SQLite evidence growth | `storage/usage_evidence.py`, `reports/matrix.sqlite` | v6 reduced the previous database from about 458 MB to 121 MB; the current apply-ready store is about 112 MB | Larger games need cardinality and refresh-memory checks | Keep evidence normalized and benchmark refresh/export scaling |
 | Large JSON reports | `generator.py`, `manifest.py`, `reports/composites.json` | About 47 MB `composites.json`, direct writes | Slow I/O and crash/truncation risk | Atomic writes, hashes, completion marker |
 | Large game assets | `src/renpy_game/` | ~937 MB archive observed in scan | Staging/extraction I/O scales with game size | Keep staged output disposable and document disk requirements |
 | Expensive cold exploration/render | `generator.py`, `runtime_export.py`, caches | Warm canonical regeneration is fast; cold runs are costly | Larger games increase cold-run cost | Preserve cache semantics and add cold/warm benchmarks |
@@ -95,7 +95,7 @@ Do not treat these as current high-severity defects:
 - Full-game coverage is not proven. The current generation summary reports `walk_truncated=true` and `coverage_partial=true`; application readiness is a bounded-model statement.
 - Finite exploration cannot guarantee exhaustive coverage for arbitrary Ren'Py games.
 - Engine-backed integration depends on the local staged sample/runtime and is not reproducible in ordinary CI.
-- The current `composite-3afef0e2062d34cc` SQL-first store is internally valid but partial and not apply-ready. The previous apply-ready store is preserved in the cold-run backup; mixed-stage JSON/SQLite correlation remains a concern only when optional exports are enabled.
+- The current `composite-ac54e725fa0fa728` store is internally valid, complete, and apply-ready. Mixed-stage JSON/SQLite correlation remains a concern only when optional exports are enabled.
 
 ## 8) Evidence
 

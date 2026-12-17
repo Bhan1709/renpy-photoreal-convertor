@@ -172,7 +172,7 @@ The current validator is `phase0-integrity-v6`. Version changes invalidate stale
 | `non-visual-noop` | Nothing visible needs substitution |
 | `game-missing` | A selected required source is genuinely absent; native handling is explicit |
 
-In the current `composite-3afef0e2062d34cc` SQL-first snapshot, `definition_usages` has 27,003 rows. The matrix reports 15,959 nonvisual usages, 10,466 covered usages, 308 GUI-filtered usages, and 11 blocked-output usages. Treat these counts as a snapshot, not a schema guarantee.
+In the current `composite-ac54e725fa0fa728` apply-ready snapshot, `definition_usages` has 27,003 rows. The matrix reports 15,962 nonvisual usages, 10,501 covered usages, 281 GUI-filtered usages, and zero blocked usages. Treat these counts as a snapshot, not a schema guarantee.
 
 Application is dry-run-first and blocker-gated: a blocker prevents any write. Individual files use temporary replacement/backup, but a multi-file write is currently per-file atomic rather than one all-or-nothing transaction across every source.
 
@@ -193,7 +193,7 @@ Application is dry-run-first and blocker-gated: a blocker prevents any write. In
 
 Unreferenced does not automatically mean broken. **Rendered/cached means pixels exist; emitted means the final application actually points at the file.** `application-gap` is the only unexplained category and should be zero for a closed application.
 
-The previous apply-ready `integrity-v6` dry-run ledger had 5,214 unique outputs: 4,833 emitted, 98 inventory-native, 162 native-missing-art, 26 native-incomplete, 18 native-animation, 75 native-conflict, 2 native-layout, and 0 application gaps. The current SQL-first run has no application report because it is not apply-ready.
+The current apply-ready dry-run ledger has 5,220 unique outputs: 4,838 emitted, 98 inventory-native, 163 native-missing-art, 26 native-incomplete, 18 native-animation, 75 native-conflict, 2 native-layout, and 0 application gaps.
 
 ## 8) SQLite fundamentals
 
@@ -207,7 +207,7 @@ src/renpy_game/game/composites/reports/matrix.sqlite
 
 The current schema is **v6**. Connections enable foreign keys, WAL for writers, row factories, and integrity checks. Raw NDJSON remains the crash-recovery journal; only the host writes SQLite in bounded transactions.
 
-Current SQL-first example run: `composite-3afef0e2062d34cc`, `lifecycle=partial`, `apply_ready=0`, with zero integrity findings. The previous apply-ready `integrity-v6-20261216` store is preserved in the cold-run backup.
+Current apply-ready example run: `composite-ac54e725fa0fa728`, `lifecycle=complete`, `apply_ready=1`, with zero integrity findings and zero application gaps.
 
 The schema has 29 application tables. The core path is `definitions -> states -> definition_usages`; character/scene/dialogue tables and `witnesses` are normalized evidence/reserved structures and may be empty in a run even when the core path is complete. Schema v6 stores dispatch lists and aliases once per definition instead of repeating them in every usage.
 
@@ -240,7 +240,7 @@ One pipeline run. Important fields: `run_id`, `provider`, `model_hash`, `hook_ha
 
 #### `ingest_sources`
 
-Resumable NDJSON sources. `path`, `sha256`, `byte_offset`, `records_read`, `complete`. The current SQL-first run has one introspection source; the previous apply-ready run had 139 sources including 138 witness shards.
+Resumable NDJSON sources. `path`, `sha256`, `byte_offset`, `records_read`, `complete`. The current apply-ready run has 139 sources: one introspection shard and 138 witness shards.
 
 #### `witnesses`
 
@@ -248,7 +248,7 @@ Reserved for replayable route witnesses: `model_hash`, `actions_json`, `events_j
 
 #### `definitions`
 
-Named image/screen definitions. `name`, `tag`, `kind`, source location, `standalone_role`, `metadata_json`, `raw_json`. Use `definition_id` to join states and usages. Current SQL-first run: 679 definitions.
+Named image/screen definitions. `name`, `tag`, `kind`, source location, `standalone_role`, `metadata_json`, `raw_json`. Use `definition_id` to join states and usages. Current apply-ready run: 707 definitions.
 
 #### `states`
 
@@ -260,7 +260,7 @@ Execution states of definitions. Important fields:
 - `coverage`, `integrity`, `standalone_eligibility`
 - `witness_id`, `output_path`, `status`, `error`, `metadata_json`
 
-Current SQL-first run: 7,271 states. This includes valid, skipped, suppressed, filtered, and unresolved states—not just images.
+Current apply-ready run: 7,853 states. This includes valid, skipped, suppressed, filtered, and unresolved states—not just images.
 
 #### `sites`
 
@@ -274,15 +274,15 @@ Important fields include `layer`, `zorder`, `behind_json`, `at_list_json`, `dyna
 
 #### `definition_dispatch_states`
 
-One ordered row per dispatch state per definition: `definition_id`, `state_id`, `ordinal`. This replaces repeated `dispatch_state_ids` arrays in every usage. The current SQL-first run has 4,944 rows; the previous apply-ready store had 5,452 rows rather than 4.4 million repeated state-ID entries.
+One ordered row per dispatch state per definition: `definition_id`, `state_id`, `ordinal`. This replaces repeated `dispatch_state_ids` arrays in every usage. The current apply-ready run has 5,484 rows; the previous integrity-v6 store had 5,452 rows rather than 4.4 million repeated state-ID entries.
 
 #### `state_output_aliases`
 
-Normalized alias edges: `state_id` and `target_state_id`. The target state's row owns the output path. The current SQL-first run has 378 alias rows; the previous apply-ready store had 446 rows replacing alias maps repeated across 12,618 usages.
+Normalized alias edges: `state_id` and `target_state_id`. The target state's row owns the output path. The current apply-ready run has 446 alias rows, replacing alias maps previously repeated across 12,618 usages.
 
 #### `usage_state_evidence`
 
-Small genuinely per-usage evidence: `usage_id`, `role` (`invalid` or `same-site`), `state_id`, and `ordinal`. Integrity verdicts remain in compact `reason_json`. The current SQL-first run has 3,550 rows.
+Small genuinely per-usage evidence: `usage_id`, `role` (`invalid` or `same-site`), `state_id`, and `ordinal`. Integrity verdicts remain in compact `reason_json`. The current apply-ready run has 3,835 rows.
 
 #### `state_sites`
 

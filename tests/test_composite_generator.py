@@ -207,6 +207,16 @@ def test_runtime_pipeline_reuses_shard_without_calling_engine(
     assert summary["storage"]["lifecycle"] == "partial"
     database = report_dir / "matrix.sqlite"
     assert database.is_file()
+    assert summary["storage"]["playthrough"] == {
+        "shards": 2,
+        "records_read": 2,
+        "states": 0,
+    }
+    from converter.composite.storage import connect
+
+    conn = connect(database, readonly=True)
+    assert conn.execute("SELECT COUNT(*) FROM ingest_sources").fetchone()[0] == 3
+    conn.close()
 
     exported = CompositeGenerator(cfg).run(
         mode="both",

@@ -1696,7 +1696,11 @@ class CompositeGenerator:
                 "shard": str(introspection_shard),
                 "staged_shard": str(staged_introspection),
             }
-        from .storage.pipeline import persist_runtime_run, runtime_run_id
+        from .storage.pipeline import (
+            persist_runtime_run,
+            runtime_run_id,
+            shard_identity,
+        )
 
         storage_options = {
             "format": fmt,
@@ -1704,6 +1708,12 @@ class CompositeGenerator:
             "effort": int(effort),
             "gui_filter": gui_filter,
             "integrity_validator": INTEGRITY_VALIDATOR_VERSION,
+            "playthrough_shards": [
+                shard_identity(path)
+                for path in sorted(
+                    playthrough_shards or (), key=lambda item: str(item)
+                )
+            ],
         }
         shard_path = result.shard_path
         if shard_path is None:
@@ -1717,6 +1727,7 @@ class CompositeGenerator:
             game_folder=cfg.game_folder,
             options=storage_options,
             run_summary=summary,
+            playthrough_shards=playthrough_shards or (),
         )
         summary["storage"] = storage
         summary["legacy_substitution"] = substitution_report

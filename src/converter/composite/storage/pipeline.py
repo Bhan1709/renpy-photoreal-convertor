@@ -23,14 +23,19 @@ from .manifest import ingest_composites_payload
 from .matrix import refresh_substitution_matrix
 
 
-def runtime_run_id(shard_path: Path, options: dict[str, Any]) -> str:
-    """Return a stable run ID for equivalent evidence and generation options."""
+def shard_identity(path: Path) -> dict[str, str]:
+    """Return a stable path/content identity for an evidence shard."""
     digest = hashlib.sha256()
-    with shard_path.open("rb") as handle:
+    with path.open("rb") as handle:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
+    return {"path": str(path), "sha256": digest.hexdigest()}
+
+
+def runtime_run_id(shard_path: Path, options: dict[str, Any]) -> str:
+    """Return a stable run ID for equivalent evidence and generation options."""
     return "composite-" + stable_hash(
-        {"shard_sha256": digest.hexdigest(), "options": options}
+        {"shard_sha256": shard_identity(shard_path)["sha256"], "options": options}
     )[:16]
 
 
@@ -43,6 +48,7 @@ def persist_runtime_run(
     game_folder: Path,
     options: dict[str, Any],
     run_summary: dict[str, Any],
+    playthrough_shards: tuple[Path, ...] = (),
 ) -> dict[str, Any]:
     """Ingest, refresh, finalize, and compact one runtime generation run."""
     started = time.perf_counter()
@@ -56,6 +62,10 @@ def persist_runtime_run(
         shard_stats = ingest_shard(
             conn, run_id, shard_path, source_root=game_folder
         )
+        playthrough_stats = [
+            ingest_shard(conn, run_id, witness_path, source_root=game_folder)
+            for witness_path in playthrough_shards
+        ]
         manifest_stats = ingest_composites_payload(
             conn, run_id, composite_payload, game_folder=game_folder
         )
@@ -79,6 +89,11 @@ def persist_runtime_run(
         metrics["generation_options"] = options
         metrics["storage"] = {
             "ingest": asdict(shard_stats),
+            "playthrough": {
+                "shards": len(playthrough_stats),
+                "records_read": sum(item.records_read for item in playthrough_stats),
+                "states": sum(item.states for item in playthrough_stats),
+            },
             "manifest": asdict(manifest_stats),
             "matrix": asdict(matrix),
             "finalize": asdict(finalized),
@@ -100,6 +115,11 @@ def persist_runtime_run(
         "apply_ready": finalized.apply_ready,
         "blockers": list(finalized.blockers),
         "ingest": asdict(shard_stats),
+        "playthrough": {
+            "shards": len(playthrough_stats),
+            "records_read": sum(item.records_read for item in playthrough_stats),
+            "states": sum(item.states for item in playthrough_stats),
+        },
         "manifest": asdict(manifest_stats),
         "matrix": asdict(matrix),
         "integrity": checks.integrity,

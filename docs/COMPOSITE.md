@@ -53,25 +53,28 @@ Compatibility is preserved:
 
 On the previous `integrity-v6` store, normalization reduced `reason_json` from **325,504,349 to 1,697,314 bytes** and compacted the database from **457,580,544 to about 121 MB**. The before/after public-matrix digest was identical.
 
-## Current SQL-first snapshot
+## Current apply-ready snapshot
 
-A warm SQL-first verification run cleaned the old outputs/reports while preserving caches. The reports directory now contains only `matrix.sqlite` and `shards/`; none of the six legacy JSON reports was generated.
+A replay of all 138 preserved targeted witness shards restored broader apply-ready coverage. The reports directory contains only `matrix.sqlite` and `shards/`; none of the six legacy JSON reports was generated.
 
-- Run ID: `composite-3afef0e2062d34cc`
-- Lifecycle: `partial`
-- Apply-ready: `false`
-- Definitions: 679
-- States: 7,271
+- Run ID: `composite-ac54e725fa0fa728`
+- Lifecycle: `complete`
+- Apply-ready: `true`
+- Evidence sources: 139 (introspection + 138 witnesses)
+- Definitions: 707
+- States: 7,853
 - Usages: 27,003
-- Rendered: 4,986 states across 405 composites
-- Actual/referenced WebPs: 4,808
+- Rendered: 5,566 states across 436 composites
+- Actual/referenced WebPs: 5,220
 - Missing/unreferenced/duplicate files: 0
-- Normalized dispatch states: 4,944
-- Normalized aliases: 378
-- Usage-evidence rows: 3,550
-- Database size: about 104 MB
+- Normalized dispatch states: 5,484
+- Normalized aliases: 446
+- Usage-evidence rows: 3,835
+- Database size: about 112 MB
 
-The command exited 1 because 15 states referenced missing source art. These are asset gaps, not generator regressions. The run remains partial and is not equivalent to the previous apply-ready targeted-witness run.
+Application dry-run ID `abb91c56810675da8501751df353478c70083bc69e3ccce162b3623204eb8925` has 143 source results, 174 generated dispatches, 17,704 unchanged usages, 4,838 emitted outputs, zero application gaps, and `written=false`.
+
+The replay command still exited 1 because 16 states reference missing source art. Those are explicit asset gaps, not generator or storage regressions.
 
 ## JSON versus SQLite
 
