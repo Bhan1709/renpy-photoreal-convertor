@@ -876,6 +876,7 @@ def test_cli_defaults_match_the_runtime_pipeline() -> None:
     assert _default("gui_filter") == "all"
     assert _default("playthrough") is True
     assert _default("introspect_timeout") == DEFAULT_TIMEOUT_S
+    assert _default("introspection_shard") is None
 
 
 def test_hook_collects_art_guards_for_the_review() -> None:
@@ -1218,3 +1219,113 @@ def test_introspection_cache_hit_skips_the_engine(tmp_path: Path) -> None:
     broken = replace(cfg, runtime_executable=Path("nonexistent.exe"))
     miss = run_introspection(broken, tmp_path, timeout=3600.0)
     assert miss.ok is False
+
+
+def test_explicit_introspection_shard_survives_clean_and_keeps_coverage(
+    tmp_path: Path,
+) -> None:
+    from converter.composite.generator import CompositeGenerator
+    from converter.composite.runtime_export import (
+        reuse_introspection_shard,
+        stage_introspection_shard,
+    )
+
+    cfg = replace(
+        load_composite_config(),
+        output_dir=tmp_path / "game" / "composites",
+        report_dir=tmp_path / "game" / "composites" / "reports",
+    )
+    source = cfg.report_dir / "shards" / "introspect.ndjson"
+    source.parent.mkdir(parents=True)
+    records = [
+        {
+            "type": "meta",
+            "partial": True,
+            "coverage": {"carried_total_cap_exceeded": True},
+        },
+        {
+            "type": "image_def",
+            "name": "preserved",
+            "tag": "preserved",
+            "kind": "screen",
+            "components": [],
+            "states": [],
+        },
+    ]
+    source.write_text(
+        "\n".join(json.dumps(record) for record in records) + "\n",
+        encoding="utf-8",
+    )
+    staged = stage_introspection_shard(cfg, source)
+    assert staged != source
+    assert staged.read_bytes() == source.read_bytes()
+
+    CompositeGenerator(cfg)._clean_outputs()
+    assert not source.exists()
+    assert staged.is_file()
+
+    result = reuse_introspection_shard(staged, cfg.report_dir / "shards")
+    assert result.ok is True
+    assert result.duration_s == 0.0
+    assert result.meta is not None
+    assert result.meta["partial"] is True
+    assert result.meta["coverage"]["carried_total_cap_exceeded"] is True
+    assert result.record_counts["image_def"] == 1
+
+
+def test_reuse_introspection_shard_accepts_same_source_and_destination(
+    tmp_path: Path,
+) -> None:
+    from converter.composite.runtime_export import reuse_introspection_shard
+
+    source = tmp_path / "introspect.ndjson"
+    records = [
+        {"type": "meta", "partial": False},
+        {
+            "type": "image_def",
+            "name": "demo",
+            "tag": "demo",
+            "kind": "simple",
+            "components": [],
+        },
+    ]
+    source.write_text(
+        "\n".join(json.dumps(record) for record in records) + "\n",
+        encoding="utf-8",
+    )
+    result = reuse_introspection_shard(source, tmp_path)
+    assert result.ok is True
+    assert result.shard_path == source
+    assert result.record_counts["image_def"] == 1
+
+
+def test_explicit_introspection_shard_rejects_fatal_before_clean(
+    tmp_path: Path,
+) -> None:
+    from converter.composite.runtime_export import stage_introspection_shard
+
+    cfg = replace(
+        load_composite_config(),
+        output_dir=tmp_path / "game" / "composites",
+        report_dir=tmp_path / "game" / "composites" / "reports",
+    )
+    source = cfg.report_dir / "shards" / "introspect.ndjson"
+    source.parent.mkdir(parents=True)
+    records = [
+        {"type": "meta", "partial": True},
+        {
+            "type": "image_def",
+            "name": "broken",
+            "tag": "broken",
+            "kind": "screen",
+            "components": [],
+        },
+        {"type": "error", "where": "fatal", "error": "boom"},
+    ]
+    source.write_text(
+        "\n".join(json.dumps(record) for record in records) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="phase integrity"):
+        stage_introspection_shard(cfg, source)
+    assert source.is_file()

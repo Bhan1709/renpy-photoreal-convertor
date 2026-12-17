@@ -6892,6 +6892,52 @@ def _shard_phase_integrity(path: Path) -> bool:
     )
 
 
+def stage_introspection_shard(config: CompositeConfig, source: Path) -> Path:
+    """Content-stage an explicitly trusted shard outside the cleaned outputs.
+
+    Unlike the automatic introspection cache, this is an explicit resume
+    boundary: the caller asserts that the supplied shard matches the current
+    game and exploration model. Phase integrity is still mandatory, and the
+    shard's own partial-coverage metadata remains authoritative.
+    """
+    import hashlib
+
+    source = source.expanduser().resolve()
+    if not source.is_file():
+        raise ValueError(f"introspection shard does not exist: {source}")
+    if not _shard_phase_integrity(source):
+        raise ValueError(
+            "introspection shard failed phase integrity (missing meta/image "
+            f"definitions or fatal walk error): {source}"
+        )
+    digest = hashlib.sha256()
+    with source.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    cache_root = config.output_dir.parent / "composite-cache" / "introspect"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    staged = cache_root / f"explicit-{digest.hexdigest()[:32]}.ndjson"
+    if source == staged:
+        return staged
+    if not staged.exists():
+        temporary: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=cache_root,
+                prefix="explicit-introspect-",
+                suffix=".tmp",
+                delete=False,
+            ) as handle:
+                temporary = Path(handle.name)
+                with source.open("rb") as reader:
+                    shutil.copyfileobj(reader, handle)
+            os.replace(temporary, staged)
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+    return staged
+
+
 def runtime_gamedir(config: CompositeConfig) -> Path:
     """Return the game directory the Ren'Py runtime actually loads.
 
@@ -7135,6 +7181,29 @@ def read_shard_summary(shard: Path) -> tuple[dict[str, int], dict[str, Any] | No
             elif rtype == "error" and len(errors) < 50:
                 errors.append(f"{rec.get('where')}: {str(rec.get('error', ''))[:400]}")
     return counts, meta, errors
+
+
+def reuse_introspection_shard(source: Path, out_dir: Path) -> IntrospectionResult:
+    """Reuse a staged, explicitly trusted shard without launching Ren'Py."""
+    if not _shard_phase_integrity(source):
+        raise ValueError(f"staged introspection shard failed phase integrity: {source}")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    shard = out_dir / "introspect.ndjson"
+    if source.resolve() != shard.resolve():
+        shutil.copyfile(source, shard)
+    counts, meta, errors = read_shard_summary(shard)
+    return IntrospectionResult(
+        ok=True,
+        shard_path=shard,
+        record_counts=counts,
+        meta=meta,
+        errors=errors,
+        worker_log_tail="",
+        duration_s=0.0,
+        timed_out=False,
+        returncode=0,
+        isolated_archives=[],
+    )
 
 
 def _log_tail(log_path: Path) -> str:

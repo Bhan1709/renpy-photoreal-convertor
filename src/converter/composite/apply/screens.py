@@ -18,6 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..storage.db import stable_hash
+from ..storage.paths import output_path_identity
 from .dispatch import (
     DispatchState,
     _validate,
@@ -312,13 +313,18 @@ def _validate_partial(states: tuple[DispatchState, ...]) -> None:
         identity = tuple(sorted((str(key), str(value)) for key, value in state.overrides.items()))
         outcome = (
             state.visual_key,
-            state.output_path,
+            output_path_identity(state.output_path),
             state.origin_x,
             state.origin_y,
         )
-        if identity in seen and seen[identity] != outcome:
-            raise ValueError(f"duplicate dispatch condition for state {state.state_id}")
-        seen[identity] = outcome
+        if identity in seen:
+            previous = seen[identity]
+            same_visual = previous[0] is not None and previous[0] == outcome[0]
+            same_output = previous[1] == outcome[1]
+            if previous[2:] != outcome[2:] or not (same_visual or same_output):
+                raise ValueError(f"duplicate dispatch condition for state {state.state_id}")
+        else:
+            seen[identity] = outcome
 
 
 def emit_screen_wrapper(
@@ -328,6 +334,7 @@ def emit_screen_wrapper(
     *,
     game_folder: Path | None = None,
     nested_states: Mapping[str, tuple[DispatchState, ...]] | None = None,
+    allow_art_only: bool = False,
 ) -> str:
     """Wrap a dynamic/static composite behind retained screen interactions.
 
@@ -349,6 +356,13 @@ def emit_screen_wrapper(
             _validate_partial(states)
         else:
             _validate(screen_name, states)
+    unique: dict[tuple[tuple[str, str], ...], DispatchState] = {}
+    for state in states:
+        identity = tuple(
+            sorted((str(key), str(value)) for key, value in state.overrides.items())
+        )
+        unique.setdefault(identity, state)
+    states = tuple(unique.values())
     nested_expressions: dict[str, str] = {}
     nested_definitions: list[str] = []
     nested_init: list[str] = []
@@ -365,7 +379,13 @@ def emit_screen_wrapper(
         nested_expressions[image_name] = expression
         nested_definitions.extend(definitions)
         nested_init.extend(init_lines)
-    retained = _interaction_lines(interaction_body, nested_expressions)
+    art_only = allow_art_only and not any(
+        line.strip() and not line.lstrip().startswith("#")
+        for line in textwrap.dedent(interaction_body).splitlines()
+    )
+    retained = (
+        [] if art_only else _interaction_lines(interaction_body, nested_expressions)
+    )
     interaction_name = f"ce_{screen_name}_interactions"
     error_function = "ce_unmapped_screen_" + stable_hash({"screen": screen_name})[:16]
     ambiguous_function = "ce_ambiguous_screen_" + stable_hash({"screen": screen_name})[:16]
@@ -450,9 +470,167 @@ def emit_screen_wrapper(
             else:
                 lines.append(f'        add "{state_image_name(state)}"')
         lines.extend(["    else:", f"        $ {error_function}({{{values}}})"])
-    lines.extend([f"    use {interaction_name}", "", f"screen {interaction_name}:"])
-    lines.extend(retained)
+    if not art_only:
+        lines.extend([f"    use {interaction_name}", "", f"screen {interaction_name}:"])
+        lines.extend(retained)
     return "\n".join(lines) + "\n"
+
+
+_ART_VIEWPORT_PROPERTIES = frozenset(
+    {
+        "xalign",
+        "yalign",
+        "xysize",
+        "child_size",
+        "xinitial",
+        "yinitial",
+        "draggable",
+        "mousewheel",
+        "arrowkeys",
+        "pagekeys",
+        "scrollbars",
+        "spacing",
+        "transpose",
+        "area",
+        "offset",
+        "adjustment",
+        "edgescroll",
+    }
+)
+
+
+def _conflicting_override_identities(
+    states: tuple[DispatchState, ...],
+) -> set[tuple[tuple[str, str], ...]]:
+    seen: dict[tuple[tuple[str, str], ...], tuple[object, ...]] = {}
+    conflicts: set[tuple[tuple[str, str], ...]] = set()
+    for state in states:
+        identity = tuple(
+            sorted((str(key), str(value)) for key, value in state.overrides.items())
+        )
+        outcome = (
+            state.visual_key,
+            output_path_identity(state.output_path),
+            state.origin_x,
+            state.origin_y,
+        )
+        if identity not in seen:
+            seen[identity] = outcome
+            continue
+        previous = seen[identity]
+        same_visual = previous[0] is not None and previous[0] == outcome[0]
+        same_output = previous[1] == outcome[1]
+        if previous[2:] != outcome[2:] or not (same_visual or same_output):
+            conflicts.add(identity)
+    return conflicts
+
+
+def _emit_art_viewport_wrapper(
+    screen_header: str,
+    original_body: str,
+    states: tuple[DispatchState, ...],
+    *,
+    game_folder: Path | None,
+) -> str | None:
+    """Preserve a whole-screen art-only viewport with one composite child.
+
+    This is deliberately narrower than mixed-layout extraction. Every viewport
+    descendant must be artwork, control flow, a comment/blank/pass, or a known
+    viewport property. Buttons, text, timers, and other layout containers keep
+    the screen on the conservative native path.
+    """
+    match = _SCREEN_HEADER.fullmatch(screen_header.strip())
+    if match is None:
+        return None
+    root = _parse_body(original_body)
+    candidates = [
+        node for node in root.children if not node.blank and not node.comment
+    ]
+    if len(candidates) != 1 or candidates[0].keyword != "viewport":
+        return None
+    viewport = candidates[0]
+    if not _count_adds(viewport.children):
+        return None
+
+    def art_only(node: _BodyNode, *, direct: bool = False) -> bool:
+        if node.blank or node.comment or node.add or node.text.strip() == "pass":
+            return True
+        if node.keyword in _CONTROL_FLOW and node.block:
+            return all(art_only(child) for child in node.children)
+        return (
+            direct
+            and not node.block
+            and node.keyword in _ART_VIEWPORT_PROPERTIES
+        )
+
+    if any(not art_only(child, direct=True) for child in viewport.children):
+        return None
+    properties = [
+        "        " + child.text
+        for child in viewport.children
+        if not child.blank
+        and not child.comment
+        and not child.block
+        and child.keyword in _ART_VIEWPORT_PROPERTIES
+    ]
+    screen_name = match.group(1)
+    art_screen = f"ce_{screen_name}_art"
+    conflicts = _conflicting_override_identities(states)
+    native_conditions: list[DispatchState] = []
+    if conflicts:
+        seen: set[tuple[tuple[str, str], ...]] = set()
+        for state in states:
+            identity = tuple(
+                sorted(
+                    (str(key), str(value))
+                    for key, value in state.overrides.items()
+                )
+            )
+            if identity in conflicts and identity not in seen:
+                if not state.overrides:
+                    # A base-state conflict has no exact condition to guard.
+                    return None
+                seen.add(identity)
+                native_conditions.append(state)
+        states = tuple(
+            state
+            for state in states
+            if tuple(
+                sorted(
+                    (str(key), str(value))
+                    for key, value in state.overrides.items()
+                )
+            )
+            not in conflicts
+        )
+        if not states:
+            return None
+    generated = emit_screen_wrapper(
+        f"screen {art_screen}:",
+        "",
+        states,
+        game_folder=game_folder,
+        allow_art_only=True,
+    )
+    outer_lines = ["", screen_header.strip()]
+    if native_conditions:
+        original_lines = textwrap.dedent(original_body).strip("\n").splitlines()
+        for index, state in enumerate(native_conditions):
+            keyword_ = "if" if index == 0 else "elif"
+            outer_lines.append(f"    {keyword_} {_condition(state.overrides)}:")
+            outer_lines.extend(
+                "        " + line if line.strip() else "" for line in original_lines
+            )
+        outer_lines.extend(["    else:", f"        use {art_screen}"])
+    else:
+        outer_lines.extend(
+            [
+                f"    {viewport.text}",
+                *properties,
+                f"        use {art_screen}",
+            ]
+        )
+    return generated + "\n".join(outer_lines) + "\n"
 
 
 def emit_screen_wrapper_from_body(
@@ -464,6 +642,14 @@ def emit_screen_wrapper_from_body(
     nested_states: Mapping[str, tuple[DispatchState, ...]] | None = None,
 ) -> str:
     """Extract safe interaction statements and emit a complete screen wrapper."""
+    art_viewport = _emit_art_viewport_wrapper(
+        screen_header,
+        original_body,
+        states,
+        game_folder=game_folder,
+    )
+    if art_viewport is not None:
+        return art_viewport
     interaction = extract_interaction_body(original_body)
     return emit_screen_wrapper(
         screen_header,
@@ -471,4 +657,5 @@ def emit_screen_wrapper_from_body(
         states,
         game_folder=game_folder,
         nested_states=nested_states,
+        allow_art_only=interaction.removed_adds > 0,
     )

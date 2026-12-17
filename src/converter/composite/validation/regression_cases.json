@@ -95,7 +95,7 @@
           "states": [
             {
               "state_tag": "second_meeting_chimera",
-              "symbolic_overrides": {"giXS1EmmaOutfit": "0", "giXS1PlayerBody": "1", "giXS1PlayerCock": "1", "giXS1Frame2": "0", "giXS1Frame3": "3"},
+              "symbolic_overrides": {"giXS1EmmaBody": "0", "giXS1EmmaOutfit": "0", "giXS1PlayerBody": "1", "giXS1PlayerCock": "1", "giXS1Frame2": "0", "giXS1Frame3": "3"},
               "components": [
                 {"source": "xxx/gi/body.png", "kind": "file"},
                 {"source": "xxx/gi/cock.png", "kind": "file"},
@@ -105,7 +105,7 @@
             },
             {
               "state_tag": "legitimate_third_meeting",
-              "symbolic_overrides": {"giXS1EmmaOutfit": "0", "giXS1PlayerBody": "1", "giXS1PlayerCock": "1", "giXS1Frame2": "0", "giXS1Frame3": "3"},
+              "symbolic_overrides": {"giXS1EmmaBody": "1", "giXS1EmmaOutfit": "0", "giXS1PlayerBody": "1", "giXS1PlayerCock": "1", "giXS1Frame2": "0", "giXS1Frame3": "3"},
               "components": [
                 {"source": "xxx/gi/body.png", "kind": "file"},
                 {"source": "xxx/gi/cock.png", "kind": "file"},
@@ -115,7 +115,7 @@
             },
             {
               "state_tag": "legitimate_second_frame2",
-              "symbolic_overrides": {"giXS1EmmaOutfit": "0", "giXS1PlayerBody": "0", "giXS1PlayerCock": "0", "giXS1Frame2": "2", "giXS1Frame3": "0"},
+              "symbolic_overrides": {"giXS1EmmaBody": "1", "giXS1EmmaOutfit": "0", "giXS1PlayerBody": "0", "giXS1PlayerCock": "0", "giXS1Frame2": "2", "giXS1Frame3": "0"},
               "components": [{"source": "xxx/gi/frame2.png", "kind": "file"}],
               "produced_by": [{"label": "emGibblySex", "file": "game/emma.rpy", "line": 1440}]
             }

@@ -65,6 +65,171 @@ def test_unused_render_prune_preserves_execution_dependency_closure() -> None:
     assert unused.metadata["unused"] is True
 
 
+def test_runtime_run_forwards_explicit_introspection_shard(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from converter.composite.config import load_composite_config
+
+    generator = CompositeGenerator(load_composite_config())
+    captured: dict[str, object] = {}
+
+    def fake_runtime(**kwargs):
+        captured.update(kwargs)
+        return {"engine": "runtime"}
+
+    monkeypatch.setattr(generator, "_run_runtime", fake_runtime)
+    shard = tmp_path / "introspect.ndjson"
+    assert generator.run(mode="both", introspection_shard=shard) == {
+        "engine": "runtime"
+    }
+    assert captured["introspection_shard"] == shard
+
+
+def test_runtime_pipeline_reuses_shard_without_calling_engine(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from dataclasses import replace
+
+    from converter.composite.config import load_composite_config
+
+    game = tmp_path / "game"
+    _write_png(game / "images" / "demo.png")
+    (game / "script.rpy").write_text(
+        "label start:\n    show demo\n",
+        encoding="utf-8",
+    )
+    output_dir = game / "composites"
+    report_dir = output_dir / "reports"
+    cfg = replace(
+        load_composite_config(),
+        game_folder=game,
+        source_path=game,
+        runtime_base=tmp_path,
+        runtime_executable=None,
+        output_dir=output_dir,
+        report_dir=report_dir,
+        active_script_set=("script.rpy",),
+    )
+    source = report_dir / "shards" / "introspect.ndjson"
+    source.parent.mkdir(parents=True)
+    records = [
+        {
+            "type": "meta",
+            "partial": True,
+            "coverage": {"carried_total_cap_exceeded": True},
+            "screen_width": 1920,
+            "screen_height": 1080,
+        },
+        {
+            "type": "image_def",
+            "name": "demo",
+            "tag": "demo",
+            "kind": "simple",
+            "components": [
+                {"kind": "file", "source": "images/demo.png", "x": 0, "y": 0}
+            ],
+            "states": [],
+        },
+        {
+            "type": "usage",
+            "statement": "show",
+            "name": "demo",
+            "tag": "demo",
+            "attributes": [],
+            "cumulative_attrs": [],
+            "source_file": "game/script.rpy",
+            "line": 2,
+            "label": "start",
+        },
+    ]
+    source.write_text(
+        "\n".join(json.dumps(record) for record in records) + "\n",
+        encoding="utf-8",
+    )
+
+    def fail_engine(*args, **kwargs):
+        raise AssertionError("Ren'Py introspection must not run during explicit reuse")
+
+    monkeypatch.setattr(
+        "converter.composite.generator.run_introspection", fail_engine
+    )
+    witness_shards = []
+    for index in (1, 2):
+        witness = tmp_path / f"witness-{index}.ndjson"
+        witness.write_text(
+            json.dumps({"type": "state", "tag": f"witness{index}", "components": []})
+            + "\n",
+            encoding="utf-8",
+        )
+        witness_shards.append(witness)
+    merge_calls: list[list[dict]] = []
+
+    def fake_merge(composites, states):
+        merge_calls.append(list(states))
+        return 0
+
+    monkeypatch.setattr("converter.composite.generator.merge_playthrough_states", fake_merge)
+    summary = CompositeGenerator(cfg).run(
+        mode="both",
+        clean=True,
+        workers=1,
+        playthrough=False,
+        playthrough_shards=tuple(witness_shards),
+        gui_filter="off",
+        introspection_shard=source,
+    )
+
+    assert len(merge_calls) == 1
+    assert [state["tag"] for state in merge_calls[0]] == ["witness1", "witness2"]
+    assert summary["playthrough"]["states"] == 2
+    assert summary["playthrough"]["added"] == 0
+    assert summary["composites_errored"] == 0
+    assert summary["composites_rendered"] == 1
+    assert summary["coverage_partial"] is True
+    assert summary["introspection_reused"]["shard"] == str(source)
+    assert summary["render_cache"]["misses"] == 1
+    reused = report_dir / "shards" / "introspect.ndjson"
+    assert reused.is_file()
+    assert "preserved" not in reused.read_text(encoding="utf-8")
+    assert json.loads(reused.read_text(encoding="utf-8").splitlines()[0])[
+        "partial"
+    ] is True
+    for filename in (
+        "characters.json",
+        "composites.json",
+        "scenes.json",
+        "unresolved_review.json",
+        "summary.json",
+        "usage_index.json",
+    ):
+        assert not (report_dir / filename).exists()
+    assert summary["storage"]["run_id"].startswith("composite-")
+    assert summary["storage"]["lifecycle"] == "partial"
+    database = report_dir / "matrix.sqlite"
+    assert database.is_file()
+
+    exported = CompositeGenerator(cfg).run(
+        mode="both",
+        clean=False,
+        workers=1,
+        playthrough=False,
+        playthrough_shards=tuple(witness_shards),
+        gui_filter="off",
+        introspection_shard=source,
+        export_json=True,
+    )
+    assert exported["storage"]["run_id"] == summary["storage"]["run_id"]
+    for filename in (
+        "characters.json",
+        "composites.json",
+        "scenes.json",
+        "unresolved_review.json",
+        "summary.json",
+        "usage_index.json",
+    ):
+        assert (report_dir / filename).is_file()
+
+
 def test_generator_creates_manifests_and_renders(tmp_path: Path) -> None:
     project = tmp_path
     game = project / "game"
@@ -156,6 +321,24 @@ label start:
     assert eileen["status"] == "rendered"
     assert eileen["character"] == "Eileen"
     assert any(u["statement"] == "show" for u in eileen["usages"])
+
+
+def test_cached_output_falls_back_to_copy_when_hardlink_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from converter.composite.generator import _restore_cached_output
+
+    cached = tmp_path / "cache" / "state.webp"
+    cached.parent.mkdir()
+    cached.write_bytes(b"cached-image")
+    output = tmp_path / "other-volume" / "state.webp"
+
+    def no_link(source, destination):
+        raise OSError("cross-volume link")
+
+    monkeypatch.setattr("converter.composite.generator.os.link", no_link)
+    assert _restore_cached_output(cached, output) is True
+    assert output.read_bytes() == b"cached-image"
 
 
 def test_dedupe_output_files_aliases_all_duplicate_paths(tmp_path: Path) -> None:

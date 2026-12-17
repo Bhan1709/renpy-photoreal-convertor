@@ -80,6 +80,33 @@ def test_partial_screen_dimensions_evaluate_all_matches_without_default() -> Non
         )
 
 
+def test_partial_screen_dedupes_slash_aliases_not_real_conflicts() -> None:
+    first = DispatchState(
+        "first",
+        "out/shared.webp",
+        {"shopTab": "1"},
+        visual_key="raw",
+    )
+    slash_alias = DispatchState(
+        "alias",
+        "out\\shared.webp",
+        {"shopTab": "1"},
+        visual_key="legacy",
+    )
+    wrapped = emit_screen_wrapper("screen shop:", "    pass", (first, slash_alias))
+    assert wrapped.count("if str(shopTab) == '1':") == 1
+    assert "Ambiguous composite states" not in wrapped
+
+    different = DispatchState(
+        "different",
+        "out/different.webp",
+        {"shopTab": "1"},
+        visual_key="different",
+    )
+    with pytest.raises(ValueError, match="duplicate dispatch condition"):
+        emit_screen_wrapper("screen shop:", "    pass", (first, different))
+
+
 def test_partial_screen_uses_only_an_explicit_runtime_base_as_fallback() -> None:
     base = DispatchState("base", "out/base.webp", grounded_base=True)
     text = emit_screen_wrapper(
@@ -111,6 +138,86 @@ def test_static_screen_wrapper_supports_one_grounded_output() -> None:
     assert "init python" not in text
     assert "else:" not in text
     assert 'key "game_menu" action ShowMenu("preferences")' in text
+
+
+def test_art_only_screen_does_not_require_an_interaction_stub() -> None:
+    state = DispatchState("static", "out/static.webp")
+    wrapped = emit_screen_wrapper_from_body(
+        "screen dndXS9:",
+        '    add "xxx/dnd/adv6/imp/bg.jpg"\n',
+        (state,),
+    )
+
+    assert f'screen dndXS9:\n    add "{state_image_name(state)}"' in wrapped
+    assert "xxx/dnd/adv6/imp/bg.jpg" not in wrapped
+    assert "ce_dndXS9_interactions" not in wrapped
+
+    # An actually empty screen is not evidence that artwork was removed.
+    with pytest.raises(ValueError, match="non-empty retained body"):
+        emit_screen_wrapper("screen empty:", "  \n", (state,))
+
+
+def test_art_only_viewport_preserves_pan_and_zoom_properties() -> None:
+    original = """
+        viewport:
+            xalign 0.0 yalign 0.0 xysize (1920, 1080)
+            child_size (5760, 3240)
+            xinitial 0.43
+            yinitial 0.1
+            draggable False
+            mousewheel False
+            arrowkeys False
+            add "xxx/q1cg5/bg.jpg"
+            add "xxx/q1cg5/bodyCor.png"
+            if q1cg5Arms == 1:
+                add "xxx/q1cg5/arms1Cor.png"
+    """
+    wrapped = emit_screen_wrapper_from_body(
+        "screen q1cg5Cor:", original, _states()
+    )
+
+    assert "screen ce_q1cg5Cor_art:" in wrapped
+    assert "screen q1cg5Cor:\n    viewport:" in wrapped
+    assert "child_size (5760, 3240)" in wrapped
+    assert "xinitial 0.43" in wrapped
+    assert "draggable False" in wrapped
+    assert "use ce_q1cg5Cor_art" in wrapped
+    assert "xxx/q1cg5/" not in wrapped
+
+    with pytest.raises(ValueError, match="inside a layout or interaction"):
+        emit_screen_wrapper_from_body(
+            "screen unsafe:",
+            'viewport:\n    add "old.png"\n    imagebutton:\n        idle "button.png"\n',
+            _states(),
+        )
+
+
+def test_art_viewport_retains_only_real_conflict_conditions_natively() -> None:
+    original = """
+        viewport:
+            child_size (5760, 3240)
+            draggable False
+            add "xxx/q1cg5/bg.jpg"
+            add "xxx/q1cg5/bodyCor.png"
+    """
+    conflict_a = DispatchState(
+        "conflict-a", "out/a.webp", {"frame": "0"}, visual_key="a"
+    )
+    conflict_b = DispatchState(
+        "conflict-b", "out/b.webp", {"frame": "0"}, visual_key="b"
+    )
+    good = DispatchState("good", "out/good.webp", {"frame": "1"})
+    wrapped = emit_screen_wrapper_from_body(
+        "screen q1cg5Cor:", original, (conflict_a, conflict_b, good)
+    )
+
+    assert "if str(frame) == '0':\n        viewport:" in wrapped
+    assert "xxx/q1cg5/bg.jpg" in wrapped
+    assert "if str(frame) == '1':" in wrapped
+    assert state_image_name(good) in wrapped
+    assert state_image_name(conflict_a) not in wrapped
+    assert state_image_name(conflict_b) not in wrapped
+    assert wrapped.count("xxx/q1cg5/bg.jpg") == 1
 
 
 def test_screen_wrapper_rejects_default_fallbacks_and_leftover_adds() -> None:
@@ -347,6 +454,50 @@ def test_generated_screen_compiles_with_real_renpy(tmp_path: Path) -> None:
     )
     (game / "screen_test.rpy").write_text(
         generated + "\nlabel start:\n    call screen ghXS1\n",
+        encoding="utf-8",
+    )
+    result = compile_renpy_project(
+        tmp_path,
+        runtime_python=config.runtime_executable,
+        launcher=config.runtime_base / config.launcher_name,
+        runtime_base=config.runtime_base,
+    )
+    assert result.returncode == 0, result.output
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_ENGINE_SMOKE") != "1",
+    reason="engine-backed art viewport compilation; set RUN_ENGINE_SMOKE=1 to run",
+)
+def test_art_viewport_conflict_wrapper_compiles_with_real_renpy(tmp_path: Path) -> None:
+    from PIL import Image
+
+    from converter.composite.apply.verify import compile_renpy_project
+    from converter.composite.config import load_composite_config
+
+    config = load_composite_config()
+    assert config.runtime_executable is not None
+    game = tmp_path / "game"
+    composites = game / "composites"
+    composites.mkdir(parents=True)
+    Image.new("RGBA", (2, 2), (20, 40, 60, 255)).save(game / "old.png")
+    Image.new("RGBA", (2, 2), (20, 40, 60, 255)).save(composites / "good.png")
+    original = """
+        viewport:
+            child_size (5760, 3240)
+            draggable False
+            add "old.png"
+    """
+    states = (
+        DispatchState("conflict-a", "out/a.webp", {"frame": "0"}, visual_key="a"),
+        DispatchState("conflict-b", "out/b.webp", {"frame": "0"}, visual_key="b"),
+        DispatchState("good", str(composites / "good.png"), {"frame": "1"}),
+    )
+    generated = emit_screen_wrapper_from_body(
+        "screen q1cg5Cor:", original, states, game_folder=game
+    )
+    (game / "screen_test.rpy").write_text(
+        generated + "\nlabel start:\n    call screen q1cg5Cor\n",
         encoding="utf-8",
     )
     result = compile_renpy_project(

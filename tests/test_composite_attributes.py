@@ -67,6 +67,44 @@ def test_combined_attribute_dispatch_maps_each_exact_state() -> None:
         )
 
 
+def test_attribute_dispatch_retains_only_conflicting_groups_natively() -> None:
+    conflict_a = DispatchState(
+        "conflict-a",
+        "out/conflict-a.webp",
+        {"outfit": "1"},
+        attributes=("yb1",),
+    )
+    conflict_b = DispatchState(
+        "conflict-b",
+        "out/conflict-b.webp",
+        {"outfit": "1"},
+        attributes=("yb1",),
+    )
+    good = DispatchState(
+        "good",
+        "out/good.webp",
+        {"outfit": "1"},
+        attributes=("ye3",),
+    )
+    text = emit_attribute_dispatch(
+        "you",
+        (conflict_a, conflict_b, good),
+        allow_native_conflicts=True,
+    )
+
+    assert "image you ye3 = DynamicDisplayable(" in text
+    assert "image you yb1 = DynamicDisplayable(" not in text
+    assert "ce_native_attrs_" in text
+    assert "('yb1',)" in text
+    assert "if ce_canonical_" in text
+    assert state_image_name(conflict_a) not in text
+    assert state_image_name(conflict_b) not in text
+    assert state_image_name(good) in text
+
+    with pytest.raises(ValueError, match="duplicate attribute dispatch state"):
+        emit_attribute_dispatch("you", (conflict_a, conflict_b, good))
+
+
 def test_attribute_dispatch_restores_negative_render_origin() -> None:
     state = DispatchState(
         "shifted",
@@ -159,6 +197,120 @@ label start:
 """
     )
     (game / "attribute_test.rpy").write_text(script, encoding="utf-8")
+    env = os.environ.copy()
+    env.update(
+        {
+            "SDL_AUDIODRIVER": "dummy",
+            "RENPY_LESS_UPDATES": "1",
+            "PYTHONIOENCODING": "utf-8",
+        }
+    )
+    result = subprocess.run(
+        [
+            str(config.runtime_executable),
+            str(config.runtime_base / config.launcher_name),
+            str(tmp_path),
+            "run",
+            "--savedir",
+            str(tmp_path / "saves"),
+        ],
+        cwd=config.runtime_base,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=60,
+        check=False,
+    )
+    assert result.returncode == 0, result.output
+    assert marker.read_text(encoding="utf-8") == "ok", result.output
+
+
+@pytest.mark.skipif(
+    os.environ.get("RUN_ENGINE_SMOKE") != "1",
+    reason="engine-backed native attribute-group fallback; set RUN_ENGINE_SMOKE=1 to run",
+)
+def test_conflicting_attribute_group_uses_original_in_real_renpy(tmp_path: Path) -> None:
+    from converter.composite.config import load_composite_config
+
+    config = load_composite_config()
+    assert config.runtime_executable is not None
+    game = tmp_path / "game"
+    composites = game / "composites"
+    composites.mkdir(parents=True)
+    conflict_a = DispatchState(
+        "conflict-a",
+        "out/conflict-a.webp",
+        {"outfit": "1"},
+        attributes=("yb1",),
+    )
+    conflict_b = DispatchState(
+        "conflict-b",
+        "out/conflict-b.webp",
+        {"outfit": "1"},
+        attributes=("yb1",),
+    )
+    combo_path = composites / "combo.png"
+    Image.new("RGBA", (2, 2), (20, 40, 60, 255)).save(combo_path)
+    combo = DispatchState(
+        "combo",
+        str(combo_path),
+        {"outfit": "1"},
+        attributes=("yb1", "ye3"),
+    )
+    generated = emit_attribute_dispatch(
+        "you",
+        (conflict_a, conflict_b, combo),
+        game_folder=game,
+        allow_native_conflicts=True,
+    )
+    original = """
+default outfit = 0
+layeredimage you:
+    group body:
+        attribute yb1:
+            Solid("#110000")
+        attribute yb2:
+            Solid("#220000")
+    group eyes:
+        attribute ye3:
+            Solid("#001100")
+        attribute ye4:
+            Solid("#002200")
+"""
+    marker = tmp_path / "native-attribute-group-ok.txt"
+    (game / "native_attribute_test.rpy").write_text(
+        original
+        + generated
+        + f"""
+label start:
+    $ outfit = 1
+    $ renpy.show("you yb1")
+    $ selected = renpy.game.context().images.apply_attributes("master", "you", ("you", "yb1"))
+    $ assert selected == ("you", "yb1")
+    $ native_target = renpy.display.image.ImageReference(selected).find_target()
+    $ assert native_target is not None
+    $ assert getattr(native_target, "_ce_composite_attributes", None) is None
+    $ renpy.show("you ye3")
+    $ selected = renpy.game.context().images.apply_attributes("master", "you", ("you", "ye3"))
+    $ assert selected == ("you", "yb1", "ye3")
+    $ assert renpy.display.image.images[selected].function(0, 0)[0] == {state_image_name(combo)!r}
+    python:
+        try:
+            renpy.show("you yb2")
+        except Exception as exc:
+            assert "Unmapped composite attributes" in str(exc)
+        else:
+            raise Exception("unknown attribute group did not fail")
+        with open({str(marker)!r}, "w", encoding="utf-8") as marker_file:
+            marker_file.write("ok")
+    $ renpy.quit()
+""",
+        encoding="utf-8",
+    )
     env = os.environ.copy()
     env.update(
         {

@@ -20,9 +20,34 @@ def _content_hash(content: str) -> str:
 
 def _matrix_payload(application: GameApplication) -> dict[str, Any]:
     refresh = application.matrix.refresh
-    if is_dataclass(refresh) and not isinstance(refresh, type):
-        return asdict(refresh)
-    return {"value": str(refresh)}
+    payload: dict[str, Any] = (
+        asdict(refresh)
+        if is_dataclass(refresh) and not isinstance(refresh, type)
+        else {"value": str(refresh)}
+    )
+    if application.output_resolution:
+        payload["output_resolution"] = [
+            asdict(item) for item in application.output_resolution
+        ]
+        payload["output_closure"] = {
+            "outputs": len(application.output_resolution),
+            "referenced": sum(
+                item.referenced for item in application.output_resolution
+            ),
+            "coverage_gaps": sum(
+                item.coverage_gap for item in application.output_resolution
+            ),
+            "by_resolution": {
+                resolution: sum(
+                    item.resolution == resolution
+                    for item in application.output_resolution
+                )
+                for resolution in sorted(
+                    {item.resolution for item in application.output_resolution}
+                )
+            },
+        }
+    return payload
 
 
 def record_application_report(
@@ -67,6 +92,9 @@ def record_application_report(
         ],
         "sources": source_rows,
         "generated": generated_rows,
+        "output_resolution": [
+            asdict(item) for item in application.output_resolution
+        ],
     }
     application_id = stable_hash(identity)
     with transaction(conn):

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 SCHEMA_SQL = r"""
 CREATE TABLE IF NOT EXISTS runs (
@@ -129,6 +129,31 @@ CREATE TABLE IF NOT EXISTS definition_usages (
 );
 CREATE INDEX IF NOT EXISTS usages_definition ON definition_usages(definition_id);
 CREATE INDEX IF NOT EXISTS usages_status ON definition_usages(run_id, status);
+
+CREATE TABLE IF NOT EXISTS definition_dispatch_states (
+    definition_id TEXT NOT NULL REFERENCES definitions(definition_id) ON DELETE CASCADE,
+    state_id TEXT NOT NULL REFERENCES states(state_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    PRIMARY KEY (definition_id, state_id),
+    UNIQUE (definition_id, ordinal)
+);
+CREATE INDEX IF NOT EXISTS dispatch_states_state ON definition_dispatch_states(state_id, definition_id);
+
+CREATE TABLE IF NOT EXISTS state_output_aliases (
+    state_id TEXT PRIMARY KEY REFERENCES states(state_id) ON DELETE CASCADE,
+    target_state_id TEXT NOT NULL REFERENCES states(state_id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS output_aliases_target ON state_output_aliases(target_state_id, state_id);
+
+CREATE TABLE IF NOT EXISTS usage_state_evidence (
+    usage_id TEXT NOT NULL REFERENCES definition_usages(usage_id) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK (role IN ('invalid', 'same-site')),
+    state_id TEXT NOT NULL REFERENCES states(state_id) ON DELETE CASCADE,
+    ordinal INTEGER NOT NULL,
+    PRIMARY KEY (usage_id, role, state_id),
+    UNIQUE (usage_id, role, ordinal)
+);
+CREATE INDEX IF NOT EXISTS usage_evidence_state ON usage_state_evidence(state_id, usage_id, role);
 
 CREATE TABLE IF NOT EXISTS state_sites (
     state_id TEXT NOT NULL REFERENCES states(state_id) ON DELETE CASCADE,

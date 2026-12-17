@@ -179,6 +179,33 @@ def test_application_matrix_preserves_selected_state_origin(tmp_path: Path) -> N
     assert "xoffset=-5, yoffset=-2" in emit_image_definition(matrix.records[0])
 
 
+def test_application_matrix_uses_compact_reason_view(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"][0]["attrs"] = []
+    records[1]["states"][0]["symbolic_overrides"] = {"outfit": "1"}
+    records[2]["line"] = 999
+    records[2]["source_file"] = "game/other.rpy"
+    records[2]["label"] = "other"
+    records[2]["name"] = "ha"
+    records[2]["attributes"] = []
+    records[2]["cumulative_attrs"] = []
+    assert ingest_shard(conn, "run", _write_shard(tmp_path / "compact.ndjson", records)).complete
+    manifest = _manifest_for_valid_sample()
+    manifest_state = manifest["composites"][0]["states"][0]["state"]
+    manifest_state["attrs"] = []
+    manifest_state["symbolic_overrides"] = {"outfit": "1"}
+    manifest_path = tmp_path / "compact-composites.json"
+    manifest_path.write_text(__import__("json").dumps(manifest), encoding="utf-8")
+    ingest_composites_manifest(conn, "run", manifest_path)
+
+    matrix = load_application_matrix(conn, "run")
+    assert matrix.records[0].status == "definition-dispatch"
+    assert matrix.records[0].reason["reason"]
+    assert "dispatch_state_ids" not in matrix.records[0].reason
+    assert conn.execute("SELECT COUNT(*) FROM definition_dispatch_states").fetchone()[0] == 1
+
+
 def test_direct_emitter_preserves_placement_transition_and_image_identity(tmp_path: Path) -> None:
     record = _record(
         layer="master",
@@ -311,4 +338,10 @@ def test_v1_database_is_migrated_with_usage_output_links(tmp_path: Path) -> None
     assert "application_source_results" in tables
     assert "application_generated_sources" in tables
     assert "scene_members" in tables
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    tables = {
+        row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    assert "definition_dispatch_states" in tables
+    assert "state_output_aliases" in tables
+    assert "usage_state_evidence" in tables
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6

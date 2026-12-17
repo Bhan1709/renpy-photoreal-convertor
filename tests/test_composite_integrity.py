@@ -88,6 +88,119 @@ def test_gixs1_rejects_only_the_cross_branch_chimera() -> None:
     _assert_state(case_id, "legitimate_second_frame2")
 
 
+def test_gixs1_rejects_reset_chimeras_but_keeps_gibbly_only_and_full_scenes() -> None:
+    definition = {"name": "giXS1", "tag": "giXS1", "kind": "screen"}
+
+    def verdict(line: int, **overrides: object) -> dict[str, Any]:
+        return validate_state(
+            definition,
+            {
+                "produced_by": [
+                    {
+                        "file": "game/eventReplays.rpyc",
+                        "label": "emGibblySex",
+                        "line": line,
+                    }
+                ],
+                "symbolic_overrides": overrides,
+            },
+        )
+
+    attached_reset = verdict(
+        1440,
+        giXS1EmmaBody=0,
+        giXS1PlayerBody=1,
+        giXS1Frame2=0,
+        giXS1Frame3=0,
+    )
+    assert attached_reset["status"] == "invalid-unreachable"
+    attached_frame = verdict(
+        1440,
+        giXS1EmmaBody=0,
+        giXS1PlayerBody=1,
+        giXS1Frame2=0,
+        giXS1Frame3=1,
+    )
+    assert attached_frame["status"] == "invalid-unreachable"
+
+    gibbly_only = verdict(
+        1285,
+        giXS1EmmaBody=0,
+        giXS1PlayerBody=0,
+        giXS1Frame2=0,
+        giXS1Frame3=0,
+    )
+    assert gibbly_only["status"] == "valid"
+    full_threesome = verdict(
+        1496,
+        giXS1EmmaBody=1,
+        giXS1PlayerBody=1,
+        giXS1Frame2=0,
+        giXS1Frame3=1,
+    )
+    assert full_threesome["status"] == "valid"
+    all_zero_reset = verdict(
+        1440,
+        giXS1EmmaBody=0,
+        giXS1PlayerBody=0,
+        giXS1Frame2=0,
+        giXS1Frame3=0,
+    )
+    assert all_zero_reset["status"] == "invalid-incomplete"
+
+
+def test_gixs1_rejects_outfit_and_zoom_crossovers() -> None:
+    definition = {"name": "giXS1", "tag": "giXS1", "kind": "screen"}
+
+    def verdict(**overrides: object) -> dict[str, Any]:
+        return validate_state(
+            definition,
+            {
+                "produced_by": [
+                    {"file": "game/eventReplays.rpyc", "label": "emGibblySex", "line": 1400}
+                ],
+                "symbolic_overrides": overrides,
+            },
+        )
+
+    attached = verdict(
+        giXS1EmmaBody=1,
+        giXS1EmmaOutfit=1,
+        giXS1PlayerBody=1,
+        giXS1PlayerCock=1,
+        giXS1Frame3=2,
+        gibblyZoom=True,
+    )
+    assert attached["status"] == "invalid-unreachable"
+    assert "giXS1EmmaOutfit=1" in attached["reason"]
+    zoom_conflict = verdict(
+        giXS1EmmaBody=1,
+        giXS1EmmaOutfit=0,
+        giXS1PlayerBody=0,
+        giXS1Frame3=1,
+        gibblyZoom=True,
+    )
+    assert zoom_conflict["status"] == "invalid-unreachable"
+    assert "gibblyZoom" in zoom_conflict["reason"]
+
+    second = verdict(
+        giXS1EmmaBody=1,
+        giXS1EmmaOutfit=1,
+        giXS1PlayerBody=0,
+        giXS1Frame3=0,
+        gibblyZoom=False,
+    )
+    assert second["status"] == "valid"
+    third = verdict(
+        giXS1EmmaBody=1,
+        giXS1EmmaOutfit=0,
+        giXS1PlayerBody=1,
+        giXS1Frame3=2,
+        gibblyZoom=False,
+    )
+    assert third["status"] == "valid"
+
+
 def test_ghxs2_fragment_is_reachable_but_incomplete() -> None:
     case_id = "ghXS2-dependent-parts-without-body"
     _assert_state(case_id, "reachable_journal_fragment")
@@ -95,6 +208,39 @@ def test_ghxs2_fragment_is_reachable_but_incomplete() -> None:
     definition, fragment = _state(case_id, "reachable_journal_fragment")
     verdict = validate_state(definition, fragment)
     assert "journal" in verdict["reason"]
+
+
+def test_ghxs2_hand_and_genital_layers_require_body() -> None:
+    definition = {"name": "ghXS2", "tag": "ghXS2", "kind": "screen"}
+
+    def verdict(**overrides: object) -> dict[str, Any]:
+        return validate_state(
+            definition,
+            {
+                "produced_by": [
+                    {"file": "game/script.rpyc", "label": "journalPhotoView", "line": 11974}
+                ],
+                "symbolic_overrides": overrides,
+            },
+        )
+
+    attached = verdict(
+        ghXS1Body=0,
+        ghXS1Head=0,
+        ghXS1Eyes=0,
+        ghXS1Brow=0,
+        ghXS2Hand=1,
+        ghXS2Penis=False,
+        ghXS2Cum=0,
+    )
+    assert attached["status"] == "invalid-incomplete"
+    assert "hand" in attached["reason"]
+    assert verdict(ghXS1Body=0, ghXS1Hand=0, ghXS2Penis=True)["status"] == (
+        "invalid-incomplete"
+    )
+    assert verdict(ghXS1Body=0, ghXS2Cum=1)["status"] == "invalid-incomplete"
+    assert verdict(ghXS1Body=0, ghXS2Hand=0)["status"] == "valid"
+    assert verdict(ghXS1Body=1, ghXS2Hand=1)["status"] == "valid"
 
 
 def test_q1cg3_fragment_is_suppressed_but_resets_and_full_states_remain() -> None:

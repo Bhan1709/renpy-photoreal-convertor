@@ -375,15 +375,14 @@ def _update_state(
     return status in _RENDERED_STATUSES and output_path is not None
 
 
-def _ingest_composites_manifest(
+def _ingest_composites_payload(
     conn: sqlite3.Connection,
     run_id: str,
-    path: Path,
+    payload: dict[str, Any] | list[Any],
     *,
     game_folder: Path | None = None,
 ) -> ManifestIngestStats:
-    """Merge a schema-2 composites.json into an already ingested run."""
-    payload = json.loads(path.read_text(encoding="utf-8"))
+    """Merge an in-memory schema-2 composites payload into an existing run."""
     records = payload.get("composites", payload) if isinstance(payload, dict) else payload
     if not isinstance(records, list):
         raise TypeError("composites manifest must contain a list of records")
@@ -661,6 +660,18 @@ def _ingest_composites_manifest(
     return ManifestIngestStats(**counts)
 
 
+def ingest_composites_payload(
+    conn: sqlite3.Connection,
+    run_id: str,
+    payload: dict[str, Any] | list[Any],
+    *,
+    game_folder: Path | None = None,
+) -> ManifestIngestStats:
+    """Atomically merge an in-memory schema-2 composites payload."""
+    with transaction(conn):
+        return _ingest_composites_payload(conn, run_id, payload, game_folder=game_folder)
+
+
 def ingest_composites_manifest(
     conn: sqlite3.Connection,
     run_id: str,
@@ -669,8 +680,8 @@ def ingest_composites_manifest(
     game_folder: Path | None = None,
 ) -> ManifestIngestStats:
     """Atomically merge a schema-2 composites manifest into an existing run."""
-    with transaction(conn):
-        return _ingest_composites_manifest(conn, run_id, path, game_folder=game_folder)
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    return ingest_composites_payload(conn, run_id, payload, game_folder=game_folder)
 
 
 def validate_run_integrity(conn: sqlite3.Connection, run_id: str) -> int:

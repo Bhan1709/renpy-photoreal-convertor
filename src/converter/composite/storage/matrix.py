@@ -18,10 +18,25 @@ from ..renderer import _is_image_file, resolve_component_path
 from .db import canonical_json, transaction
 from .evidence import (
     execution_witness_aliases,
-    execution_witness_dispatch_overrides,
     is_gui_emptied_state,
+    merge_output_alias_metadata,
 )
 from .manifest import validate_run_integrity
+from .paths import output_path_identity
+from .usage_evidence import (
+    clear_run_evidence,
+    clear_run_output_aliases,
+    compact_reason,
+    compact_reason_json,
+    decode_reason,
+    empty_run_evidence,
+    load_run_evidence,
+    public_reason,
+    stored_output_aliases,
+    write_definition_dispatch_states,
+    write_output_aliases,
+    write_usage_state_evidence,
+)
 
 _ACCEPTED_USAGE_STATUSES = frozenset(
     {
@@ -517,8 +532,8 @@ def _resolve_usage_definition_id(
     return preferred[0] if len(preferred) == 1 else None
 
 
-def output_aliases(conn: sqlite3.Connection, definition_id: str) -> dict[str, tuple[str, str]]:
-    """Map valid output-less states to an exact-visual rendered alias.
+def _compute_output_aliases(conn: sqlite3.Connection, definition_id: str) -> dict[str, tuple[str, str]]:
+    """Compute aliases from execution evidence before normalized persistence.
 
     Aliases are permitted only inside one definition and one visual key. The
     target must itself have passed integrity and have a rendered/cached output.
@@ -550,6 +565,24 @@ def output_aliases(conn: sqlite3.Connection, definition_id: str) -> dict[str, tu
     return aliases
 
 
+def output_aliases(conn: sqlite3.Connection, definition_id: str) -> dict[str, tuple[str, str]]:
+    """Read normalized aliases, falling back to legacy computation if needed."""
+    stored = stored_output_aliases(conn, definition_id)
+    return stored or _compute_output_aliases(conn, definition_id)
+
+
+def _refresh_output_aliases(conn: sqlite3.Connection, run_id: str, definitions: dict[str, dict[str, Any]]) -> None:
+    """Persist one alias map per definition before states are loaded."""
+    with transaction(conn):
+        clear_run_output_aliases(conn, run_id)
+        for definition_id in definitions:
+            write_output_aliases(
+                conn,
+                definition_id,
+                _compute_output_aliases(conn, definition_id),
+            )
+
+
 def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[str, Any]]]:
     by_definition: dict[str, list[dict[str, Any]]] = {}
     rows = conn.execute(
@@ -560,7 +593,6 @@ def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[s
         (run_id,),
     ).fetchall()
     aliases_by_definition: dict[str, dict[str, tuple[str, str]]] = {}
-    witness_overrides_by_definition: dict[str, dict[str, dict[str, Any]]] = {}
     for row in rows:
         definition_id = str(row["definition_id"])
         state_id = str(row["state_id"])
@@ -576,25 +608,18 @@ def _load_states(conn: sqlite3.Connection, run_id: str) -> dict[str, list[dict[s
         if alias is not None:
             row_data["output_path"], target_id = alias
             row_data["status"] = "rendered"
-            metadata["output_alias_state_id"] = target_id
             target = conn.execute(
                 "SELECT metadata_json FROM states WHERE state_id = ?", (target_id,)
             ).fetchone()
+            target_metadata: dict[str, Any] = {}
             if target is not None:
                 try:
                     target_metadata = json.loads(target["metadata_json"] or "{}")
                 except json.JSONDecodeError:
                     target_metadata = {}
-                if target_metadata.get("render_origin"):
-                    metadata["render_origin"] = target_metadata["render_origin"]
-            if definition_id not in witness_overrides_by_definition:
-                witness_overrides_by_definition[definition_id] = (
-                    execution_witness_dispatch_overrides(conn, definition_id)
-                )
-            witness_overrides = witness_overrides_by_definition[definition_id]
-            if not metadata.get("symbolic_overrides") and state_id in witness_overrides:
-                metadata["symbolic_overrides"] = witness_overrides[state_id]
-                metadata["dispatch_override_alias_state_id"] = target_id
+            metadata = merge_output_alias_metadata(
+                metadata, target_metadata, target_id=target_id
+            )
         by_definition.setdefault(definition_id, []).append(
             {
                 "row": row_data,
@@ -707,7 +732,10 @@ def _dispatch_ineligibility(
     if all(not overrides for _, _, _, overrides in prepared):
         seen_attributes: dict[tuple[str, ...], tuple[str, str]] = {}
         for _, row, attributes, _ in prepared:
-            outcome = (str(row["visual_key"]), str(row["output_path"]))
+            outcome = (
+                str(row["visual_key"]),
+                output_path_identity(str(row["output_path"])),
+            )
             if attributes in seen_attributes:
                 previous_visual, previous_output = seen_attributes[attributes]
                 if previous_visual != outcome[0] and previous_output != outcome[1]:
@@ -738,7 +766,9 @@ def _dispatch_ineligibility(
         visual_key = str(row["visual_key"])
         if key in seen:
             previous_visual, previous_state = seen[key]
-            if previous_state["row"]["output_path"] == row["output_path"]:
+            if output_path_identity(
+                str(previous_state["row"]["output_path"])
+            ) == output_path_identity(str(row["output_path"])):
                 continue
             if previous_visual != visual_key:
                 previous_sites = _state_site_keys(previous_state)
@@ -774,6 +804,7 @@ def refresh_substitution_matrix(
         definition_ids_by_name.setdefault(
             str(loaded_definition["row"]["name"]), []
         ).append(loaded_definition_id)
+    _refresh_output_aliases(conn, run_id, definitions)
     states = _load_states(conn, run_id)
     for loaded_definition_id, loaded_definition in definitions.items():
         loaded_definition["states"] = states.get(loaded_definition_id, [])
@@ -806,6 +837,7 @@ def refresh_substitution_matrix(
     component_cache: dict[str, tuple[str, str, str | None, str | None] | None] = {}
     guard_cache: dict[str, tuple[str, str, str | None, str | None] | None] = {}
     dispatch_cache: dict[tuple[str, bool, str | None], str | None] = {}
+    dispatch_written: set[str] = set()
 
     def dispatch_reason(
         definition_id: str,
@@ -824,6 +856,7 @@ def refresh_substitution_matrix(
         return dispatch_cache[key]
 
     with transaction(conn):
+        clear_run_evidence(conn, run_id)
         for usage in usages:
             definition_id = resolved_usage_definitions[str(usage["usage_id"])]
             site_group_key = (
@@ -1080,11 +1113,35 @@ def refresh_substitution_matrix(
                         status = "definition-dispatch"
                         reason = "use the screen's complete state dispatch behind its interactions"
             elif same_site_rendered and not shared_site_has_variants:
-                chosen = same_site_rendered[0]
-                output_path = chosen["row"]["output_path"]
-                state_id = chosen["row"]["state_id"]
-                status = "game-missing" if chosen["row"]["integrity"] == "game-missing" else "covered"
-                strategy = "site-image"
+                complete_dispatch = (
+                    len(dispatch_state_rows) > 1
+                    and dispatch_reason(
+                        str(definition_id or usage["usage_id"]),
+                        dispatch_state_rows,
+                        usage,
+                    )
+                    is None
+                )
+                if complete_dispatch:
+                    chosen = dispatch_state_rows[0]
+                    output_path = chosen["row"]["output_path"]
+                    state_id = chosen["row"]["state_id"]
+                    status = "definition-dispatch"
+                    strategy = "definition-dispatch"
+                    reason = (
+                        "complete exact dispatch preferred over a same-site "
+                        "subset of the definition's outputs"
+                    )
+                else:
+                    chosen = same_site_rendered[0]
+                    output_path = chosen["row"]["output_path"]
+                    state_id = chosen["row"]["state_id"]
+                    status = (
+                        "game-missing"
+                        if chosen["row"]["integrity"] == "game-missing"
+                        else "covered"
+                    )
+                    strategy = "site-image"
             elif rendered:
                 # Never borrow one sibling output. A definition dispatch is
                 # eligible only when every discovered state has a valid output
@@ -1158,26 +1215,16 @@ def refresh_substitution_matrix(
                 covered += 1
             elif status not in ("gui-filtered", "non-visual-noop"):
                 blocked += 1
+            invalid_state_ids = [str(state["row"]["state_id"]) for state in invalid_matches]
+            same_site_state_ids = [str(state["row"]["state_id"]) for state in same_site_rendered]
             evidence = {
                 "reason": reason,
-                "invalid_state_ids": [state["row"]["state_id"] for state in invalid_matches],
                 "integrity_verdicts": sorted(
                     {
                         str(state["row"]["integrity"])
                         for state in invalid_matches
                     }
                 ),
-                "same_site_state_ids": [state["row"]["state_id"] for state in same_site_rendered],
-                "dispatch_state_ids": (
-                    [state["row"]["state_id"] for state in rendered]
-                    if status == "definition-dispatch"
-                    else []
-                ),
-                "output_aliases": {
-                    str(state["row"]["state_id"]): str(state["metadata"]["output_alias_state_id"])
-                    for state in state_rows
-                    if state["metadata"].get("output_alias_state_id")
-                },
             }
             selected_state = next(
                 (
@@ -1189,6 +1236,23 @@ def refresh_substitution_matrix(
             )
             if selected_state and selected_state["metadata"].get("render_origin"):
                 evidence["render_origin"] = selected_state["metadata"]["render_origin"]
+            if (
+                status == "definition-dispatch"
+                and definition_id
+                and definition_id not in dispatch_written
+            ):
+                write_definition_dispatch_states(
+                    conn,
+                    definition_id,
+                    [str(state["row"]["state_id"]) for state in rendered],
+                )
+                dispatch_written.add(definition_id)
+            write_usage_state_evidence(
+                conn,
+                str(usage["usage_id"]),
+                invalid_state_ids=invalid_state_ids,
+                same_site_state_ids=same_site_state_ids,
+            )
             conn.execute(
                 """
                 UPDATE definition_usages
@@ -1201,7 +1265,7 @@ def refresh_substitution_matrix(
                     output_path,
                     status,
                     strategy,
-                    canonical_json(evidence),
+                    compact_reason_json(evidence),
                     usage["usage_id"],
                 ),
             )
@@ -1234,8 +1298,17 @@ def refresh_substitution_matrix(
     )
 
 
-def substitution_matrix(conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
-    """Return the public usage matrix with source and output evidence."""
+def substitution_matrix(
+    conn: sqlite3.Connection,
+    run_id: str,
+    *,
+    include_evidence: bool = True,
+) -> list[dict[str, Any]]:
+    """Return the public usage matrix with source and output evidence.
+
+    Application loading can skip large debug evidence expansion. The default
+    preserves the established public shape, including legacy v5 fallback data.
+    """
     rows = conn.execute(
         """
         SELECT u.*, s.source_file, s.source_line, s.label, s.statement
@@ -1245,29 +1318,44 @@ def substitution_matrix(conn: sqlite3.Connection, run_id: str) -> list[dict[str,
         """,
         (run_id,),
     ).fetchall()
-    return [
-        {
-            "usage_id": row["usage_id"],
-            "definition_id": row["definition_id"],
-            "state_id": row["state_id"],
-            "source_file": row["source_file"],
-            "source_line": row["source_line"],
-            "label": row["label"],
-            "statement": row["statement"],
-            "raw_name": row["raw_name"],
-            "layer": row["layer"],
-            "zorder": row["zorder"],
-            "behind": json.loads(row["behind_json"] or "[]"),
-            "at_list": json.loads(row["at_list_json"] or "[]"),
-            "dynamic_expression": row["dynamic_expression"],
-            "transition_expr": row["transition_expr"],
-            "attributes": json.loads(row["attributes_json"] or "[]"),
-            "cumulative_attrs": json.loads(row["cumulative_attrs_json"] or "[]"),
-            "status": row["status"],
-            "strategy": row["strategy"],
-            "output_path": row["output_path"],
-            "reason": json.loads(row["reason_json"] or "{}"),
-            "apply_ready": row["status"] in _ACCEPTED_USAGE_STATUSES,
-        }
-        for row in rows
-    ]
+    evidence = load_run_evidence(conn, run_id) if include_evidence else empty_run_evidence()
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        raw_reason = decode_reason(row["reason_json"])
+        reason = (
+            public_reason(
+                raw_reason,
+                usage_id=str(row["usage_id"]),
+                definition_id=row["definition_id"],
+                status=str(row["status"]),
+                evidence=evidence,
+            )
+            if include_evidence
+            else compact_reason(raw_reason)
+        )
+        result.append(
+            {
+                "usage_id": row["usage_id"],
+                "definition_id": row["definition_id"],
+                "state_id": row["state_id"],
+                "source_file": row["source_file"],
+                "source_line": row["source_line"],
+                "label": row["label"],
+                "statement": row["statement"],
+                "raw_name": row["raw_name"],
+                "layer": row["layer"],
+                "zorder": row["zorder"],
+                "behind": json.loads(row["behind_json"] or "[]"),
+                "at_list": json.loads(row["at_list_json"] or "[]"),
+                "dynamic_expression": row["dynamic_expression"],
+                "transition_expr": row["transition_expr"],
+                "attributes": json.loads(row["attributes_json"] or "[]"),
+                "cumulative_attrs": json.loads(row["cumulative_attrs_json"] or "[]"),
+                "status": row["status"],
+                "strategy": row["strategy"],
+                "output_path": row["output_path"],
+                "reason": reason,
+                "apply_ready": row["status"] in _ACCEPTED_USAGE_STATUSES,
+            }
+        )
+    return result

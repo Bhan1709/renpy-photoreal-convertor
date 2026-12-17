@@ -114,6 +114,21 @@ def main(
         "hook's internal budgets (walk + state resolution + screens), which are derived "
         "from this value. Defaults to runtime_export.DEFAULT_TIMEOUT_S.",
     ),
+    introspection_shard: Path | None = typer.Option(  # noqa: B008
+        None,
+        "--introspection-shard",
+        help=(
+            "Reuse a trusted introspection NDJSON shard instead of launching "
+            "the Ren'Py walk. The shard is content-staged before --clean; its "
+            "coverage limits remain explicit. Use only when the game and "
+            "exploration model match."
+        ),
+    ),
+    export_json: bool = typer.Option(
+        False,
+        "--export-json/--no-export-json",
+        help="Write legacy JSON manifests/reports for inspection (default off; SQLite is authoritative).",
+    ),
     allow_static_fallback: bool = typer.Option(
         False,
         "--allow-static-fallback/--no-allow-static-fallback",
@@ -130,6 +145,9 @@ def main(
             raise typer.Exit(code=2)
         gen = CompositeGenerator.from_config(config)
         target_stores = _parse_target_assignments(target_assignments)
+        if introspection_shard is not None and mode != "both":
+            error("--introspection-shard requires --mode both")
+            raise typer.Exit(code=2)
         if mode == "introspect":
             _run_introspection(
                 gen, enumerate_unobserved=enumerate_unobserved, timeout=introspect_timeout
@@ -158,6 +176,8 @@ def main(
             bench=bench,
             allow_static_fallback=allow_static_fallback,
             gui_filter=gui_filter,
+            introspection_shard=introspection_shard,
+            export_json=export_json,
         )
         if summary.get("engine") == "runtime-bench":
             _print_bench(summary)

@@ -1,58 +1,66 @@
 # Coding Conventions
 
-## Core Sections (Required)
-
-### 1) Naming Rules
+## 1) Naming Rules
 
 | Item | Rule | Example | Evidence |
 |------|------|---------|----------|
-| Files | snake_case, lowercase, `.py` | `decompile_files.py`, `staging.py`, `discovery.py`, `nvidia_proxy.py` | `src/converter/decompile/`, `src/agent/` |
-| Directories | lowercase, module/layer-based | `decompile/`, `utility/` | `src/converter/` tree |
-| Functions/methods | snake_case | `find_game_folder`, `copy_game_files`, `extract_rpa_file`, `decompile_rpyc_files`, `scan_source_files`, `write_config`, `restore_decompile` | `src/converter/decompile/` |
-| Types/dataclasses | PascalCase; frozen/immutable for result DTOs | `DecompileRun`, `ArchiveExtraction`, `RateLimiter`, `Profile` | `src/converter/decompile/flow.py`, `extract.py`; `src/agent/config.py` |
-| Constants/env vars | UPPER_SNAKE_CASE for module constants | `CONFIG_PATH`, `GAME_FOLDER`, `RENPY_GAMES`, `PROXY_HOST`, `PROXY_PORT`, `MIN_INTERVAL_SECONDS`, `NVIDIA_API_KEY` | `src/converter/decompile/constants.py`; `src/agent/` |
-| Modelfiles | lowercase names under `src/agent/Modelfiles/` | `qwen3vl128`, `qwen3vl16`, `qwen3vl32`, `qwen3vl64` | `src/agent/Modelfiles/` |
+| Files | `snake_case.py` | `runtime_export.py`, `output_aliases` | `src/converter/composite/` |
+| Functions/methods | `snake_case`; one leading underscore for private helpers | `_load_states`, `_condition`, `_render_origin` | `src/converter/composite/apply/dispatch.py` |
+| Types/dataclasses | `PascalCase` | `DispatchState`, `OutputResolution`, `RunInfo` | `src/converter/composite/apply/`, `src/converter/composite/storage/db.py` |
+| Constants/env vars | `UPPER_SNAKE_CASE` | `SCHEMA_VERSION`, `RENDER_CACHE_VERSION`, `RENPY_EXPORT_*` | `src/converter/composite/storage/schema.py`, `src/converter/composite/generator.py` |
+| JSON fields | `snake_case`; semantic names over display names | `symbolic_overrides`, `produced_by`, `output_resolution` | `src/converter/composite/storage/schema.py` |
 
-### 2) Formatting and Linting
+## 2) Formatting and Linting
 
-- Formatter and linter: ruff (configured via `pyproject.toml` dev dependencies); type checker: mypy.
-- Required pre-PR checks: `uv run ruff` and `uv run mypy src/`, both with zero errors/issues (`CONTRIBUTING.md` §7).
-- Test command: `mise run test` (or `uv run pytest`).
+- Formatter: no dedicated formatter configuration (such as Black) was found; do not reformat unrelated code.
+- Linter: Ruff via `uv run ruff check`. No `[tool.ruff]` rule override was found, so Ruff's configured/default rule set applies.
+- Type checker: `uv run mypy src/`; `src/renpy_game/` is excluded.
+- Project policy requires zero Ruff errors and zero mypy issues before commit/PR.
+- Prefer `pathlib.Path` over string path manipulation except at output/emission boundaries.
+- Match existing line endings; do not normalize unrelated source bytes.
 
-### 3) Import and Module Conventions
+## 3) Import and Module Conventions
 
-- Relative imports within a package (`from .config import write_config`); absolute package imports from the repo root for cross-package use (`from converter.utility.immutability import freeze_mapping`).
-- `__all__` is used by package and module APIs; `converter` and `converter.utility` export public APIs.
-- Boundary data policy: config, result, and report values use typed DTOs with immutable nested collections where the payload is shared. Plain JSON dictionaries are transient parser/serializer representations only.
-- Mutable-state policy: converter runtime state is instance-scoped or context-local. Module-level data containers are immutable tuples, frozensets, or mapping proxies; unknown module-level factories and mutable module-level constants are rejected by regression scans.
-- Publication policy: the generated `src/converter/config.json` is replaced atomically. It carries exactly the documented keys; user-controlled values (`runtime_version`, `launcher_name`, `output_dir`, `report_dir`) are preserved from the previous config.
+- Standard library imports first, third-party next, package-relative imports last.
+- Within the composite package use explicit relative imports such as `from ..storage.db import stable_hash` and `from .dispatch import DispatchState`.
+- Top-level packages are `agent`, `cli`, and `converter`; run from the repository root.
+- Public helper functions used across modules should have clear contracts and docstrings; avoid circular dependencies between apply and storage where practical.
 
-### 4) Error and Logging Conventions
+## 4) Error and Logging Conventions
 
-- Error strategy by layer:
-  - Agent: `ConfigError` for missing/invalid profiles or project config; CLI logs errors and returns non-zero exit codes.
-  - Decompile: failures are reported through the CLI layer with a non-zero exit code and a human-readable message; `restore_decompile` returns a `dict[str, str]` status per affected path.
-  - Utility: `UnsafePathError` in `src/converter/utility/safe_paths.py` for untrusted archive paths that escape their approved root.
-- Logging style: `logging.getLogger(__name__)` module loggers; CLI uses `logging.basicConfig(level=logging.INFO, format="%(message)s")`; httpx logger suppressed to WARNING.
-- Sensitive data: `NVIDIA_API_KEY` is never written to `opencode.json` (proxy uses `apiKey: "local-proxy"`); real keys stay in the environment.
+- Do not silently substitute a default image, body, or store value. Unknown dispatch combinations must raise an explicit error or retain native behavior with a recorded reason.
+- Runtime capture errors remain NDJSON `error` records; they are not converted into successful complete coverage.
+- Host-side helpers raise `ValueError`/`TypeError` for malformed metadata, unsafe paths, or incompatible dispatch states.
+- Application is dry-run first: blockers prevent all writes. Source hashes are verified before application.
+- CLI messages should include the relevant composite/state/site and reason. Structured report fields should preserve evidence rather than only a boolean failure.
+- Secrets are never logged or committed. `NVIDIA_API_KEY` and `GH_TOKEN` are environment/local-only values.
 
-### 5) Testing Conventions
+## 5) Data and Evidence Conventions
 
-- Test files live under `tests/` with feature-based `test_<area>.py` naming.
-- Tests use pytest assertions with `tmp_path`, `monkeypatch`, and Typer's `CliRunner`.
-- Tests must remain isolated from real game assets under `src/renpy_game/`.
-- Coverage thresholds are not configured; pytest, Ruff, and mypy are CI gates.
+- `canonical_json` and `stable_hash` produce deterministic content identities.
+- NDJSON is the raw worker journal; SQLite is derived state, not the only recovery source.
+- Preserve raw evidence in `raw_json`/`metadata_json` even when normalized fields are added.
+- Occurrence-level interaction ownership is preferred over filename matching.
+- Native retention is an explicit strategy, not an error to hide.
 
-### 6) Evidence
+## 6) Testing Conventions
 
-- `src/converter/decompile/README.md`
-- `src/converter/decompile/config.py`, `flow.py`, `constants.py`
-- `src/converter/utility/immutability.py`, `safe_paths.py`
-- `src/agent/nvidia_proxy.py`, `src/agent/constants.py`, `src/agent/cli.py`
-- `CONTRIBUTING.md` §7; `tests/`; `docs/codebase/TESTING.md`
-- `.gitignore`
+- Tests live under `tests/` and are named `test_*.py`.
+- Host tests use temporary directories and small synthetic NDJSON/SQLite fixtures; they do not require the real game.
+- Engine-backed tests are opt-in with `RUN_ENGINE_SMOKE=1` and use disposable Ren'Py projects.
+- Regression cases must include positive controls, not only invalid examples: valid siblings, valid resets, valid photo toggles, and native fallback behavior.
+- Never assert an invalid/incomplete state is rendered or restored from cache.
+- No coverage threshold was found in `pyproject.toml`; current gate is passing tests, Ruff, and mypy rather than a numeric coverage percentage. [ASK USER: should a coverage threshold be added?]
 
-## Extended Sections (Optional)
+## 7) Evidence
 
-Add only for large or inconsistent codebases:
-- Language-specific strictness options: `[TODO]` — no `pyproject.toml` `[tool.ruff]` section was found at root; ruff/mypy rely on defaults/inline config (`[tool.mypy]` excludes `src/renpy_game/`).
+- `pyproject.toml`
+- `mise.toml`
+- `src/converter/composite/storage/db.py`
+- `src/converter/composite/apply/dispatch.py`
+- `src/converter/composite/apply/game.py`
+- `src/converter/composite/apply/report.py`
+- `src/converter/composite/fingerprint.py`
+- `src/converter/composite/integrity.py`
+- `tests/test_composite_integrity.py`
+- `tests/test_composite_storage.py`

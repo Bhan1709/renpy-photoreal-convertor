@@ -131,6 +131,30 @@ def test_definition_states_dedupe_identical_outputs_across_visual_ids(tmp_path: 
     assert [state.state_id for state in states] == ["s1"]
 
 
+def test_definition_dispatch_canonicalizes_output_path_aliases(tmp_path: Path) -> None:
+    conn = _database(tmp_path)
+    _insert_state(conn, "s1", "0", visual_key="raw")
+    _insert_state(conn, "s2", "0", visual_key="legacy-visual")
+    conn.execute(
+        "UPDATE states SET output_path = ? WHERE state_id = 's2'",
+        ("out\\ha0.webp",),
+    )
+
+    states = load_definition_states(conn, "def1")
+    assert len(states) == 1
+    text = emit_definition_dispatch("ha", states)
+    assert text.count("str(getattr(renpy.store, 'giXS1EmmaOutfit')) == '0'") == 1
+
+    other_origin = DispatchState(
+        "other",
+        "out/ha0.webp",
+        {"giXS1EmmaOutfit": "0"},
+        origin_x=1,
+    )
+    with pytest.raises(ValueError, match="duplicate dispatch condition"):
+        emit_definition_dispatch("ha", (states[0], other_origin))
+
+
 def test_definition_states_use_exact_visual_output_aliases(tmp_path: Path) -> None:
     conn = _database(tmp_path)
     _insert_state(conn, "s1", "0")
@@ -158,6 +182,117 @@ def test_definition_dispatch_restores_negative_origin_and_alias_geometry(
     ]
     text = emit_definition_dispatch("ha", states)
     assert text.count('Transform("composites/ha0.webp", xoffset=-3, yoffset=-2)') == 2
+
+
+def test_q1monster_alias_uses_one_atomic_target(tmp_path: Path) -> None:
+    from converter.composite.storage.evidence import execution_witness_aliases
+    from converter.composite.storage.matrix import (
+        _dispatch_ineligibility,
+        _load_states,
+        output_aliases,
+    )
+
+    conn = _database(tmp_path)
+    _insert_state(
+        conn,
+        "a-alias",
+        "raw",
+        status="pending",
+        integrity="unresolved",
+        visual_key="monster",
+    )
+    conn.execute(
+        "UPDATE states SET coverage = 'unresolved', metadata_json = ? "
+        "WHERE state_id = 'a-alias'",
+        (
+            json.dumps(
+                {
+                    "state_tag": "unresolved",
+                    "assumed_dims": ["q1Monster", "q1Player"],
+                    "symbolic_overrides": {},
+                    "produced_by": [
+                        {"file": "game/q1.rpyc", "line": 100, "label": "q1"}
+                    ],
+                }
+            ),
+        ),
+    )
+    _insert_state(
+        conn,
+        "b-monster",
+        "0",
+        visual_key="monster",
+        render_origin=(-4, 6),
+    )
+    monster_provenance = [
+        {"file": "game/q1.rpyc", "line": 105, "label": "q1"}
+    ]
+    conn.execute(
+        "UPDATE states SET metadata_json = ? WHERE state_id = 'b-monster'",
+        (
+            json.dumps(
+                {
+                    "state_tag": "monster",
+                    "symbolic_overrides": {"q1Monster": "1", "q1Player": "0"},
+                    "render_origin": {"x": -4, "y": 6},
+                    "produced_by": monster_provenance,
+                }
+            ),
+        ),
+    )
+    _insert_state(conn, "c-player", "1", visual_key="player")
+    conn.execute(
+        "UPDATE states SET metadata_json = ? WHERE state_id = 'c-player'",
+        (
+            json.dumps(
+                {
+                    "state_tag": "player",
+                    "symbolic_overrides": {"q1Monster": "1", "q1Player": "1"},
+                    "produced_by": [
+                        {"file": "game/q1.rpyc", "line": 100, "label": "q1"}
+                    ],
+                }
+            ),
+        ),
+    )
+
+    # The execution-only witness is the player branch, but the preferred
+    # exact-visual output is the monster branch. Mixing them creates a false
+    # duplicate q1Player=1 condition with different output paths.
+    assert execution_witness_aliases(conn, "def1")["a-alias"] == (
+        "out/ha1.webp",
+        "c-player",
+    )
+    assert output_aliases(conn, "def1")["a-alias"] == (
+        "out/ha0.webp",
+        "b-monster",
+    )
+
+    matrix_states = _load_states(conn, "run")["def1"]
+    matrix_alias = next(
+        state for state in matrix_states if state["row"]["state_id"] == "a-alias"
+    )
+    assert matrix_alias["row"]["output_path"] == "out/ha0.webp"
+    assert matrix_alias["metadata"]["output_alias_state_id"] == "b-monster"
+    assert matrix_alias["metadata"]["dispatch_override_alias_state_id"] == "b-monster"
+    assert matrix_alias["metadata"]["symbolic_overrides"] == {
+        "q1Monster": "1",
+        "q1Player": "0",
+    }
+    assert matrix_alias["metadata"]["render_origin"] == {"x": -4, "y": 6}
+    assert matrix_alias["metadata"]["produced_by"] == monster_provenance
+    assert _dispatch_ineligibility(matrix_states) is None
+
+    states = load_definition_states(conn, "def1")
+    assert len(states) == 2
+    aliased = states[0]
+    assert aliased.state_id == "a-alias"
+    assert aliased.output_state_id == "b-monster"
+    assert aliased.output_path == "out/ha0.webp"
+    assert aliased.overrides == {"q1Monster": "1", "q1Player": "0"}
+    assert (aliased.origin_x, aliased.origin_y) == (-4, 6)
+    assert {state.overrides["q1Player"] for state in states} == {"0", "1"}
+    emit_definition_dispatch("ha", states)
 
 
 def test_definition_states_ignore_explicitly_unreachable_states(tmp_path: Path) -> None:

@@ -113,6 +113,9 @@ def test_unsafe_screen_extraction_is_retained_natively(tmp_path: Path) -> None:
     assert result.sources == ()
     assert source.read_text(encoding="utf-8") == original
     assert any("scene-group" in item for item in result.unchanged)
+    assert len(result.output_resolution) == 1
+    assert result.output_resolution[0].resolution == "native-layout"
+    assert result.output_resolution[0].coverage_gap is False
     report = conn.execute(
         "SELECT blockers_json FROM application_reports WHERE application_id = ?",
         (result.report_id,),
@@ -153,6 +156,10 @@ def test_conflicting_global_attribute_dispatch_is_retained_natively(tmp_path: Pa
     assert result.generated == ()
     assert any("scene-group" in item for item in result.unchanged)
     assert not any("duplicate" in blocker for blocker in result.blockers)
+    assert {item.resolution for item in result.output_resolution} == {
+        "native-conflict"
+    }
+    assert not any(item.coverage_gap for item in result.output_resolution)
 
 
 def test_multi_file_direct_application_is_atomic_and_idempotent(tmp_path: Path) -> None:
@@ -178,6 +185,15 @@ def test_multi_file_direct_application_is_atomic_and_idempotent(tmp_path: Path) 
         (planned.report_id,),
     ).fetchone()
     assert "show ce_" in source_report[0]
+    assert [item.resolution for item in planned.output_resolution] == ["emitted"]
+    matrix_report = json.loads(
+        conn.execute(
+            "SELECT matrix_json FROM application_reports WHERE application_id = ?",
+            (planned.report_id,),
+        ).fetchone()[0]
+    )
+    assert matrix_report["output_closure"]["coverage_gaps"] == 0
+    assert matrix_report["output_closure"]["referenced"] == 1
 
     applied = apply_to_game(conn, "run", game, write=True)
     assert applied.apply_ready, applied.blockers
@@ -191,6 +207,19 @@ def test_multi_file_direct_application_is_atomic_and_idempotent(tmp_path: Path) 
         item.result.source_hash_before == item.result.source_hash_after
         for item in repeated.sources
     )
+
+
+def test_output_ledger_marks_unexplained_unreferenced_output_as_gap(tmp_path: Path) -> None:
+    from converter.composite.apply.closure import build_output_resolution
+
+    conn, game, _source = _fixture(tmp_path)
+    planned = apply_to_game(conn, "run", game)
+    resolution = build_output_resolution(
+        conn, "run", game, planned.matrix.records, []
+    )
+    assert len(resolution) == 1
+    assert resolution[0].resolution == "application-gap"
+    assert resolution[0].coverage_gap is True
 
 
 def test_multi_file_definition_dispatch_uses_generated_source(tmp_path: Path) -> None:

@@ -15,11 +15,9 @@ from pathlib import Path
 from typing import Any
 
 from ..storage.db import open_frontiers, stable_hash
-from ..storage.evidence import (
-    execution_witness_dispatch_overrides,
-    is_gui_emptied_state,
-)
+from ..storage.evidence import is_gui_emptied_state, merge_output_alias_metadata
 from ..storage.matrix import output_aliases
+from ..storage.paths import output_path_identity
 
 
 @dataclass(frozen=True)
@@ -41,7 +39,7 @@ class DispatchState:
 
 def state_image_name(state: DispatchState) -> str:
     return "ce_state_" + stable_hash(
-        {"state": state.state_id, "output": state.output_path}
+        {"state": state.state_id, "output": output_path_identity(state.output_path)}
     )[:16]
 
 
@@ -99,7 +97,6 @@ def load_definition_states(
         (definition_id,),
     ).fetchall()
     aliases = output_aliases(conn, definition_id)
-    witness_overrides = execution_witness_dispatch_overrides(conn, definition_id)
     states: list[DispatchState] = []
     for row in rows:
         state_id = str(row["state_id"])
@@ -124,12 +121,14 @@ def load_definition_states(
                 "SELECT metadata_json FROM states WHERE state_id = ?",
                 (output_state_id,),
             ).fetchone()
+            target_metadata: dict[str, Any] = {}
             if target is not None:
                 target_metadata = _json_object(
                     target["metadata_json"], state_id=output_state_id
                 )
-                if target_metadata.get("render_origin"):
-                    metadata["render_origin"] = target_metadata["render_origin"]
+            metadata = merge_output_alias_metadata(
+                metadata, target_metadata, target_id=output_state_id
+            )
         if row["coverage"] == "unresolved" and not output_path:
             continue
         interaction_empty = bool(
@@ -146,8 +145,6 @@ def load_definition_states(
             and not interaction_empty
         ):
             continue
-        if not metadata.get("symbolic_overrides") and state_id in witness_overrides:
-            metadata["symbolic_overrides"] = witness_overrides[state_id]
         if not interaction_empty and (
             status not in ("rendered", "cached")
             or row["integrity"] not in ("valid", "game-missing", "unresolved")
@@ -187,7 +184,7 @@ def load_definition_states(
         identity = (
             state.attributes,
             tuple(sorted((str(key), str(value)) for key, value in state.overrides.items())),
-            state.output_path,
+            output_path_identity(state.output_path),
             state.origin_x,
             state.origin_y,
         )
@@ -271,12 +268,15 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
         identity = tuple(sorted((str(key), str(value)) for key, value in state.overrides.items()))
         outcome = (
             state.visual_key,
-            state.output_path,
+            output_path_identity(state.output_path),
             state.origin_x,
             state.origin_y,
         )
         if identity in seen:
-            if seen[identity] != outcome:
+            previous = seen[identity]
+            same_visual = previous[0] is not None and previous[0] == outcome[0]
+            same_output = previous[1] == outcome[1]
+            if previous[2:] != outcome[2:] or not (same_visual or same_output):
                 raise ValueError(f"duplicate dispatch condition for state {state.state_id}")
             continue
         seen[identity] = outcome
@@ -297,6 +297,16 @@ def emit_definition_dispatch(
     if any(state.empty for state in states):
         raise ValueError("interaction-only empty states require a screen wrapper")
     _validate(image_name, states)
+    # Validation has proved every repeated condition visually equivalent.
+    # Emit it once even when legacy rows spell the same path differently or
+    # use different visual-key versions for the same canonical output.
+    unique: dict[tuple[tuple[str, str], ...], DispatchState] = {}
+    for state in states:
+        identity = tuple(
+            sorted((str(key), str(value)) for key, value in state.overrides.items())
+        )
+        unique.setdefault(identity, state)
+    states = tuple(unique.values())
     function_name = "ce_dispatch_" + stable_hash({"image": image_name})[:16]
     lines: list[str] = []
     for state in states:

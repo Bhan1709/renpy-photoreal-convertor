@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 
 from ..storage.db import stable_hash
 from .attributes import emit_attribute_dispatch
+from .closure import OutputResolution, build_output_resolution
 from .dispatch import (
     DispatchState,
     _relpath,
@@ -72,6 +73,7 @@ class GameApplication:
     unchanged: tuple[str, ...]
     apply_ready: bool
     written: bool
+    output_resolution: tuple[OutputResolution, ...] = ()
     report_id: str | None = None
 
 
@@ -346,7 +348,12 @@ def apply_to_game(
             if any(state.attributes for state in definition_states) or all(
                 not state.overrides for state in definition_states
             ):
-                content = emit_attribute_dispatch(name, definition_states, game_folder=game_folder)
+                content = emit_attribute_dispatch(
+                    name,
+                    definition_states,
+                    game_folder=game_folder,
+                    allow_native_conflicts=True,
+                )
             else:
                 content = emit_definition_dispatch(name, definition_states, game_folder=game_folder)
         except (TypeError, ValueError) as exc:
@@ -354,6 +361,19 @@ def apply_to_game(
                 blockers.append(f"{definition_id}: {exc}")
                 continue
             matrix = _retain_native_definition(matrix, definition_id, (str(exc),))
+            for record in matrix.records:
+                if (
+                    record.definition_id == definition_id
+                    and record.status == "native-retained"
+                ):
+                    unchanged.append(f"{record.usage_id}: scene-group")
+            continue
+        if not content:
+            matrix = _retain_native_definition(
+                matrix,
+                definition_id,
+                ("all attribute groups have conflicting execution evidence",),
+            )
             for record in matrix.records:
                 if (
                     record.definition_id == definition_id
@@ -433,6 +453,15 @@ def apply_to_game(
         for item in generated:
             _atomic_text_write(item.path, item.content)
 
+    final_texts = [source.result.source for source in sources]
+    final_texts.extend(item.content for item in generated)
+    output_resolution = build_output_resolution(
+        conn,
+        run_id,
+        game_folder,
+        matrix.records,
+        final_texts,
+    )
     application = GameApplication(
         run_id=run_id,
         game_folder=game_folder,
@@ -443,6 +472,7 @@ def apply_to_game(
         unchanged=tuple(unchanged),
         apply_ready=ready,
         written=bool(write and ready),
+        output_resolution=output_resolution,
     )
     if not record_report:
         return application

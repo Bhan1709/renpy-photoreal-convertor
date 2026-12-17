@@ -13,17 +13,84 @@
       },
       "match": {
         "name": "giXS1",
-        "site": {"label": "emGibblySex", "line": 1440}
+        "site": {"label": "emGibblySex"}
       },
       "all": [
-        {"dimension": ["giXS1EmmaOutfit"], "op": "zero"},
+        {"dimension": ["giXS1EmmaBody"], "op": "present_zero"}
+      ],
+      "any": [
         {"dimension": ["giXS1PlayerBody"], "op": "nonzero"},
-        {"dimension": ["giXS1PlayerCock", "giXS1Cock"], "op": "nonzero"},
-        {"dimension": ["giXS1Frame3"], "op": "equals", "value": "3"}
+        {"dimension": ["giXS1Frame2"], "op": "equals", "value": "2"},
+        {"dimension": ["giXS1Frame3"], "op": "nonzero"}
       ],
       "verdict": {
         "status": "invalid-unreachable",
-        "reason": "second-meeting emGibblySex:1440 state carries PlayerBody/Cock/Frame3 values from the incompatible third-meeting branch",
+        "reason": "emGibblySex state combines giXS1EmmaBody=0 with PlayerBody/Frame2/Frame3 layers that are enabled only after giXS1EmmaBody=1",
+        "required_groups": ["second-meeting", "third-meeting"]
+      }
+    },
+    {
+      "id": "second-meeting-reset-is-not-standalone",
+      "phase": "completeness",
+      "match": {
+        "name": "giXS1",
+        "site": {"label": "emGibblySex", "lines": [1434, 1440, 1443]}
+      },
+      "all": [
+        {"dimension": ["giXS1EmmaBody"], "op": "present_zero"},
+        {"dimension": ["giXS1PlayerBody"], "op": "present_zero"},
+        {"dimension": ["giXS1Frame2"], "op": "present_zero"},
+        {"dimension": ["giXS1Frame3"], "op": "present_zero"}
+      ],
+      "verdict": {
+        "status": "invalid-incomplete",
+        "reason": "the second-meeting reset removes Emma and all player/frame layers; it is a transition fragment, not a standalone scene",
+        "required_groups": ["EmmaBody", "PlayerBody", "Frame2", "Frame3"]
+      }
+    },
+    {
+      "id": "second-meeting-outfit-conflicts-with-threesome",
+      "phase": "reachability",
+      "certificate": {
+        "type": "reviewed-branch-contradiction",
+        "source": "game/eventReplays.rpy",
+        "second_meeting_outfit": [1358, 1360],
+        "third_meeting_player_and_frame": [1478, 1539],
+        "note": "EmmaOutfit=1 is a second-meeting value. PlayerBody/Cock/Cum and Frame3 are later threesome layers and cannot be combined with it."
+      },
+      "match": {
+        "name": "giXS1",
+        "site": {"label": "emGibblySex"}
+      },
+      "all": [
+        {"dimension": ["giXS1EmmaOutfit"], "op": "one"}
+      ],
+      "any": [
+        {"dimension": ["giXS1PlayerBody"], "op": "nonzero"},
+        {"dimension": ["giXS1PlayerCock", "giXS1Cock"], "op": "nonzero"},
+        {"dimension": ["giXS1PlayerCum"], "op": "nonzero"},
+        {"dimension": ["giXS1Frame3"], "op": "nonzero"}
+      ],
+      "verdict": {
+        "status": "invalid-unreachable",
+        "reason": "second-meeting giXS1EmmaOutfit=1 is combined with PlayerBody/Cock/Cum or Frame3 layers from the later threesome",
+        "required_groups": ["second-meeting", "third-meeting"]
+      }
+    },
+    {
+      "id": "second-meeting-zoom-conflicts-with-frame3",
+      "phase": "reachability",
+      "match": {
+        "name": "giXS1",
+        "site": {"label": "emGibblySex"}
+      },
+      "all": [
+        {"dimension": ["gibblyZoom"], "op": "nonzero"},
+        {"dimension": ["giXS1Frame3"], "op": "nonzero"}
+      ],
+      "verdict": {
+        "status": "invalid-unreachable",
+        "reason": "gibblyZoom is enabled for the second-meeting close-up, while Frame3 belongs to the later threesome",
         "required_groups": ["second-meeting", "third-meeting"]
       }
     },
@@ -71,12 +138,15 @@
         {"dimension": ["ghXS1Eyes"], "op": "nonzero"},
         {"dimension": ["ghXS2Eyes"], "op": "nonzero"},
         {"dimension": ["ghXS1Brow"], "op": "nonzero"},
-        {"dimension": ["ghXS2Brow"], "op": "nonzero"}
+        {"dimension": ["ghXS2Brow"], "op": "nonzero"},
+        {"dimension": ["ghXS2Hand"], "op": "nonzero"},
+        {"dimension": ["ghXS2Penis"], "op": "nonzero"},
+        {"dimension": ["ghXS2Cum"], "op": "nonzero"}
       ],
       "verdict": {
         "status": "invalid-incomplete",
-        "reason": "reachable ghXS2 journal fragment selects dependent head/face parts without Body; it is incomplete for standalone delivery",
-        "required_groups": ["Body", "Head", "Eyes", "Brow"]
+        "reason": "reachable ghXS2 journal fragment selects dependent head/face/hand/genital/cum parts without Body; it is incomplete for standalone delivery",
+        "required_groups": ["Body", "Head", "Eyes", "Brow", "Hand", "Penis", "Cum"]
       }
     },
     {

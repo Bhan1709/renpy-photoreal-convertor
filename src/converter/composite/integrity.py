@@ -23,7 +23,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
-INTEGRITY_VALIDATOR_VERSION = "phase0-integrity-v3"
+INTEGRITY_VALIDATOR_VERSION = "phase0-integrity-v6"
 
 IntegrityStatus = Literal[
     "valid",
@@ -185,8 +185,11 @@ def _rule_matches(
     if not site:
         return True
     line = _as_int(site.get("line"))
+    lines = {_as_int(value) for value in site.get("lines") or ()}
     for source_site in _source_sites(state):
         if line is not None and _as_int(source_site.get("line")) != line:
+            continue
+        if lines and _as_int(source_site.get("line")) not in lines:
             continue
         label = str(site.get("label") or "").lower()
         source = str(site.get("file") or "").lower()

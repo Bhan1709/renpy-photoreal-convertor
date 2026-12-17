@@ -14,6 +14,33 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
+from .usage_evidence import decode_reason, load_run_evidence, public_reason
+
+
+def _export_usage(
+    row: sqlite3.Row,
+    evidence: dict[str, dict[str, Any]],
+) -> dict[str, Any]:
+    item: dict[str, Any] = {}
+    for key in tuple(row.keys()):
+        if key in ("run_id", "definition_id", "site_id"):
+            continue
+        if key == "reason_json":
+            item[key] = public_reason(
+                decode_reason(row[key]),
+                usage_id=str(row["usage_id"]),
+                definition_id=row["definition_id"],
+                status=str(row["status"]),
+                evidence=evidence,
+            )
+        else:
+            item[key] = json.loads(row[key]) if key.endswith("_json") else row[key]
+    item["source"] = {
+        key: row[key]
+        for key in ("source_file", "source_line", "label", "statement")
+    }
+    return item
+
 
 @contextmanager
 def _atomic_json(path: Path) -> Iterator[Path]:
@@ -34,6 +61,7 @@ def export_run(conn: sqlite3.Connection, run_id: str) -> dict[str, Any]:
     if run is None:
         raise ValueError(f"Unknown run_id: {run_id}")
 
+    evidence = load_run_evidence(conn, run_id)
     definitions: list[dict[str, Any]] = []
     for definition in conn.execute(
         "SELECT * FROM definitions WHERE run_id = ? ORDER BY name, definition_id",
@@ -54,22 +82,7 @@ def export_run(conn: sqlite3.Connection, run_id: str) -> dict[str, Any]:
             ).fetchall()
         ]
         usages = [
-            {
-                key: json.loads(row[key]) if key.endswith("_json") else row[key]
-                for key in tuple(row.keys())
-                if key not in ("run_id", "definition_id", "site_id")
-            }
-            | {
-                "source": {
-                    key: row[key]
-                    for key in (
-                        "source_file",
-                        "source_line",
-                        "label",
-                        "statement",
-                    )
-                }
-            }
+            _export_usage(row, evidence)
             for row in conn.execute(
                 """
                 SELECT u.usage_id, u.run_id, u.definition_id, u.site_id, u.raw_name,

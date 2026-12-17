@@ -21,6 +21,7 @@ from .ingest import IngestStats, ingest_shard
 from .manifest import (
     ManifestIngestStats,
     ingest_composites_manifest,
+    ingest_composites_payload,
     validate_run_integrity,
 )
 from .matrix import SubstitutionResult, refresh_substitution_matrix, substitution_matrix
@@ -41,6 +42,7 @@ __all__ = [
     "export_run",
     "finalize_run",
     "ingest_composites_manifest",
+    "ingest_composites_payload",
     "ingest_shard",
     "initialize_schema",
     "open_frontiers",

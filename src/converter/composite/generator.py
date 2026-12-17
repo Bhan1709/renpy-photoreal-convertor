@@ -61,7 +61,12 @@ from .renderer import (
     render_image_def,
     resolve_component_path,
 )
-from .runtime_export import DEFAULT_TIMEOUT_S, run_introspection
+from .runtime_export import (
+    DEFAULT_TIMEOUT_S,
+    reuse_introspection_shard,
+    run_introspection,
+    stage_introspection_shard,
+)
 from .runtime_probe import probe_runtime
 
 
@@ -190,6 +195,23 @@ def _cache_origin(cache_path: Path) -> tuple[int, int] | None:
         return int(payload["origin_x"]), int(payload["origin_y"])
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
         return None
+
+
+def _restore_cached_output(cached: Path, output: Path) -> bool:
+    """Hardlink a cache hit, copying across volumes or filesystems as needed."""
+    import shutil
+
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        os.link(cached, output)
+        return True
+    except OSError:
+        try:
+            output.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(cached, output)
+            return True
+        except OSError:
+            return False
 
 
 def _store_cache_origin(cache_path: Path, origin_x: int, origin_y: int) -> None:
@@ -500,6 +522,8 @@ class CompositeGenerator:
         playthrough_target_stores: Mapping[str, Mapping[str, Any]] | None = None,
         playthrough_shards: tuple[Path, ...] | None = None,
         render_cache_dir: Path | None = None,
+        introspection_shard: Path | None = None,
+        export_json: bool = False,
     ) -> dict[str, Any]:
         """Generate composites.
 
@@ -564,6 +588,8 @@ class CompositeGenerator:
                 playthrough_target_stores=playthrough_target_stores,
                 playthrough_shards=playthrough_shards,
                 render_cache_dir=render_cache_dir,
+                introspection_shard=introspection_shard,
+                export_json=export_json,
             )
             if summary.get("engine") == "runtime":
                 return summary
@@ -621,11 +647,20 @@ class CompositeGenerator:
         playthrough_target_stores: Mapping[str, Mapping[str, Any]] | None = None,
         playthrough_shards: tuple[Path, ...] | None = None,
         render_cache_dir: Path | None = None,
+        introspection_shard: Path | None = None,
+        export_json: bool = False,
     ) -> dict[str, Any]:
         cfg = self.config
         fmt = output_format.lower().lstrip(".")
         if fmt not in {"png", "webp"}:
             raise ValueError("output_format must be png or webp")
+        staged_introspection = (
+            stage_introspection_shard(cfg, introspection_shard)
+            if introspection_shard is not None
+            else None
+        )
+        # Staging happens BEFORE clean: the supplied shard may live under the
+        # previous report directory and must survive output regeneration.
         if clean:
             self._clean_outputs()
 
@@ -652,13 +687,17 @@ class CompositeGenerator:
         t0 = time.monotonic()
 
         shard_dir = cfg.report_dir / "shards"
-        with loading("Running Ren'Py runtime introspection (headless worker)"):
-            result = run_introspection(
-                cfg,
-                shard_dir,
-                timeout=introspect_timeout,
-                enumerate_unobserved=enumerate_unobserved,
-            )
+        if staged_introspection is not None:
+            with loading("Reusing explicitly supplied runtime introspection shard"):
+                result = reuse_introspection_shard(staged_introspection, shard_dir)
+        else:
+            with loading("Running Ren'Py runtime introspection (headless worker)"):
+                result = run_introspection(
+                    cfg,
+                    shard_dir,
+                    timeout=introspect_timeout,
+                    enumerate_unobserved=enumerate_unobserved,
+                )
         timings["introspect_s"] = round(time.monotonic() - t0, 2)
         # A timed-out worker can still leave a USABLE partial shard (the
         # meta record and every image_def written before the kill). Salvage
@@ -700,7 +739,7 @@ class CompositeGenerator:
 
         playthrough_info: dict[str, Any] = {"enabled": bool(playthrough)}
         _pt_strict_failed = False
-        replayed = 0
+        pending_states: list[dict[str, Any]] = []
         replay_states_total = 0
         replay_errors = 0
         replayed_shards: list[str] = []
@@ -708,7 +747,7 @@ class CompositeGenerator:
             replay_states, _replay_meta, replay_errors_list = read_playthrough_shard(
                 replay_path
             )
-            replayed += merge_playthrough_states(composites, replay_states)
+            pending_states.extend(replay_states)
             replay_states_total += len(replay_states)
             replay_errors += len(replay_errors_list)
             replayed_shards.append(str(replay_path))
@@ -717,16 +756,15 @@ class CompositeGenerator:
                 {
                     "replayed": True,
                     "shards": replayed_shards,
-                    "added": playthrough_info.get("added", 0) + replayed,
-                    "errors": playthrough_info.get("errors", 0) + replay_errors,
-                    "states": playthrough_info.get("states", 0) + replay_states_total,
+                    "errors": replay_errors,
+                    "states": replay_states_total,
                 }
             )
-            kv("Replayed playthrough states", str(replayed))
             if replay_errors:
                 warning(
                     f"Replayed playthrough shards contained {replay_errors} capture errors."
                 )
+        live_read_errors = 0
         if playthrough:
             pt_t0 = time.monotonic()
             with loading("Running playthrough capture (headless, fast-skip)"):
@@ -739,7 +777,6 @@ class CompositeGenerator:
                     target_stores=playthrough_target_stores,
                 )
             timings["playthrough_s"] = round(time.monotonic() - pt_t0, 2)
-            added = replayed
             target_infos: list[dict[str, Any]] = []
             labels = tuple(playthrough_targets or ("start",))
             for pt, label in zip(target_results, labels, strict=False):
@@ -758,7 +795,8 @@ class CompositeGenerator:
                 }
                 if pt.ok and pt.shard_path is not None:
                     pt_states, _pt_meta, _pt_errors = read_playthrough_shard(pt.shard_path)
-                    added += merge_playthrough_states(composites, pt_states)
+                    pending_states.extend(pt_states)
+                    live_read_errors += len(_pt_errors)
                 else:
                     warning(
                         f"Playthrough capture did not complete ({pt.done_reason or 'no states'}); "
@@ -770,13 +808,18 @@ class CompositeGenerator:
                 {
                     "ok": overall_ok,
                     "targets": target_infos,
-                    "added": added,
-                    "errors": sum(pt.errors for pt in target_results),
-                    "states": sum(pt.states for pt in target_results),
+                    "errors": (
+                        replay_errors
+                        + live_read_errors
+                        + sum(pt.errors for pt in target_results)
+                    ),
+                    "states": (
+                        replay_states_total
+                        + sum(pt.states for pt in target_results)
+                    ),
                     "interactions": sum(pt.interactions for pt in target_results),
                 }
             )
-            kv("Playthrough states added", str(added))
             if playthrough_info["errors"]:
                 warning(
                     f"Playthrough captured {playthrough_info['states']} states with "
@@ -790,6 +833,20 @@ class CompositeGenerator:
                     "the run is not complete."
                 )
                 _pt_strict_failed = True
+
+        # Seal the complete witness corpus BEFORE merging any parent state.
+        # merge_playthrough_states() pre-scans this full list so a child hover
+        # discovered in a later shard also partitions earlier parent captures.
+        added = (
+            merge_playthrough_states(composites, pending_states)
+            if pending_states
+            else 0
+        )
+        playthrough_info["added"] = added
+        if playthrough_shards:
+            kv("Replayed playthrough states", str(added))
+        if playthrough:
+            kv("Playthrough states added", str(added))
 
         unused_pruned = _prune_unused_composites(composites)
         if unused_pruned:
@@ -864,6 +921,9 @@ class CompositeGenerator:
         )
         _rc_hits: dict[tuple[int, int], tuple[str, str, int, int]] = {}
         _rc_pending: dict[tuple[int, int], str] = {}
+        _rc_misses = 0
+        _rc_stores = 0
+        _rc_copy_failures = 0
         for sprite_i, task in enumerate(sprite_tasks):
             for state_idx, rck in enumerate(
                 task.get("render_cache_keys") or []
@@ -881,9 +941,7 @@ class CompositeGenerator:
                     # failed link/copy leaves the task INTACT: the pool
                     # renders it (never a silently missing output).
                     _orig = task["states"][state_idx][0]
-                    try:
-                        Path(_orig).parent.mkdir(parents=True, exist_ok=True)
-                        os.link(_rc_path, _orig)
+                    if _restore_cached_output(_rc_path, Path(_orig)):
                         _rc_hits[(sprite_i, state_idx)] = (
                             str(_rc_path),
                             str(_orig),
@@ -897,12 +955,18 @@ class CompositeGenerator:
                             _orig,
                             [],
                         )
-                    except OSError:
+                    else:
+                        _rc_copy_failures += 1
                         _rc_pending[(sprite_i, state_idx)] = str(_rc_path)
                 else:
+                    _rc_misses += 1
                     _rc_pending[(sprite_i, state_idx)] = str(_rc_path)
         if _rc_hits:
             kv("Render cache hits", str(len(_rc_hits)))
+        if _rc_misses:
+            kv("Render cache misses", str(_rc_misses))
+        if _rc_copy_failures:
+            kv("Render cache copy-through failures", str(_rc_copy_failures))
         if _rc_pending:
             kv("Render cache stores pending", str(len(_rc_pending)))
 
@@ -1194,6 +1258,7 @@ class CompositeGenerator:
                             _store_cache_origin(
                                 Path(_rck_pending), rr.origin_x, rr.origin_y
                             )
+                            _rc_stores += 1
                         except OSError:
                             pass
                     if rr.duplicate_of:
@@ -1370,27 +1435,27 @@ class CompositeGenerator:
         scene_path = cfg.report_dir / "scenes.json"
         summary_path = cfg.report_dir / "summary.json"
         usage_path = cfg.report_dir / "usage_index.json"
-        write_json(char_path, char_manifest)
-        write_json(comp_path, comp_manifest)
-        write_json(scene_path, scene_manifest)
-        review = build_unresolved_review(shard, records)
         review_path = cfg.report_dir / "unresolved_review.json"
-        write_json(review_path, review)
-        write_json(
-            usage_path,
-            {
-                "schema": 2,
-                "engine": "runtime",
-                "apply_ready": substitution_report["apply_ready"],
-                "substitution_status": substitution_report["substitution_status"],
-                "note": (
-                    "site -> composites shown there (downstream substitution "
-                    "index); per-state provenance lives in "
-                    "composites.json states[].produced_by"
-                ),
-                "sites": usage_index,
-            },
-        )
+        if export_json:
+            write_json(char_path, char_manifest)
+            write_json(comp_path, comp_manifest)
+            write_json(scene_path, scene_manifest)
+            write_json(review_path, build_unresolved_review(shard, records))
+            write_json(
+                usage_path,
+                {
+                    "schema": 2,
+                    "engine": "runtime",
+                    "apply_ready": substitution_report["apply_ready"],
+                    "substitution_status": substitution_report["substitution_status"],
+                    "note": (
+                        "site -> composites shown there (downstream substitution "
+                        "index); per-state provenance lives in normalized SQLite "
+                        "states and definition_usages"
+                    ),
+                    "sites": usage_index,
+                },
+            )
         timings["manifests_s"] = round(time.monotonic() - manifest_t0, 2)
         timings["total_s"] = round(time.monotonic() - t0, 2)
 
@@ -1599,6 +1664,13 @@ class CompositeGenerator:
             "states_with_missing_components": states_with_missing,
             "states_deduplicated": dedup,
             "render_workers": worker_count,
+            "render_cache": {
+                "directory": str(_rc_root),
+                "hits": len(_rc_hits),
+                "misses": _rc_misses,
+                "copy_through_failures": _rc_copy_failures,
+                "stores": _rc_stores,
+            },
             # True when the introspection worker hit the subprocess timeout
             # and a partial shard was salvaged: the coverage numbers above
             # describe the partial run, not the full game.
@@ -1606,15 +1678,55 @@ class CompositeGenerator:
             "webp_profile": dict(zip(("quality", "effort"), renderer.webp_profile())),
             "coverage_by_tag": coverage_by_tag,
             "timings": timings,
-            "manifests": {
-                "characters": str(char_path),
-                "composites": str(comp_path),
-                "scenes": str(scene_path),
-                "summary": str(summary_path),
-                "usage_index": str(usage_path),
-            },
+            "manifests": (
+                {
+                    "characters": str(char_path),
+                    "composites": str(comp_path),
+                    "scenes": str(scene_path),
+                    "summary": str(summary_path),
+                    "usage_index": str(usage_path),
+                }
+                if export_json
+                else {}
+            ),
         }
-        write_json(summary_path, summary)
+        if staged_introspection is not None:
+            summary["introspection_reused"] = {
+                "reason": "explicitly trusted introspection shard",
+                "shard": str(introspection_shard),
+                "staged_shard": str(staged_introspection),
+            }
+        from .storage.pipeline import persist_runtime_run, runtime_run_id
+
+        storage_options = {
+            "format": fmt,
+            "quality": int(quality),
+            "effort": int(effort),
+            "gui_filter": gui_filter,
+            "integrity_validator": INTEGRITY_VALIDATOR_VERSION,
+        }
+        shard_path = result.shard_path
+        if shard_path is None:
+            raise ValueError("runtime generation did not produce an introspection shard")
+        run_id = runtime_run_id(shard_path, storage_options)
+        storage = persist_runtime_run(
+            database=cfg.report_dir / "matrix.sqlite",
+            run_id=run_id,
+            shard_path=shard_path,
+            composite_payload=comp_manifest,
+            game_folder=cfg.game_folder,
+            options=storage_options,
+            run_summary=summary,
+        )
+        summary["storage"] = storage
+        summary["legacy_substitution"] = substitution_report
+        summary["apply_ready"] = storage["apply_ready"]
+        summary["substitution_status"] = "ready" if storage["apply_ready"] else "partial"
+        summary["substitution"] = storage["matrix"]
+        timings["storage_s"] = storage["elapsed_s"]
+        timings["total_s"] = round(time.monotonic() - t0, 2)
+        if export_json:
+            write_json(summary_path, summary)
 
         success(
             f"Rendered {rendered} states across {len(renderable)} composites "
@@ -1695,13 +1807,16 @@ class CompositeGenerator:
                 "Unresolved states (real, unrenderable)",
                 f"{unresolved_states_total} across {len(unresolved_tags)} tags: "
                 + ", ".join(unresolved_tags[:8])
-                + " — diagnosed per state in the unresolved review file",
+                + " — diagnosed per state in SQLite (or --export-json review)",
             )
         kv("Composites with usages", f"{len(records) - empty_usages}/{len(records)}")
-        kv("Characters manifest", str(char_path))
-        kv("Composites manifest", str(comp_path))
-        kv("Scenes manifest", str(scene_path))
-        kv("Unresolved review", str(review_path))
+        kv("SQLite run", f"{run_id} ({storage['lifecycle']})")
+        kv("SQLite database", str(cfg.report_dir / "matrix.sqlite"))
+        if export_json:
+            kv("Characters manifest", str(char_path))
+            kv("Composites manifest", str(comp_path))
+            kv("Scenes manifest", str(scene_path))
+            kv("Unresolved review", str(review_path))
         for stage, secs in timings.items():
             kv(f"Timing {stage}", f"{secs:.2f}s")
         return summary

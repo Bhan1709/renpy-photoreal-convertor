@@ -131,6 +131,12 @@ def initialize_schema(conn: sqlite3.Connection) -> None:
         conn.executescript(SCHEMA_SQL)
         conn.execute("PRAGMA user_version = 5")
         conn.commit()
+    if version < 6:
+        # v6 normalizes repeated definition dispatch/alias evidence. Legacy
+        # reason_json payloads remain readable until the next matrix refresh.
+        conn.executescript(SCHEMA_SQL)
+        conn.execute("PRAGMA user_version = 6")
+        conn.commit()
 
 
 @contextmanager

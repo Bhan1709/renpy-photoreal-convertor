@@ -607,6 +607,7 @@ def test_same_site_execution_witness_aliases_unresolved_state(tmp_path: Path) ->
             "attrs": ["hb1"],
             "coverage": "runtime-resolved",
             "renderable": False,
+            "assumed_dims": ["haXS2Cum"],
             "produced_by": [
                 {"file": "game/a.rpyc", "line": 100, "label": "start"}
             ],
@@ -672,6 +673,8 @@ def test_same_site_runtime_resolved_state_aliases_unresolved_state(
             "coverage": "unresolved",
             "integrity": "unresolved",
             "renderable": False,
+            "assumed_dims": ["introModel1Head"],
+            "symbolic_overrides": {"introModel1Head": "1", "known": "keep"},
             "produced_by": [
                 {"file": "game/a.rpyc", "line": 100, "label": "start"}
             ],
@@ -686,7 +689,7 @@ def test_same_site_runtime_resolved_state_aliases_unresolved_state(
             "produced_by": [
                 {"file": "game/a.rpyc", "line": 102, "label": "start"}
             ],
-            "symbolic_overrides": {"introModel1Head": "2"},
+            "symbolic_overrides": {"introModel1Head": "2", "known": "keep"},
             "components": [{"source": "a/body.png", "kind": "file"}],
         },
     ]
@@ -707,6 +710,94 @@ def test_same_site_runtime_resolved_state_aliases_unresolved_state(
         "out/ha__runtime_witness.webp",
         target_id,
     )
+    from converter.composite.storage.evidence import merge_output_alias_metadata
+
+    raw_metadata = json.loads(
+        conn.execute(
+            "SELECT metadata_json FROM states WHERE state_id = ?", (unresolved_id,)
+        ).fetchone()[0]
+    )
+    target_metadata = json.loads(
+        conn.execute(
+            "SELECT metadata_json FROM states WHERE state_id = ?", (target_id,)
+        ).fetchone()[0]
+    )
+    merged = merge_output_alias_metadata(
+        raw_metadata, target_metadata, target_id=target_id
+    )
+    # Assumed defaults may be grounded by the witness; known values may not.
+    assert merged["symbolic_overrides"] == {
+        "introModel1Head": "2",
+        "known": "keep",
+    }
+
+
+def test_execution_witness_rejects_known_dimension_mismatch(tmp_path: Path) -> None:
+    from converter.composite.storage.evidence import execution_witness_aliases
+
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = [
+        {
+            "attrs": ["hb1"],
+            "coverage": "unresolved",
+            "integrity": "unresolved",
+            "renderable": False,
+            "assumed_dims": ["kateyTop"],
+            "symbolic_overrides": {"kateyBot": "0"},
+            "produced_by": [
+                {"file": "game/a.rpyc", "line": 100, "label": "start"}
+            ],
+            "components": [{"source": "a/body.png", "kind": "file"}],
+        },
+        {
+            "attrs": ["hb1"],
+            "coverage": "playthrough",
+            "integrity": "valid",
+            "status": "rendered",
+            "output_path": "out/ha__katey_witness.webp",
+            "file": "game/a.rpyc",
+            "line": 103,
+            "symbolic_overrides": {"kateyBot": "1", "kateyTop": "2"},
+            "components": [{"source": "a/other.png", "kind": "file"}],
+        },
+    ]
+    records = [record for record in records if record["type"] != "error"]
+    ingest_shard(conn, "run", _write_shard(tmp_path / "mismatch.ndjson", records))
+    definition_id = conn.execute(
+        "SELECT definition_id FROM definitions WHERE name = 'ha'"
+    ).fetchone()[0]
+    raw_id = conn.execute(
+        "SELECT state_id FROM states WHERE coverage = 'unresolved'"
+    ).fetchone()[0]
+    target_id = conn.execute(
+        "SELECT state_id FROM states WHERE coverage = 'playthrough'"
+    ).fetchone()[0]
+
+    # A nearby site cannot override a value that the raw state already knows.
+    assert execution_witness_aliases(conn, definition_id) == {}
+
+    conn.execute(
+        """
+        UPDATE states SET metadata_json = json_set(
+            metadata_json, '$.symbolic_overrides.kateyBot', '0'
+        ) WHERE state_id = ?
+        """,
+        (target_id,),
+    )
+    assert execution_witness_aliases(conn, definition_id)[raw_id] == (
+        "out/ha__katey_witness.webp",
+        target_id,
+    )
+
+    # The extra kateyTop dimension is grounded only by the explicit unresolved
+    # marker; removing that marker must not invent a replacement alias.
+    conn.execute(
+        "UPDATE states SET metadata_json = json_remove(metadata_json, '$.assumed_dims') "
+        "WHERE state_id = ?",
+        (raw_id,),
+    )
+    assert execution_witness_aliases(conn, definition_id) == {}
 
 
 def test_unlinked_duplicate_name_uses_statement_compatible_definition() -> None:
@@ -1394,6 +1485,107 @@ def test_valid_definition_without_same_site_output_uses_definition_dispatch(tmp_
     assert finalized.apply_ready is True
 
 
+def test_normalized_dispatch_evidence_is_shared_and_publicly_compatible(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records[1]["states"][0]["attrs"] = []
+    records[1]["states"][0]["symbolic_overrides"] = {"outfit": "1"}
+    records = [record for record in records if record["type"] != "error"]
+    for index, line in enumerate((999, 1000)):
+        usage = dict(records[2])
+        usage["line"] = line
+        usage["source_file"] = f"game/other{index}.rpy"
+        usage["label"] = "other"
+        usage["name"] = "ha"
+        usage["attributes"] = []
+        usage["cumulative_attrs"] = []
+        if index == 0:
+            records[2] = usage
+        else:
+            records.insert(3, usage)
+    shard = _write_shard(tmp_path / "shared-dispatch.ndjson", records)
+    assert ingest_shard(conn, "run", shard).complete
+    manifest = _manifest_for_valid_sample()
+    manifest_state = manifest["composites"][0]["states"][0]["state"]
+    manifest_state["attrs"] = []
+    manifest_state["symbolic_overrides"] = {"outfit": "1"}
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    ingest_composites_manifest(conn, "run", manifest_path)
+
+    refresh_substitution_matrix(conn, "run")
+    assert conn.execute("SELECT COUNT(*) FROM definition_usages").fetchone()[0] == 2
+    assert conn.execute("SELECT COUNT(*) FROM definition_dispatch_states").fetchone()[0] == 1
+    for row in conn.execute("SELECT reason_json FROM definition_usages"):
+        assert "dispatch_state_ids" not in row["reason_json"]
+        assert "output_aliases" not in row["reason_json"]
+        assert "same_site_state_ids" not in row["reason_json"]
+
+    public = substitution_matrix(conn, "run")
+    assert len(public) == 2
+    dispatch_ids = public[0]["reason"]["dispatch_state_ids"]
+    assert dispatch_ids
+    assert public[1]["reason"]["dispatch_state_ids"] == dispatch_ids
+    compact = substitution_matrix(conn, "run", include_evidence=False)
+    assert all("dispatch_state_ids" not in row["reason"] for row in compact)
+    assert all(row["reason"]["reason"] for row in compact)
+
+    exported = write_run_export(conn, "run", tmp_path / "export.json")
+    exported_reason = exported["definitions"][0]["usages"][0]["reason_json"]
+    assert exported_reason["dispatch_state_ids"] == dispatch_ids
+
+    conn.execute("UPDATE definition_dispatch_states SET ordinal = 99")
+    refresh_substitution_matrix(conn, "run")
+    assert conn.execute("SELECT COUNT(*) FROM definition_dispatch_states").fetchone()[0] == 1
+    assert conn.execute("SELECT ordinal FROM definition_dispatch_states").fetchone()[0] == 0
+    assert substitution_matrix(conn, "run")[0]["reason"]["dispatch_state_ids"] == dispatch_ids
+
+
+def test_v5_reason_payload_remains_readable_until_normalized_refresh(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    records[1]["states"] = records[1]["states"][:1]
+    records[1]["states"][0]["attrs"] = []
+    records[1]["states"][0]["symbolic_overrides"] = {"outfit": "1"}
+    records = [record for record in records if record["type"] != "error"]
+    records[2]["line"] = 999
+    records[2]["source_file"] = "game/other.rpy"
+    records[2]["label"] = "other"
+    records[2]["name"] = "ha"
+    records[2]["attributes"] = []
+    records[2]["cumulative_attrs"] = []
+    assert ingest_shard(conn, "run", _write_shard(tmp_path / "legacy.ndjson", records)).complete
+    manifest = _manifest_for_valid_sample()
+    manifest_state = manifest["composites"][0]["states"][0]["state"]
+    manifest_state["attrs"] = []
+    manifest_state["symbolic_overrides"] = {"outfit": "1"}
+    manifest_path = tmp_path / "composites.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    ingest_composites_manifest(conn, "run", manifest_path)
+    refresh_substitution_matrix(conn, "run")
+    expected_reason = substitution_matrix(conn, "run")[0]["reason"]
+
+    conn.execute(
+        "UPDATE definition_usages SET reason_json = ?",
+        (json.dumps(expected_reason, sort_keys=True, separators=(",", ":")),),
+    )
+    conn.execute("DROP TABLE usage_state_evidence")
+    conn.execute("DROP TABLE definition_dispatch_states")
+    conn.execute("DROP TABLE state_output_aliases")
+    conn.execute("PRAGMA user_version = 5")
+    from converter.composite.storage import initialize_schema
+
+    initialize_schema(conn)
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
+    assert substitution_matrix(conn, "run")[0]["reason"] == expected_reason
+
+    refresh_substitution_matrix(conn, "run")
+    stored_reason = conn.execute("SELECT reason_json FROM definition_usages").fetchone()[0]
+    assert "dispatch_state_ids" not in stored_reason
+    assert substitution_matrix(conn, "run")[0]["reason"] == expected_reason
+
+
 def test_screen_allows_exact_nonuniform_partial_dimensions(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     records = _sample_records()
@@ -1497,6 +1689,11 @@ def test_valid_pending_state_uses_exact_visual_output_alias(tmp_path: Path) -> N
     assert result.blocked_usages == 0
     assert row["output_path"] == "out/ha__hb1.webp"
     assert row["reason"]["output_aliases"]
+    assert conn.execute("SELECT COUNT(*) FROM state_output_aliases").fetchone()[0] == 1
+    stored_reason = conn.execute("SELECT reason_json FROM definition_usages").fetchone()[0]
+    assert "output_aliases" not in stored_reason
+    exported = write_run_export(conn, "run", tmp_path / "alias-export.json")
+    assert exported["definitions"][0]["usages"][0]["reason_json"]["output_aliases"] == row["reason"]["output_aliases"]
     finalized = finalize_run(conn, "run", require_apply_ready=True)
     assert finalized.apply_ready
 
@@ -1731,6 +1928,75 @@ def test_manifest_empty_playthrough_components_are_authoritative(tmp_path: Path)
         "SELECT components_json FROM states WHERE coverage = 'playthrough'"
     ).fetchone()
     assert json.loads(row["components_json"]) == []
+
+
+def test_complete_dispatch_is_preferred_over_same_site_subset(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first = records[1]["states"][0]
+    first.update(
+        {
+            "attrs": [],
+            "output_path": "out/desk-night.webp",
+            "symbolic_overrides": {"q1Stage": "18", "tod": "4"},
+            "components": [{"source": "a/desk-night.png", "kind": "file"}],
+        }
+    )
+    second = dict(first)
+    second.update(
+        {
+            "output_path": "out/desk-day.webp",
+            "symbolic_overrides": {"q1Stage": "18", "tod": "1"},
+            "components": [{"source": "a/desk-day.png", "kind": "file"}],
+            "produced_by": [
+                {"file": "game/a.rpyc", "line": 20, "label": "start"}
+            ],
+        }
+    )
+    records[1].update({"name": "bgDesk", "tag": "bgDesk"})
+    records[1]["states"] = [first, second]
+    records[2].update({"name": "bgDesk", "tag": "bgDesk", "attributes": []})
+    records = [record for record in records if record["type"] != "error"]
+    assert ingest_shard(conn, "run", _write_shard(tmp_path / "desk.ndjson", records)).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "definition-dispatch"
+    assert row["strategy"] == "definition-dispatch"
+    assert "complete exact dispatch preferred" in row["reason"]["reason"]
+
+
+def test_conflicting_static_base_keeps_same_site_fallback(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records = _sample_records()
+    first = records[1]["states"][0]
+    first.update(
+        {
+            "attrs": [],
+            "output_path": "out/river-a.webp",
+            "symbolic_overrides": {},
+            "components": [{"source": "a/river-a.png", "kind": "file"}],
+        }
+    )
+    second = dict(first)
+    second.update(
+        {
+            "output_path": "out/river-b.webp",
+            "components": [{"source": "a/river-b.png", "kind": "file"}],
+        }
+    )
+    records[1]["states"] = [first, second]
+    records[2]["attributes"] = []
+    records = [record for record in records if record["type"] != "error"]
+    assert ingest_shard(conn, "run", _write_shard(tmp_path / "river.ndjson", records)).complete
+
+    result = refresh_substitution_matrix(conn, "run")
+    row = substitution_matrix(conn, "run")[0]
+    assert result.blocked_usages == 0
+    assert row["status"] == "covered"
+    assert row["strategy"] == "site-image"
+    assert row["output_path"] == "out/river-a.webp"
 
 
 def test_static_attribute_states_use_attribute_dispatch(tmp_path: Path) -> None:
@@ -2197,7 +2463,7 @@ def test_v1_database_is_migrated_with_usage_output_links(tmp_path: Path) -> None
     }
     assert "state_id" in columns
     assert "output_path" in columns
-    assert conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert conn.execute("PRAGMA user_version").fetchone()[0] == 6
 
 
 def test_storage_cli_ingests_exports_and_finalizes(tmp_path: Path) -> None:

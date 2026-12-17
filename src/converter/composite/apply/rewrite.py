@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..storage.paths import output_path_identity
 from .dispatch import DispatchState
 from .model import SubstitutionRecord
 from .renpy_emit import emit_image_definition, emit_site_statement, image_name
@@ -68,7 +69,13 @@ def rewrite_source(
 
     for source_line, candidates in candidates_by_line.items():
         outcomes = {
-            (candidate.output_path, candidate.render_origin, candidate.statement)
+            (
+                output_path_identity(candidate.output_path)
+                if candidate.output_path
+                else None,
+                candidate.render_origin,
+                candidate.statement,
+            )
             for candidate in candidates
         }
         if len(outcomes) > 1:

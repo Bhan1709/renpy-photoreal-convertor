@@ -6,6 +6,7 @@ import keyword
 from pathlib import Path
 
 from ..storage.db import stable_hash
+from ..storage.paths import output_path_identity
 from .dispatch import (
     DispatchState,
     _condition,
@@ -18,7 +19,12 @@ def _canonical(state: DispatchState) -> tuple[str, ...]:
     return tuple(sorted(set(state.attributes)))
 
 
-def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
+def _validate(
+    image_name: str,
+    states: tuple[DispatchState, ...],
+    *,
+    allow_native_conflicts: bool = False,
+) -> frozenset[tuple[str, ...]]:
     if not states:
         raise ValueError(f"no valid rendered states for {image_name}")
     if not image_name.isidentifier() or keyword.iskeyword(image_name):
@@ -28,6 +34,7 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
     seen: dict[
         tuple[tuple[str, ...], tuple[tuple[str, str], ...]], tuple[object, ...]
     ] = {}
+    conflicts: set[tuple[str, ...]] = set()
     for state in states:
         attributes = _canonical(state)
         if any(
@@ -43,7 +50,7 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
         key = (attributes, identity)
         outcome = (
             state.visual_key,
-            state.output_path,
+            output_path_identity(state.output_path),
             state.origin_x,
             state.origin_y,
         )
@@ -53,11 +60,15 @@ def _validate(image_name: str, states: tuple[DispatchState, ...]) -> None:
             same_output = previous[1] is not None and previous[1] == outcome[1]
             same_origin = previous[2:] == outcome[2:]
             if not same_origin or not (same_visual or same_output):
+                if allow_native_conflicts:
+                    conflicts.add(attributes)
+                    continue
                 if dynamic:
                     raise ValueError(f"duplicate attribute dispatch state: {attributes or '(base)'}")
                 raise ValueError(f"duplicate static attribute state: {attributes or '(base)'}")
             continue
         seen[key] = outcome
+    return frozenset(conflicts)
 
 
 def emit_attribute_dispatch(
@@ -65,6 +76,7 @@ def emit_attribute_dispatch(
     states: tuple[DispatchState, ...],
     *,
     game_folder: Path | None = None,
+    allow_native_conflicts: bool = False,
 ) -> str:
     """Replace every original attribute outcome with a composite or an error.
 
@@ -73,7 +85,11 @@ def emit_attribute_dispatch(
     The adjustment wrapper validates the selected final displayable, preventing
     unknown states from falling back to original or base artwork.
     """
-    _validate(image_name, states)
+    native_groups = _validate(
+        image_name,
+        states,
+        allow_native_conflicts=allow_native_conflicts,
+    )
     prefix = stable_hash({"static-attributes": image_name})[:16]
     original_attrs = f"ce_original_attrs_{prefix}"
     original_images = f"ce_original_images_{prefix}"
@@ -82,15 +98,15 @@ def emit_attribute_dispatch(
     previous_tag = f"ce_previous_adjust_tag_{prefix}"
     previous_default = f"ce_previous_adjust_default_{prefix}"
     known = f"ce_known_attrs_{prefix}"
+    native = f"ce_native_attrs_{prefix}"
     error_function = f"ce_unmapped_attrs_{prefix}"
     adjust_function = f"ce_adjust_attrs_{prefix}"
     tag = image_name
-    unique: dict[tuple[tuple[str, ...], tuple[tuple[str, str], ...], str | None], DispatchState] = {}
+    unique: dict[tuple[tuple[str, ...], tuple[tuple[str, str], ...]], DispatchState] = {}
     for state in states:
         key = (
             _canonical(state),
             tuple(sorted((str(name), str(value)) for name, value in state.overrides.items())),
-            state.visual_key,
         )
         unique.setdefault(key, state)
     states = tuple(unique.values())
@@ -101,7 +117,7 @@ def emit_attribute_dispatch(
     callback_names: dict[tuple[str, ...], str] = {}
     callback_lines: list[str] = []
     for attributes, group_states in groups.items():
-        if not group_states[0].overrides:
+        if attributes in native_groups or not group_states[0].overrides:
             continue
         callback_name = "ce_attr_state_" + stable_hash(
             {"image": tag, "attributes": attributes}
@@ -120,7 +136,11 @@ def emit_attribute_dispatch(
         callback_lines.append(f"        raise Exception({message!r} % ({{{values}}},))")
         callback_lines.append("")
 
-    lines = [state_image_definition(state, game_folder=game_folder) for state in states]
+    lines = [
+        state_image_definition(state, game_folder=game_folder)
+        for state in states
+        if _canonical(state) not in native_groups
+    ]
     lines.extend(
         [
             "",
@@ -170,27 +190,42 @@ def emit_attribute_dispatch(
             "init 1000:",
         ]
     )
-    for attributes, group_states in groups.items():
+    converted_groups = tuple(
+        attributes for attributes in groups if attributes not in native_groups
+    )
+    if not converted_groups and native_groups:
+        return ""
+    for attributes in converted_groups:
+        group_states = groups[attributes]
         suffix = " " + " ".join(attributes) if attributes else ""
         callback = callback_names.get(attributes)
         if callback is not None:
             lines.append(f"    image {tag}{suffix} = DynamicDisplayable({callback})")
         else:
             lines.append(f'    image {tag}{suffix} = "{state_image_name(group_states[0])}"')
-    if () not in groups:
+    if () not in converted_groups and not native_groups:
         lines.append(f"    image {tag} = DynamicDisplayable({error_function})")
 
-    known_items = ", ".join(f"{attributes!r}: {attributes!r}" for attributes in groups)
+    known_items = ", ".join(f"{attributes!r}: {attributes!r}" for attributes in converted_groups)
+    native_selection_groups = set(native_groups)
+    if native_groups:
+        native_selection_groups.add(())
+    native_items = ", ".join(
+        repr(attributes) for attributes in sorted(native_selection_groups)
+    )
     lines.extend(
         [
             "",
             "init 1001 python:",
             f"    {known} = {{{known_items}}}",
+            f"    {native} = {{{native_items}}}" if native_groups else f"    {native} = set()",
             f"    for ce_canonical_{prefix}, ce_selected_{prefix} in {known}.items():",
             f"        ce_target_{prefix} = renpy.display.image.images[({tag!r},) + ce_selected_{prefix}]",
             f"        ce_target_{prefix}._ce_composite_attributes = ce_canonical_{prefix}",
             f"    for ce_attrs_{prefix} in {original_attrs}:",
             f"        ce_canonical_{prefix} = tuple(sorted(set(ce_attrs_{prefix})))",
+            f"        if ce_canonical_{prefix} in {native}:",
+            "            continue",
             f"        ce_selected_{prefix} = {known}.get(ce_canonical_{prefix})",
             f"        if ce_selected_{prefix} is None:",
             f"            ce_target_{prefix} = DynamicDisplayable({error_function})",
@@ -229,6 +264,8 @@ def emit_attribute_dispatch(
             "            selected = name",
             "        else:",
             f"            selected = {choose_function}(name[0], required, optional, name)",
+            f"        if selected is not None and tuple(sorted(set(selected[1:]))) in {native}:",
+            "            return selected",
             "        target = renpy.display.image.images.get(selected) if selected is not None else None",
             "        if target is None or getattr(target, '_ce_unmapped', False):",
             f'            raise Exception("Unmapped composite attributes for {tag}: %s" % (name,))',
