@@ -85,6 +85,12 @@ The first storage/render optimization slice removed redundant definition/state d
 
 A crash-safe derived-storage checkpoint now recognizes exact evidence/manifest replays. It skips ingestion, matrix refresh, finalization, integrity checks, analysis, and compaction only when the evidence hashes, manifest, game folder, options, and storage/schema/integrity versions all match a completed marker. Changed evidence and incomplete markers use the full recovery path. On the real benchmark with evidence already ingested, this reduced the derived-storage pass from **49.01s to 1.35s (-97.2%)** while preserving `complete/apply_ready=true` and the same output counts.
 
+A run-attempt `IngestContext` now shares source-hash, definition, site, and witness lookups across introspection and witness ingestion. Failed attempts invalidate the context to prevent stale rollback state. On the real 27,682-record introspection shard, the in-memory profile improved from **43.825s to 35.897s (-18.1%)**; cached and forced-uncached runs produced identical statistics and every non-`runs` table digest matched.
+
+`state_sites` and `state_sources` now use transaction-local `executemany` batches flushed before each source-offset update. This reduced the same profile from **35.897s to 19.503s**, a **55.5% total improvement** over the original uncached baseline. Real ingestion at batch sizes 1 and 100,000 produced identical table digests, and rollback tests cover pending-link failures.
+
+Canonical JSON serialization now fast-paths exact scalar and built-in container types while preserving extended-value fallbacks. The real profile is now **14.794s**, a **66.2% total improvement** over the original baseline. A full real-shard comparison against the previous recursive serializer produced identical statistics and every non-`runs` table digest matched.
+
 ## Current apply-ready snapshot
 
 A replay of all 138 preserved targeted witness shards restored broader apply-ready coverage. The reports directory contains only `matrix.sqlite` and `shards/`; none of the six legacy JSON reports was generated.
@@ -125,7 +131,7 @@ Do not treat an older JSON readiness verdict as authoritative when it disagrees 
 
 ## Validation
 
-- 452 host tests passed; 18 engine-gated tests skipped.
+- 459 host tests passed; 18 engine-gated tests skipped.
 - Ruff and mypy pass.
 - SQLite integrity and foreign-key checks pass.
 - Application behavior was verified before the cold cleanup with the same application ID, zero blockers/gaps, and `written=false`.

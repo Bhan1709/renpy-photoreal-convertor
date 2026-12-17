@@ -471,6 +471,12 @@ The first follow-up optimization slice reused prepared definition/state JSON, pr
 
 `runs.metrics_json.derived_checkpoint` is the crash-safe no-op boundary for derived storage. Its key covers the run, introspection and witness path/SHA-256 identities, in-memory manifest, game folder, options, schema, integrity validator, and storage-pipeline version. The completed marker is committed only after compaction and database checks. An exact match returns the recorded public storage result with `no_op=true`; changed evidence or an incomplete/mismatched marker performs the full recovery path. A real already-ingested derived rebuild took **49.01s**, versus **1.35s** for the exact checkpoint replay.
 
+`IngestContext` is the transient lookup boundary for one persistence attempt. It is bound to the connection, run ID, and source root and shared across that attempt's introspection/witness shards. It caches source hashes (including negative results), definition candidates, site hash state, and witness existence. Definition writes invalidate candidates, and any exception invalidates the whole context so rolled-back state cannot leak into resume. Shard rehashing, stable ordinals, bounded batch commits, and source offsets remain unchanged.
+
+The context also buffers `state_sites` and `state_sources` parameters only within the current record batch. `_flush_state_links` writes them with `executemany` after their parent rows and before the source-offset update, then clears them; failure invalidation discards any pending rows. Cached/uncached and batch-size-1/100000 comparisons both produced identical non-`runs` table digests.
+
+Storage `canonical_json` returns exact scalar types immediately and bypasses abstract mapping checks for dictionaries and exact lists/tuples. Subclasses, general `Mapping` values, sets, and paths retain the original fallback behavior. With caches, leaf batching, and this serializer fast path, the real introspection-shard profile improved from **43.825s to 14.794s (-66.2%)**; a full real-shard comparison against the previous recursive serializer produced identical table digests.
+
 ## 11) A safe debugging workflow
 
 1. Find the definition in `composites.json`.

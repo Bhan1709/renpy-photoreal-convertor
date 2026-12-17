@@ -21,7 +21,7 @@ from .db import (
     stable_hash,
     transaction,
 )
-from .ingest import ingest_shard
+from .ingest import IngestContext, ingest_shard
 from .manifest import ingest_composites_payload
 from .matrix import refresh_substitution_matrix
 from .schema import SCHEMA_VERSION
@@ -161,10 +161,15 @@ def persist_runtime_run(
         ).fetchone()
         if existing is None:
             create_run(conn, provider="runtime", run_id=run_id, options=options)
+        ingest_context = IngestContext(conn, run_id, game_folder)
         stage_started = time.perf_counter()
         with loading("Ingesting introspection evidence into SQLite"):
             shard_stats = ingest_shard(
-                conn, run_id, shard_path, source_root=game_folder
+                conn,
+                run_id,
+                shard_path,
+                source_root=game_folder,
+                context=ingest_context,
             )
         stage_timings["ingest_s"] = round(time.perf_counter() - stage_started, 2)
         stage_started = time.perf_counter()
@@ -175,7 +180,13 @@ def persist_runtime_run(
             unit="shard",
         ):
             playthrough_stats.append(
-                ingest_shard(conn, run_id, witness_path, source_root=game_folder)
+                ingest_shard(
+                    conn,
+                    run_id,
+                    witness_path,
+                    source_root=game_folder,
+                    context=ingest_context,
+                )
             )
         stage_timings["witness_ingest_s"] = round(time.perf_counter() - stage_started, 2)
         stage_started = time.perf_counter()

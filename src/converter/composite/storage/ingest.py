@@ -11,7 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -62,6 +62,52 @@ class IngestStats:
     byte_offset: int = 0
     complete: bool = False
     already_complete: bool = False
+
+
+@dataclass
+class IngestContext:
+    """Transient caches for one ingestion attempt across related shards."""
+
+    conn: sqlite3.Connection
+    run_id: str
+    source_root: Path | None
+    source_hashes: dict[Path, str | None] = field(default_factory=dict)
+    definition_candidates: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
+    site_hashes: dict[str, str | None] = field(default_factory=dict)
+    witness_existence: dict[str, bool] = field(default_factory=dict)
+    state_site_rows: list[tuple[str, str, str]] = field(default_factory=list)
+    state_source_rows: list[tuple[str, int, str, Any, str]] = field(default_factory=list)
+    active: bool = True
+
+    def __post_init__(self) -> None:
+        if self.source_root is not None:
+            self.source_root = self.source_root.resolve()
+
+    def validate(
+        self,
+        conn: sqlite3.Connection,
+        run_id: str,
+        source_root: Path | None,
+    ) -> None:
+        """Reject cross-run reuse and reuse after a rolled-back attempt."""
+        if not self.active:
+            raise RuntimeError("Ingest context is invalid after a failed ingestion")
+        normalized_root = source_root.resolve() if source_root is not None else None
+        if (
+            self.conn is not conn
+            or self.run_id != run_id
+            or self.source_root != normalized_root
+        ):
+            raise ValueError("Ingest context must stay bound to its connection, run, and source root")
+
+    def invalidate(self) -> None:
+        self.active = False
+        self.source_hashes.clear()
+        self.definition_candidates.clear()
+        self.site_hashes.clear()
+        self.witness_existence.clear()
+        self.state_site_rows.clear()
+        self.state_source_rows.clear()
 
 
 @dataclass(frozen=True)
@@ -196,6 +242,7 @@ def _upsert_definition(
     run_id: str,
     ordinal: int,
     definition: dict[str, Any],
+    context: IngestContext,
 ) -> tuple[str, str]:
     name = str(definition.get("name") or "?")
     key = stable_hash(
@@ -235,6 +282,8 @@ def _upsert_definition(
             raw_json,
         ),
     )
+    # A write can turn a cached negative/ambiguous lookup into a match.
+    context.definition_candidates.clear()
     return definition_id, key
 
 
@@ -249,6 +298,7 @@ def _upsert_state(
     definition_id: str,
     standalone_role: str,
     state: dict[str, Any],
+    context: IngestContext,
 ) -> str:
     payload = _state_payload(state)
     state_key = stable_hash(payload)
@@ -257,7 +307,16 @@ def _upsert_state(
     status = _status_of(state, integrity=integrity)
     witness_id = state.get("witness_id")
     if witness_id is not None:
-        exists = conn.execute("SELECT 1 FROM witnesses WHERE witness_id = ?", (witness_id,)).fetchone()
+        witness_key = str(witness_id)
+        exists = context.witness_existence.get(witness_key)
+        if exists is None:
+            exists = (
+                conn.execute(
+                    "SELECT 1 FROM witnesses WHERE witness_id = ?", (witness_id,)
+                ).fetchone()
+                is not None
+            )
+            context.witness_existence[witness_key] = exists
         if not exists:
             witness_id = None
     metadata = {k: v for k, v in state.items() if k != "components"}
@@ -294,14 +353,9 @@ def _upsert_state(
         site = _site_from_provenance(provenance)
         if site is None:
             continue
-        _upsert_site(conn, site)
-        conn.execute(
-            """
-            INSERT INTO state_sites(state_id, site_id, role, provenance_json)
-            VALUES (?, ?, 'produced_by', ?)
-            ON CONFLICT(state_id, site_id, role) DO NOTHING
-            """,
-            (state_id, site.site_id, canonical_json(provenance)),
+        _upsert_site(conn, site, context=context)
+        context.state_site_rows.append(
+            (state_id, site.site_id, canonical_json(provenance))
         )
     for ordinal, component in enumerate(state.get("components") or []):
         if not isinstance(component, dict):
@@ -309,19 +363,14 @@ def _upsert_state(
         source = str(component.get("source") or "")
         if not source:
             continue
-        conn.execute(
-            """
-            INSERT INTO state_sources(state_id, ordinal, source, group_name, resolution_status, evidence_json)
-            VALUES (?, ?, ?, ?, 'unknown', ?)
-            ON CONFLICT(state_id, ordinal, source) DO NOTHING
-            """,
+        context.state_source_rows.append(
             (
                 state_id,
                 ordinal,
                 source,
                 component.get("group") or component.get("layer"),
                 canonical_json(component),
-            ),
+            )
         )
     return state_id
 
@@ -369,29 +418,46 @@ def _decompiled_source(source_file: str, source_root: Path) -> Path:
     return source_root / Path(*parts)
 
 
-def _usage_source_hash(usage: dict[str, Any], source_root: Path | None) -> str | None:
+def _usage_source_hash(usage: dict[str, Any], context: IngestContext) -> str | None:
     supplied = usage.get("source_hash")
     if supplied:
         return str(supplied)
-    if source_root is None:
+    if context.source_root is None:
         return None
-    path = _decompiled_source(str(usage.get("source_file") or "?"), source_root)
-    if not path.is_file() or path.suffix != ".rpy":
-        return None
-    return _sha256_file(path)
+    path = _decompiled_source(
+        str(usage.get("source_file") or "?"), context.source_root
+    )
+    if path not in context.source_hashes:
+        source_hash = None
+        if path.is_file() and path.suffix == ".rpy":
+            source_hash = _sha256_file(path)
+        context.source_hashes[path] = source_hash
+    return context.source_hashes[path]
 
 
-def _upsert_site(conn: sqlite3.Connection, site: _SiteRow) -> None:
-    existing = conn.execute(
-        "SELECT source_hash FROM sites WHERE site_id = ?", (site.site_id,)
-    ).fetchone()
-    if (
-        existing is not None
-        and existing[0]
-        and site.source_hash
-        and existing[0] != site.source_hash
-    ):
+def _upsert_site(
+    conn: sqlite3.Connection,
+    site: _SiteRow,
+    *,
+    context: IngestContext,
+) -> None:
+    if site.site_id in context.site_hashes:
+        existing_hash = context.site_hashes[site.site_id]
+    else:
+        existing = conn.execute(
+            "SELECT source_hash FROM sites WHERE site_id = ?", (site.site_id,)
+        ).fetchone()
+        if existing is not None:
+            existing_hash = existing[0]
+            context.site_hashes[site.site_id] = existing_hash
+        else:
+            existing_hash = None
+    if existing_hash and site.source_hash and existing_hash != site.source_hash:
         raise ValueError(f"source hash changed for {site.source_file}")
+    if site.site_id in context.site_hashes and (
+        existing_hash is not None or site.source_hash is None
+    ):
+        return
     conn.execute(
         """
         INSERT INTO sites(site_id, source_file, source_line, label, statement, source_hash)
@@ -408,9 +474,10 @@ def _upsert_site(conn: sqlite3.Connection, site: _SiteRow) -> None:
             site.source_hash,
         ),
     )
+    context.site_hashes[site.site_id] = existing_hash or site.source_hash
 
 
-def _usage_site(usage: dict[str, Any], source_root: Path | None = None) -> _SiteRow:
+def _usage_site(usage: dict[str, Any], context: IngestContext) -> _SiteRow:
     statement = str(usage.get("statement") or "unknown")
     source_file = str(usage.get("source_file") or "?")
     line_value = usage.get("line")
@@ -427,7 +494,7 @@ def _usage_site(usage: dict[str, Any], source_root: Path | None = None) -> _Site
         source_line=line,
         label=label,
         statement=statement,
-        source_hash=_usage_source_hash(usage, source_root),
+        source_hash=_usage_source_hash(usage, context),
     )
 
 
@@ -482,17 +549,20 @@ def _match_definition(
     conn: sqlite3.Connection,
     run_id: str,
     usage: dict[str, Any],
+    context: IngestContext,
 ) -> tuple[str | None, list[dict[str, Any]]]:
     candidates: list[dict[str, Any]] = []
     for raw in (usage.get("tag"), usage.get("name")):
         tag = _normalise_tag(str(raw or ""))
         if not tag:
             continue
-        rows = conn.execute(
-            "SELECT definition_id, name, tag, kind FROM definitions WHERE run_id = ? AND tag = ? ORDER BY name",
-            (run_id, tag),
-        ).fetchall()
-        candidates = [dict(row) for row in rows]
+        if tag not in context.definition_candidates:
+            rows = conn.execute(
+                "SELECT definition_id, name, tag, kind FROM definitions WHERE run_id = ? AND tag = ? ORDER BY name",
+                (run_id, tag),
+            ).fetchall()
+            context.definition_candidates[tag] = [dict(row) for row in rows]
+        candidates = context.definition_candidates[tag]
         if candidates:
             break
     if len(candidates) == 1:
@@ -506,11 +576,11 @@ def _upsert_usage(
     run_id: str,
     ordinal: int,
     usage: dict[str, Any],
-    source_root: Path | None,
+    context: IngestContext,
 ) -> int:
-    site = _usage_site(usage, source_root)
-    _upsert_site(conn, site)
-    definition_id, candidates = _match_definition(conn, run_id, usage)
+    site = _usage_site(usage, context)
+    _upsert_site(conn, site, context=context)
+    definition_id, candidates = _match_definition(conn, run_id, usage, context)
     raw_name = str(usage.get("name") or usage.get("tag") or "")
     usage_id = stable_hash(
         {
@@ -585,11 +655,11 @@ def _upsert_error(conn: sqlite3.Connection, run_id: str, record: dict[str, Any])
 def _process_record(
     conn: sqlite3.Connection,
     *,
-    run_id: str,
     record: dict[str, Any],
     counts: dict[str, int],
-    source_root: Path | None,
+    context: IngestContext,
 ) -> None:
+    run_id = context.run_id
     record_type = record.get("type")
     if record_type == "meta":
         _upsert_meta(conn, run_id, record)
@@ -600,10 +670,22 @@ def _process_record(
                 "SELECT COUNT(*) FROM definitions WHERE run_id = ?", (run_id,)
             ).fetchone()[0]
         )
-        definition_id, _key = _upsert_definition(conn, run_id=run_id, ordinal=ordinal, definition=record)
+        definition_id, _key = _upsert_definition(
+            conn,
+            run_id=run_id,
+            ordinal=ordinal,
+            definition=record,
+            context=context,
+        )
         role = _definition_standalone_role(record)
         for state in record.get("states") or []:
-            _upsert_state(conn, definition_id=definition_id, standalone_role=role, state=state)
+            _upsert_state(
+                conn,
+                definition_id=definition_id,
+                standalone_role=role,
+                state=state,
+                context=context,
+            )
             counts["states"] += 1
         counts["image_def"] = ordinal + 1
         counts["definitions"] += 1
@@ -618,7 +700,7 @@ def _process_record(
             run_id=run_id,
             ordinal=ordinal,
             usage=record,
-            source_root=source_root,
+            context=context,
         )
         counts["usage"] = counts["usage"] + 1
     elif record_type == "state":
@@ -653,13 +735,38 @@ def _ensure_source(
     ).fetchone()
 
 
-def ingest_shard(
+def _flush_state_links(conn: sqlite3.Connection, context: IngestContext) -> None:
+    """Write leaf links inside the current record batch's transaction."""
+    if context.state_site_rows:
+        conn.executemany(
+            """
+            INSERT INTO state_sites(state_id, site_id, role, provenance_json)
+            VALUES (?, ?, 'produced_by', ?)
+            ON CONFLICT(state_id, site_id, role) DO NOTHING
+            """,
+            context.state_site_rows,
+        )
+        context.state_site_rows.clear()
+    if context.state_source_rows:
+        conn.executemany(
+            """
+            INSERT INTO state_sources(
+                state_id, ordinal, source, group_name, resolution_status, evidence_json
+            ) VALUES (?, ?, ?, ?, 'unknown', ?)
+            ON CONFLICT(state_id, ordinal, source) DO NOTHING
+            """,
+            context.state_source_rows,
+        )
+        context.state_source_rows.clear()
+
+
+def _ingest_shard(
     conn: sqlite3.Connection,
     run_id: str,
     shard_path: Path,
     *,
-    batch_size: int = DEFAULT_BATCH_SIZE,
-    source_root: Path | None = None,
+    batch_size: int,
+    context: IngestContext,
 ) -> IngestStats:
     """Ingest or resume one NDJSON shard in bounded transactions."""
     if batch_size < 1:
@@ -706,11 +813,11 @@ def ingest_shard(
                             target_label = str(record["target_label"])
                         _process_record(
                             conn,
-                            run_id=run_id,
                             record=record,
                             counts=counts,
-                            source_root=source_root,
+                            context=context,
                         )
+                    _flush_state_links(conn, context)
                     conn.execute(
                         """
                         UPDATE ingest_sources
@@ -729,11 +836,11 @@ def ingest_shard(
                     target_label = str(record["target_label"])
                 _process_record(
                     conn,
-                    run_id=run_id,
                     record=record,
                     counts=counts,
-                    source_root=source_root,
+                    context=context,
                 )
+            _flush_state_links(conn, context)
             conn.execute(
                 """
                 UPDATE ingest_sources
@@ -784,3 +891,31 @@ def ingest_shard(
         byte_offset=offset,
         complete=complete,
     )
+
+
+def ingest_shard(
+    conn: sqlite3.Connection,
+    run_id: str,
+    shard_path: Path,
+    *,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    source_root: Path | None = None,
+    context: IngestContext | None = None,
+) -> IngestStats:
+    """Ingest one shard with an optional run-attempt cache context."""
+    if context is None:
+        context = IngestContext(conn, run_id, source_root)
+    else:
+        context.validate(conn, run_id, source_root)
+    try:
+        return _ingest_shard(
+            conn,
+            run_id,
+            shard_path,
+            batch_size=batch_size,
+            context=context,
+        )
+    except BaseException:
+        # A rolled-back batch may have populated caches with uncommitted rows.
+        context.invalidate()
+        raise

@@ -126,6 +126,49 @@ def test_schema_initializes_and_seeds_narrator(tmp_path: Path) -> None:
     assert narrator["is_system"] == 1
 
 
+def test_canonical_json_fast_paths_match_extended_reference() -> None:
+    from collections import UserDict
+    from collections.abc import Mapping
+
+    from converter.composite.storage.db import canonical_json
+
+    class DictSubclass(dict):
+        pass
+
+    class ListSubclass(list):
+        pass
+
+    def reference(value: object) -> object:
+        if isinstance(value, Mapping):
+            return {str(key): reference(item) for key, item in value.items()}
+        if isinstance(value, (set, frozenset)):
+            return sorted((reference(item) for item in value), key=repr)
+        if isinstance(value, (list, tuple)):
+            return [reference(item) for item in value]
+        if isinstance(value, Path):
+            return str(value)
+        return value
+
+    payload = {
+        "scalars": [None, True, False, 0, -2, 1.5, "text"],
+        "exact_containers": ([1, {"nested"}], {"set", "values"}),
+        "subclasses": [
+            DictSubclass({3: [Path("game/a.rpy")]}),
+            ListSubclass([1, 2, 3]),
+        ],
+        "mapping": UserDict({"path": Path("game/b.rpy")}),
+        "non_string_keys": {10: "ten", 2: "two", None: "none", True: "bool"},
+    }
+    expected = json.dumps(
+        reference(payload),
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    )
+    assert canonical_json(payload) == expected
+
+
 def test_ingest_preserves_stable_ordered_visual_keys(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     shard = _write_shard(tmp_path / "shard.ndjson", _sample_records())
@@ -2584,6 +2627,242 @@ def test_ingest_records_decompiled_source_hashes(tmp_path: Path) -> None:
         "SELECT source_hash FROM sites WHERE source_file = 'game/a.rpy'"
     ).fetchone()[0]
     assert recorded == hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+def test_ingest_context_hashes_each_usage_source_once_across_shards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from converter.composite.storage import ingest as ingest_module
+
+    conn = _new_db(tmp_path)
+    game = tmp_path / "game"
+    game.mkdir()
+    source = game / "a.rpy"
+    source.write_text("label start:\n    show ha hb1\n", encoding="utf-8")
+    records = _sample_records()
+    usages = []
+    for line in (10, 11, 12):
+        usage = dict(records[2])
+        usage["line"] = line
+        usages.append(usage)
+    first_shard = _write_shard(tmp_path / "first.ndjson", records[:2] + usages)
+    supplied = dict(records[2])
+    supplied["line"] = 13
+    supplied["source_hash"] = "supplied-hash"
+    computed = dict(records[2])
+    computed["line"] = 14
+    second_shard = _write_shard(
+        tmp_path / "second.ndjson", [supplied, computed]
+    )
+
+    original_hash = ingest_module._sha256_file
+    hashed_paths: list[Path] = []
+
+    def counted_hash(path: Path) -> str:
+        hashed_paths.append(path)
+        return original_hash(path)
+
+    monkeypatch.setattr(ingest_module, "_sha256_file", counted_hash)
+    context = ingest_module.IngestContext(conn, "run", game)
+    assert ingest_module.ingest_shard(
+        conn,
+        "run",
+        first_shard,
+        source_root=game,
+        context=context,
+    ).complete
+    assert ingest_module.ingest_shard(
+        conn,
+        "run",
+        second_shard,
+        source_root=game,
+        context=context,
+    ).complete
+
+    assert hashed_paths.count(source.resolve()) == 1
+    supplied_site = conn.execute(
+        "SELECT source_hash FROM sites WHERE source_file = 'game/a.rpy' AND source_line = 13"
+    ).fetchone()
+    assert supplied_site[0] == "supplied-hash"
+
+
+def test_ingest_context_invalidates_negative_definition_lookup(tmp_path: Path) -> None:
+    records = _sample_records()
+    before = dict(records[2])
+    after = dict(records[2])
+    after["line"] = 11
+    shard = _write_shard(
+        tmp_path / "late-definition.ndjson",
+        [records[0], before, records[1], after],
+    )
+    conn = _new_db(tmp_path)
+
+    assert ingest_shard(conn, "run", shard).complete
+    statuses = conn.execute(
+        """
+        SELECT st.source_line, du.status FROM definition_usages du
+        JOIN sites st ON st.site_id = du.site_id
+        ORDER BY st.source_line
+        """
+    ).fetchall()
+    assert [tuple(row) for row in statuses] == [
+        (10, "unmapped-definition"),
+        (11, "pending"),
+    ]
+
+
+def test_ingest_context_preserves_site_hash_rules(tmp_path: Path) -> None:
+    from converter.composite.storage import ingest as ingest_module
+
+    records = _sample_records()
+    usages = []
+    for line, source_hash in (
+        (10, "first-hash"),
+        (10, None),
+        (11, None),
+        (11, "filled-hash"),
+    ):
+        usage = dict(records[2])
+        usage["line"] = line
+        usage["source_hash"] = source_hash
+        usages.append(usage)
+    shard = _write_shard(tmp_path / "site-hashes.ndjson", records[:2] + usages)
+    conn = _new_db(tmp_path)
+    context = ingest_module.IngestContext(conn, "run", None)
+    assert ingest_module.ingest_shard(
+        conn, "run", shard, context=context
+    ).complete
+    hashes = conn.execute(
+        """
+        SELECT source_line, source_hash FROM sites
+        WHERE source_file = 'game/a.rpy' ORDER BY source_line
+        """
+    ).fetchall()
+    assert [tuple(row) for row in hashes] == [
+        (10, "first-hash"),
+        (11, "filled-hash"),
+    ]
+
+    conflicting = dict(records[2])
+    conflicting["source_hash"] = "changed-hash"
+    conflict_shard = _write_shard(tmp_path / "conflict.ndjson", [conflicting])
+    with pytest.raises(ValueError, match="source hash changed"):
+        ingest_module.ingest_shard(
+            conn, "run", conflict_shard, context=context
+        )
+    with pytest.raises(RuntimeError, match="invalid after a failed ingestion"):
+        ingest_module.ingest_shard(
+            conn, "run", conflict_shard, context=context
+        )
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "committed_records"),
+    [(1, 2), (3, 0)],
+)
+def test_ingest_context_rollback_resume_matches_uninterrupted(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    batch_size: int,
+    committed_records: int,
+) -> None:
+    from converter.composite.storage import ingest as ingest_module
+
+    game = tmp_path / "game"
+    game.mkdir()
+    (game / "a.rpy").write_text("label start:\n", encoding="utf-8")
+    shard = _write_shard(tmp_path / "resume.ndjson", _sample_records())
+    resumed_conn = _new_db(tmp_path, "resumed.sqlite")
+    context = ingest_module.IngestContext(resumed_conn, "run", game)
+    original_usage = ingest_module._upsert_usage
+
+    def fail_usage(*args: object, **kwargs: object) -> None:
+        raise RuntimeError("injected batch failure")
+
+    monkeypatch.setattr(ingest_module, "_upsert_usage", fail_usage)
+    with pytest.raises(RuntimeError, match="injected batch failure"):
+        ingest_module.ingest_shard(
+            resumed_conn,
+            "run",
+            shard,
+            batch_size=batch_size,
+            source_root=game,
+            context=context,
+        )
+    source = resumed_conn.execute(
+        "SELECT byte_offset, records_read, complete FROM ingest_sources"
+    ).fetchone()
+    assert source["records_read"] == committed_records
+    assert (source["byte_offset"] > 0) is (committed_records > 0)
+    assert source["complete"] == 0
+    assert context.state_site_rows == []
+    assert context.state_source_rows == []
+    assert resumed_conn.execute(
+        "SELECT COUNT(*) FROM sites WHERE source_file = 'game/a.rpy'"
+    ).fetchone()[0] == 0
+    with pytest.raises(RuntimeError, match="invalid after a failed ingestion"):
+        ingest_module.ingest_shard(
+            resumed_conn,
+            "run",
+            shard,
+            source_root=game,
+            context=context,
+        )
+
+    monkeypatch.setattr(ingest_module, "_upsert_usage", original_usage)
+    resumed = ingest_module.ingest_shard(
+        resumed_conn,
+        "run",
+        shard,
+        source_root=game,
+        context=ingest_module.IngestContext(resumed_conn, "run", game),
+    )
+    assert resumed.complete
+    assert resumed.records_read == len(_sample_records())
+
+    control_conn = _new_db(tmp_path, "control.sqlite")
+    assert ingest_module.ingest_shard(
+        control_conn, "run", shard, source_root=game
+    ).complete
+    for table, order_column in (
+        ("definitions", "definition_id"),
+        ("states", "state_id"),
+        ("sites", "site_id"),
+        ("state_sites", "state_id, site_id, role"),
+        ("state_sources", "state_id, ordinal, source"),
+        ("definition_usages", "usage_id"),
+        ("errors", "error_id"),
+        ("ingest_sources", "path"),
+    ):
+        resumed_rows = resumed_conn.execute(
+            f"SELECT * FROM {table} ORDER BY {order_column}"
+        ).fetchall()
+        control_rows = control_conn.execute(
+            f"SELECT * FROM {table} ORDER BY {order_column}"
+        ).fetchall()
+        assert [dict(row) for row in resumed_rows] == [
+            dict(row) for row in control_rows
+        ]
+
+
+def test_batched_state_links_preserve_duplicate_rules(tmp_path: Path) -> None:
+    records = _sample_records()
+    state = records[1]["states"][0]
+    records[1]["states"] = [state]
+    provenance = state["produced_by"][0]
+    state["produced_by"] = [provenance, provenance]
+    component = state["components"][0]
+    state["components"] = [component, component]
+    shard = _write_shard(tmp_path / "duplicate-links.ndjson", records)
+    conn = _new_db(tmp_path)
+
+    assert ingest_shard(conn, "run", shard, batch_size=100).complete
+    assert conn.execute("SELECT COUNT(*) FROM state_sites").fetchone()[0] == 1
+    # Repeated source artwork at distinct ordinals remains distinct.
+    assert conn.execute("SELECT COUNT(*) FROM state_sources").fetchone()[0] == 2
+    checks = database_checks(conn)
+    assert checks.integrity == "ok"
+    assert checks.foreign_key_violations == ()
 
 
 def test_v1_database_is_migrated_with_usage_output_links(tmp_path: Path) -> None:

@@ -20,6 +20,9 @@ from typing import Any
 from .evidence import execution_witness_aliases
 from .schema import SCHEMA_SQL, SCHEMA_VERSION
 
+_JSON_SCALAR_TYPES = frozenset({str, int, float, bool, type(None)})
+_JSON_SEQUENCE_TYPES = frozenset({list, tuple})
+
 
 @dataclass(frozen=True)
 class RunInfo:
@@ -43,6 +46,13 @@ class FinalizeResult:
 
 
 def _jsonable(value: Any) -> Any:
+    value_type = type(value)
+    if value_type in _JSON_SCALAR_TYPES:
+        return value
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if value_type in _JSON_SEQUENCE_TYPES:
+        return [_jsonable(v) for v in value]
     if isinstance(value, Mapping):
         return {str(k): _jsonable(v) for k, v in value.items()}
     if isinstance(value, (set, frozenset)):
