@@ -30,11 +30,11 @@ Static source inventory:
 
 | Group | Files | Test functions | Inferred collected cases |
 |-------|------:|---------------:|-------------------------:|
-| Composite | 22 | 399 | 415 |
+| Composite | 23 | 401 | 417 |
 | Core/decompile/CLI | 7 | 30 | 49 |
-| **Total** | **29** | **429** | **464** |
+| **Total** | **30** | **431** | **466** |
 
-The current suite contains **464 tests**. A normal host run passed **446** and skipped **18** engine-gated tests in 5.87 seconds; engine tests remain collected but do not execute without `RUN_ENGINE_SMOKE`.
+The current suite contains **466 tests**. A normal host run passed **448** and skipped **18** engine-gated tests; engine tests remain collected but do not execute without `RUN_ENGINE_SMOKE`.
 
 ### Composite test groups
 
@@ -43,7 +43,7 @@ The current suite contains **464 tests**. A normal host run passed **446** and s
 | Storage and lifecycle | `test_composite_storage.py` | Schema, foreign keys, resumable ingest, finalization, matrix refresh, storage CLI |
 | Planning and integrity | `test_composite_merge.py`, `test_composite_integrity.py`, `test_composite_integrity_pipeline.py` | State planning, usage mapping, integrity/standalone policy, regression packs |
 | Rendering and identity | `test_composite_fingerprint.py`, `test_composite_renderer.py`, `test_composite_parity.py` | Ordered visual identity, transforms, z-order, structural negative controls |
-| Generation and caches | `test_composite_generator.py`, `test_composite_runtime_export.py` | Synthetic generation, shard reuse, hook contracts, cache isolation and integrity |
+| Generation and caches | `test_composite_generator.py`, `test_composite_runtime_export.py`, `test_composite_workflow.py` | Synthetic generation, shard reuse, hook contracts, cache isolation, replay staging, cleanup, and review classification |
 | Application | `test_composite_apply.py`, `test_composite_apply_cli.py`, `test_composite_game_apply.py` | Matrix application, dry-run default, per-file replacement/backup, idempotence, blockers |
 | Dispatch and screens | `test_composite_dispatch.py`, `test_composite_attributes.py`, `test_composite_screens.py` | Exact dispatch, aliases, frontiers, screen wrappers, native fallback, real compile |
 | Exploration | `test_composite_explorer_spike.py`, `test_composite_explorer_vertical_slice.py`, `test_composite_playthrough_smoke.py` | Checkpoint protocol, bounded real route, witness records, explicit non-coverage claims |
@@ -81,7 +81,7 @@ Host tests generally avoid real game assets, but not every test avoids `src/renp
 - No Python coverage plugin, configuration, report, or numeric threshold is configured.
 - Required quality gates are pytest, Ruff, and mypy (`mise run check`, `CONTRIBUTING.md`, CI).
 - Runtime words such as `coverage` and `coverage_partial` describe explored game/visual states, not Python code coverage.
-- Three schema-v6 regressions cover normalized dispatch deduplication/public export parity, legacy-v5 fallback/refresh, and compact application loading. The integration task still selects 88 cases as described above.
+- Three schema-v6 regressions cover normalized dispatch deduplication/public export parity, legacy-v5 fallback/refresh, and compact application loading. Two workflow regressions cover replay staging/cleanup scope and review classification. The integration task still selects 88 cases as described above.
 - Known gaps: no real archive/decompile E2E, no full-game E2E, no CI engine execution, no full real-game application-plus-compile test, and no Python coverage metric. [ASK USER: should Python coverage reporting and a threshold be added?]
 
 ## 6) Testing Conventions and Safety Rules

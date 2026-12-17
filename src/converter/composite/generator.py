@@ -733,8 +733,9 @@ class CompositeGenerator:
 
         merge_t0 = time.monotonic()
         # partial_shard (above) guarantees shard_path is set on this path.
-        shard = load_shard(result.shard_path)  # type: ignore[arg-type]
-        composites, tag_summaries = plan_composites(shard, gui_filter=gui_filter)
+        with loading("Planning composites from execution evidence"):
+            shard = load_shard(result.shard_path)  # type: ignore[arg-type]
+            composites, tag_summaries = plan_composites(shard, gui_filter=gui_filter)
         timings["merge_s"] = round(time.monotonic() - merge_t0, 2)
 
         playthrough_info: dict[str, Any] = {"enabled": bool(playthrough)}
@@ -743,7 +744,11 @@ class CompositeGenerator:
         replay_states_total = 0
         replay_errors = 0
         replayed_shards: list[str] = []
-        for replay_path in playthrough_shards or ():
+        for replay_path in progress_bar(
+            playthrough_shards or (),
+            desc="Replaying witnesses",
+            unit="shard",
+        ):
             replay_states, _replay_meta, replay_errors_list = read_playthrough_shard(
                 replay_path
             )
@@ -1710,8 +1715,10 @@ class CompositeGenerator:
             "integrity_validator": INTEGRITY_VALIDATOR_VERSION,
             "playthrough_shards": [
                 shard_identity(path)
-                for path in sorted(
-                    playthrough_shards or (), key=lambda item: str(item)
+                for path in progress_bar(
+                    sorted(playthrough_shards or (), key=lambda item: str(item)),
+                    desc="Hashing witnesses",
+                    unit="shard",
                 )
             ],
         }

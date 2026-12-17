@@ -3,16 +3,31 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
 import typer
 
-from cli import console, error, kv, loading, rule, success, warning
+from cli import (
+    Choice,
+    confirm,
+    console,
+    error,
+    info,
+    is_interactive,
+    kv,
+    loading,
+    rule,
+    select,
+    success,
+    warning,
+)
 
 from .generator import CompositeGenerator
 from .gui_filter import GUI_FILTER_MODES
 from .runtime_export import DEFAULT_TIMEOUT_S
+from .workflow import clean_generated, print_run_review, replay_sources
 
 app = typer.Typer(add_completion=False, help="Generate composites/sprites from staged Ren'Py game scripts.")
 
@@ -129,6 +144,26 @@ def main(
         "--export-json/--no-export-json",
         help="Write legacy JSON manifests/reports for inspection (default off; SQLite is authoritative).",
     ),
+    resume: bool = typer.Option(
+        False,
+        "--resume",
+        help="Replay the current run's preserved introspection and witness shards.",
+    ),
+    review: bool = typer.Option(
+        False,
+        "--review",
+        help="Review errors, associations, and usage gaps without generating.",
+    ),
+    clean_only: bool = typer.Option(
+        False,
+        "--clean-only",
+        help="Remove generated composites/reports without generating.",
+    ),
+    cold: bool = typer.Option(
+        False,
+        "--cold",
+        help="Also remove composite-cache before generating (cannot be combined with --resume).",
+    ),
     allow_static_fallback: bool = typer.Option(
         False,
         "--allow-static-fallback/--no-allow-static-fallback",
@@ -140,10 +175,50 @@ def main(
     ),
 ) -> None:
     try:
+        if len(sys.argv) == 1 and is_interactive():
+            raise typer.Exit(_interactive(config))
+        if resume and cold:
+            raise typer.BadParameter("--resume and --cold cannot be used together")
+        if resume and (introspection_shard is not None or playthrough_shards):
+            raise typer.BadParameter(
+                "--resume supplies preserved shards; do not also pass shard options"
+            )
+        if cold and (introspection_shard is not None or playthrough_shards):
+            raise typer.BadParameter("--cold does not reuse evidence shards")
+        if review and clean_only:
+            raise typer.BadParameter("--review and --clean-only cannot be used together")
+        gen = CompositeGenerator.from_config(config)
+        if review:
+            print_run_review(gen.config.report_dir / "matrix.sqlite")
+            return
+        if clean_only:
+            removed = clean_generated(gen.config, include_cache=cold)
+            if removed:
+                success(f"Removed {len(removed)} generated location(s)")
+                for path in removed:
+                    info(str(path))
+            else:
+                info("No generated composite output needed cleaning")
+            return
+        if cold:
+            clean_generated(gen.config, include_cache=True)
+            info("Removed previous composite outputs/reports and cold-run caches")
+        if resume:
+            preserved = replay_sources(gen.config)
+            introspection_shard = preserved.introspection_shard
+            playthrough_shards = list(preserved.playthrough_shards)
+            playthrough = False
+            info(
+                f"Resume mode: replaying {len(playthrough_shards)} preserved witness shard(s); "
+                "no new playthrough capture"
+            )
+        elif cold:
+            info("Cold mode: generating without previous outputs or caches")
+        else:
+            info("Warm mode: reusing compatible caches and captured evidence")
         if gui_filter not in GUI_FILTER_MODES:
             error("--gui-filter must be one of: " + ", ".join(GUI_FILTER_MODES))
             raise typer.Exit(code=2)
-        gen = CompositeGenerator.from_config(config)
         target_stores = _parse_target_assignments(target_assignments)
         if introspection_shard is not None and mode != "both":
             error("--introspection-shard requires --mode both")
@@ -189,6 +264,99 @@ def main(
     except Exception as exc:
         error(str(exc))
         raise typer.Exit(code=1) from exc
+
+
+def _generation_exit_code(summary: dict[str, Any]) -> int:
+    if summary.get("engine") == "runtime-bench":
+        _print_bench(summary)
+        return 0
+    if summary.get("composites_errored") or summary.get("engine") == "runtime-failed":
+        return 1
+    return int(bool(summary.get("playthrough_strict_failed")))
+
+
+def _interactive(config: Path | None) -> int:
+    """Task-oriented menu matching the decompile CLI's interaction style."""
+    gen = CompositeGenerator.from_config(config)
+    rule("Composite")
+    choice = select(
+        "Choose an action",
+        choices=[
+            Choice(
+                title="Resume/replay preserved evidence (fast)",
+                value="resume",
+                shortcut_key="r",
+            ),
+            Choice(title="Generate with current caches", value="warm", shortcut_key="w"),
+            Choice(title="Review latest run", value="review", shortcut_key="v"),
+            Choice(
+                title="Clean outputs and caches, then cold regenerate",
+                value="cold",
+                shortcut_key="c",
+            ),
+            Choice(title="Clean generated outputs only", value="clean", shortcut_key="d"),
+            Choice(title="Exit", value="quit", shortcut_key="x"),
+        ],
+        default="resume",
+        use_shortcuts=True,
+    )
+    if choice is None or choice == "quit":
+        info("Cancelled. No composite action was started.")
+        return 0
+    if choice == "review":
+        print_run_review(gen.config.report_dir / "matrix.sqlite")
+        return 0
+    if choice == "clean":
+        approved = confirm(
+            "Remove generated composites and reports (caches will be kept)?",
+            default=False,
+        )
+        if not approved:
+            info("Cancelled. No generated files were removed.")
+            return 0
+        removed = clean_generated(gen.config)
+        success(f"Removed {len(removed)} generated location(s)")
+        return 0
+
+    gui_filter = select(
+        "GUI filtering mode",
+        choices=list(GUI_FILTER_MODES),
+        default="all",
+    )
+    if gui_filter is None:
+        info("Cancelled. No composite action was started.")
+        return 0
+    if choice == "cold":
+        approved = confirm(
+            "Remove generated composites/reports AND all cold-run caches?",
+            default=False,
+        )
+        if not approved:
+            info("Cancelled. No generated files or caches were removed.")
+            return 0
+        clean_generated(gen.config, include_cache=True)
+
+    introspection_shard = None
+    witnesses: tuple[Path, ...] = ()
+    if choice == "resume":
+        preserved = replay_sources(gen.config)
+        introspection_shard = preserved.introspection_shard
+        witnesses = preserved.playthrough_shards
+    info(
+        f"Starting {choice} generation with GUI filter '{gui_filter}'"
+        + (f" and {len(witnesses)} preserved witness shard(s)" if choice == "resume" else "")
+    )
+    summary = gen.run(
+        mode="both",
+        clean=True,
+        workers=16,
+        playthrough=choice != "resume",
+        playthrough_shards=witnesses,
+        gui_filter=gui_filter,
+        introspection_shard=introspection_shard,
+        export_json=False,
+    )
+    return _generation_exit_code(summary)
 
 
 def _parse_target_assignments(

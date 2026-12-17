@@ -17,7 +17,8 @@
 
 | Path | Responsibility |
 |------|----------------|
-| `__main__.py` | `python -m converter.composite` CLI |
+| `__main__.py` | `python -m converter.composite` CLI and interactive task menu |
+| `workflow.py` | Resume/replay, review, and cleanup workflows |
 | `config.py`, `models.py` | Run configuration and shared dataclasses |
 | `parser.py` | Staged Ren'Py image/displayable parsing |
 | `generator.py` | End-to-end orchestration: introspection, replay, render, cache, manifests |

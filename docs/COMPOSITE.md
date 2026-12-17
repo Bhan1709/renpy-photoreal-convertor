@@ -24,7 +24,33 @@ uv run ruff check
 uv run mypy src/
 ```
 
-For a genuinely cold run, remove generated `composites/` and `composite-cache/` directories first. The CLI's `--clean` removes outputs/reports but deliberately preserves caches.
+For a genuinely cold run, use `--cold` (or remove generated `composites/` and `composite-cache/` directories first). The CLI's ordinary `--clean` removes outputs/reports but deliberately preserves caches.
+
+## Task-oriented CLI
+
+Running `python -m converter.composite` or `mise run composite` without arguments opens an interactive menu modeled on the decompile CLI:
+
+- **Resume/replay preserved evidence (fast):** reuse the current introspection and all preserved witness shards.
+- **Generate with current caches:** warm generation without explicit shard replay.
+- **Review latest run:** inspect lifecycle, emitted outputs, errors, character links, dialogue coverage, and usage gaps.
+- **Clean outputs and caches, then cold regenerate:** full reset after interruption or stale evidence.
+- **Clean generated outputs only:** preserve caches for a later resume.
+- **GUI filtering:** choose `all`, `assets`, `standard`, `engine`, or `off` before generation.
+
+Scriptable equivalents:
+
+```bash
+python -m converter.composite --resume
+python -m converter.composite --review
+python -m converter.composite --clean-only
+python -m converter.composite --cold
+```
+
+Review output is read from SQLite, not legacy JSON. It distinguishes composite errors, unmatched character image tags, dialogue association coverage, and blocked/unresolved usage lines. Report-local witness shards are staged before cleanup so resume cannot delete its own evidence.
+
+### Rich presentation
+
+The shared Catppuccin CLI theme provides spinners for evidence planning, SQL ingestion/finalization, review loading, and cleanup. Bounded witness work uses Rich progress bars for staging, hashing, replay, and ingestion. Workflow messages identify resume, warm, and cold modes so the cost of each path is clear. Non-TTY execution suppresses animated output and keeps script-friendly logs.
 
 ## Normalized SQLite schema v6
 

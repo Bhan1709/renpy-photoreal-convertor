@@ -80,6 +80,10 @@ Output-resolution ledger and apply_ready decision
 8. **Application planning.** The substitution matrix chooses direct images, complete dispatchers, screen wrappers, native retention, or nonvisual no-ops. A dry-run plans source edits but writes nothing by default.
 9. **Closure.** Every output is classified as emitted or one of several explicit native/inventory classes. `application-gap` means an unexplained valid output with no mapping and should be zero for a closed application.
 
+### User-facing workflow
+
+`python -m converter.composite` opens an interactive task menu when attached to a terminal. `workflow.py` keeps the user operations separate from the generator internals: fast resume/replay, warm generation, SQLite review, cold regeneration, and output-only cleanup. `--resume`, `--review`, `--clean-only`, and `--cold` provide the same operations for scripts. GUI filtering and optional JSON export remain explicit choices. Shared Rich helpers provide spinners for indeterminate stages and progress bars for bounded witness work; non-TTY logs suppress animation.
+
 ## 3) The important identities
 
 ### 3.1 Definition identity

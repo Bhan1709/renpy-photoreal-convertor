@@ -46,10 +46,25 @@ inspection exports.
 ## Usage
 
 ```bash
-python -m converter.composite
+python -m converter.composite                 # interactive task menu
+python -m converter.composite --resume        # fast replay of preserved evidence
+python -m converter.composite --review        # errors/associations/usage gaps
+python -m converter.composite --clean-only    # remove outputs, keep caches
+python -m converter.composite --cold          # clear outputs and caches, then generate
 python -m converter.composite --config src/converter/config.json
 mise run composite
 ```
+
+The interactive menu mirrors the decompile CLI: resume/replay, warm generation,
+review, cold regeneration, and output-only cleanup. GUI filtering is a
+first-class prompt (`all`, `assets`, `standard`, `engine`, `off`). Resume stages
+report-local witness shards before `--clean`, so cleanup cannot delete evidence
+before it is replayed.
+
+Rich presentation uses the shared Catppuccin theme: spinners for evidence
+planning, SQL ingestion/finalization, review loading, and cleanup; progress bars
+for witness staging, hashing, replay, and ingestion. Non-TTY runs keep plain,
+script-friendly logs without animated output.
 
 ### Fast regeneration and resume
 

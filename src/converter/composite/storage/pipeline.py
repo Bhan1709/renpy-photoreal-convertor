@@ -9,6 +9,8 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
+from cli import loading, progress_bar
+
 from .db import (
     canonical_json,
     connect,
@@ -59,18 +61,27 @@ def persist_runtime_run(
         ).fetchone()
         if existing is None:
             create_run(conn, provider="runtime", run_id=run_id, options=options)
-        shard_stats = ingest_shard(
-            conn, run_id, shard_path, source_root=game_folder
-        )
-        playthrough_stats = [
-            ingest_shard(conn, run_id, witness_path, source_root=game_folder)
-            for witness_path in playthrough_shards
-        ]
-        manifest_stats = ingest_composites_payload(
-            conn, run_id, composite_payload, game_folder=game_folder
-        )
-        matrix = refresh_substitution_matrix(conn, run_id, game_folder=game_folder)
-        finalized = finalize_run(conn, run_id)
+        with loading("Ingesting introspection evidence into SQLite"):
+            shard_stats = ingest_shard(
+                conn, run_id, shard_path, source_root=game_folder
+            )
+        playthrough_stats = []
+        for witness_path in progress_bar(
+            playthrough_shards,
+            desc="Ingesting witnesses",
+            unit="shard",
+        ):
+            playthrough_stats.append(
+                ingest_shard(conn, run_id, witness_path, source_root=game_folder)
+            )
+        with loading("Ingesting composite manifest into SQLite"):
+            manifest_stats = ingest_composites_payload(
+                conn, run_id, composite_payload, game_folder=game_folder
+            )
+        with loading("Refreshing substitution matrix"):
+            matrix = refresh_substitution_matrix(conn, run_id, game_folder=game_folder)
+        with loading("Finalizing run and compacting SQLite"):
+            finalized = finalize_run(conn, run_id)
         metrics_row = conn.execute(
             "SELECT metrics_json FROM runs WHERE run_id = ?", (run_id,)
         ).fetchone()
@@ -103,8 +114,9 @@ def persist_runtime_run(
                 "UPDATE runs SET options_json = ?, metrics_json = ? WHERE run_id = ?",
                 (canonical_json(options), canonical_json(metrics), run_id),
             )
-        conn.execute("ANALYZE")
-        conn.execute("VACUUM")
+        with loading("Compacting SQLite database"):
+            conn.execute("ANALYZE")
+            conn.execute("VACUUM")
         checks = database_checks(conn)
     finally:
         conn.close()
