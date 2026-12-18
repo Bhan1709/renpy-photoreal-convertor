@@ -250,6 +250,29 @@ def test_persistent_guard_references_are_cached() -> None:
     assert "refs = tuple(_ce_persistent_re.findall(key))" in body
 
 
+def test_assignment_plans_cache_only_static_work() -> None:
+    plan = HOOK_RPY.split("def _ce_assignment_plan(n):", 1)[1].split(
+        "def _ce_apply_assignments(", 1
+    )[0]
+    apply = HOOK_RPY.split("def _ce_apply_assignments(", 1)[1].split(
+        "def _ce_snap_fp(", 1
+    )[0]
+    assert "_ce_assignment_plan_cache" in plan
+    assert "renpy.python.py_eval" in plan
+    assert "for entry in _ce_assignment_plan(n):" in apply
+    assert "src.splitlines()" not in apply
+    assert "_ce_random_candidates(_rhs)" in apply
+    assert "_ce_eval_assign(_var, _op, _rhs, vm)" in apply
+
+
+def test_trail_atoms_are_cached_per_ast_node() -> None:
+    body = HOOK_RPY.split("def _ce_trail_atom(n):", 1)[1].split(
+        "defaults_applied = 0", 1
+    )[0]
+    assert "_ce_trail_atom_cache" in body
+    assert "trail0[-13:] + (_ce_trail_atom(node),)" in body
+
+
 def test_carried_seed_requires_the_button_to_be_on_screen() -> None:
     """A button that only exists under `if photoUIActive:` cannot be
     clicked where that condition fails, so the store the click carries
@@ -504,7 +527,7 @@ def test_random_rhs_enumerates_bounded_candidates() -> None:
 
 
 def test_random_candidates_wire_into_assignments() -> None:
-    body = HOOK_RPY.split("_tgt = _ce_assign_target(line)", 1)[1].split(
+    body = HOOK_RPY.split("_kind, _var, _op, _rhs = entry", 1)[1].split(
         "new_zero_run = set(zero_run)", 1
     )[0]
     assert "_ce_random_candidates(_rhs) if _op == \"=\" else None" in body
@@ -899,7 +922,7 @@ def test_hook_collects_art_guards_for_the_review() -> None:
     assert 'getattr(node, "name", "") in ("add", "image")' in HOOK_RPY
     assert 'rec["art_guards"] = _art_guards' in HOOK_RPY
     # A new hook capability ships with a new hook version marker.
-    assert HOOK_VERSION == "v11.7-static-hotspots"
+    assert HOOK_VERSION == "v11.8-static-assignment"
 
 
 def test_say_branch_installs_path_state_before_attribute_mutation() -> None:
@@ -969,8 +992,9 @@ def test_walk_trail_is_bounded_to_emitted_provenance() -> None:
     """Only trail[-14:] is ever read; appending to an unbounded tuple copied
     the whole trail on every step of every path (quadratic over long
     labels)."""
-    body = HOOK_RPY.split("node_trail = trail0[-13:]", 1)[1][:400]
-    assert "node.__class__.__name__" in body
+    body = HOOK_RPY.split("def _ce_trail_atom(n):", 1)[1][:700]
+    assert "n.__class__.__name__" in body
+    assert "node_trail = trail0[-13:] + (_ce_trail_atom(node),)" in HOOK_RPY
 
 
 def test_processed_queue_prefix_is_released() -> None:

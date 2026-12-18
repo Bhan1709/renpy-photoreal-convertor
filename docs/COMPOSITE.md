@@ -95,7 +95,7 @@ Parent `states` and `definition_usages` rows are also batched, with ordinal coun
 
 Matrix refresh now prepares usage-independent dispatch/base/rendered collections once per definition rather than once per usage. Invalid, rendered, and unknown match candidates are also indexed by source line while retaining original ordering and the full label/source predicate. Component resolution uses a cached path-suffix index, and the game-file census uses an exactly equivalent prefix-based `os.scandir` walk. The production matrix profile fell from **44.385s to 3.137s (-92.9%)** across these changes. The complete public-matrix digest, including dispatch, same-site evidence, selected paths, and native fallbacks, remained identical.
 
-Cold introspection now avoids duplicate carry serialization, duplicate-action guard scans, and repeated persistent-reference regex scans. In matched seed-0 cold runs with fresh caches and unchanged exploration settings, host duration improved from **639.41s to 605.49s (-5.3%)**. Walk steps, carried/cap counters, coverage flags, and the ordered address-normalized non-meta shard digest all matched exactly.
+Cold introspection now avoids duplicate carry serialization, duplicate-action guard scans, and repeated persistent-reference regex scans. Per-node assignment plans pre-evaluate only grammar-proven literals, and static trail atoms are cached while all path-dependent assignment logic remains live. Matched seed-0 cold runs with fresh caches and unchanged exploration settings improved host duration from **639.41s to 600.43s (-6.1%)** across these slices. Walk steps, carried/cap counters, and coverage flags matched exactly. Non-meta comparisons normalized object addresses and, where applicable, the game's explicit `time.localtime()` day value.
 
 ## Current apply-ready snapshot
 
@@ -137,7 +137,7 @@ Do not treat an older JSON readiness verdict as authoritative when it disagrees 
 
 ## Validation
 
-- 462 host tests passed; 18 engine-gated tests skipped; 88 engine-backed integration tests passed.
+- 464 host tests passed; 18 engine-gated tests skipped; 88 engine-backed integration tests passed.
 - Ruff and mypy pass.
 - SQLite integrity and foreign-key checks pass.
 - Application behavior was verified before the cold cleanup with the same application ID, zero blockers/gaps, and `written=false`.
