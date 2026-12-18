@@ -16,7 +16,10 @@ mise run test                 # uv run pytest
 mise run test-integration     # opt-in Ren'Py engine-backed selection
 mise run check                # pytest -q, ruff check, mypy src/
 uv run pytest tests/test_composite_storage.py
+uv run pytest tests/test_composite_main.py
 ```
+
+`tests/test_composite_main.py` isolates every composite CLI flag and interactive action with a fake generator, including all GUI modes and invalid combinations. Real CLI verification used separate gitignored output roots for cold introspection, cleanup, resume/benchmark, and full resume with JSON export; production outputs were not cleaned or rewritten. The full benchmark path also has a regression ensuring `runtime-bench` never enters the runtime-failure log path.
 
 CI runs Ruff, mypy, and the normal pytest suite on Ubuntu. It does **not** set `RUN_ENGINE_SMOKE` or invoke `mise run test-integration`, so engine-backed tests are skipped in CI. Evidence: `.github/workflows/ci.yml`.
 

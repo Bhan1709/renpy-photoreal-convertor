@@ -597,7 +597,7 @@ class CompositeGenerator:
                 introspection_shard=introspection_shard,
                 export_json=export_json,
             )
-            if summary.get("engine") == "runtime":
+            if summary.get("engine") in ("runtime", "runtime-bench"):
                 return summary
             # The static pipeline is the old best-effort parser: less
             # faithful (no runtime grounding, no provenance) and slow. It is

@@ -137,7 +137,7 @@ Do not treat an older JSON readiness verdict as authoritative when it disagrees 
 
 ## Validation
 
-- 464 host tests passed; 18 engine-gated tests skipped; 88 engine-backed integration tests passed.
+- 513 host tests passed; 18 engine-gated tests skipped. The CLI matrix covers every flag and interactive action; real cold introspection, cleanup, resume/benchmark, and full resume/export paths were also verified.
 - Ruff and mypy pass.
 - SQLite integrity and foreign-key checks pass.
 - Application behavior was verified before the cold cleanup with the same application ID, zero blockers/gaps, and `written=false`.
