@@ -479,7 +479,7 @@ Storage `canonical_json` returns exact scalar types immediately and bypasses abs
 
 Parent `states` and `definition_usages` rows are buffered in the same batch flush. Their ordinals initialize from table cardinality once per record type per batch and then advance in record order; definitions and sites remain immediate for matching and foreign keys. With all ingestion optimizations, the real introspection-shard profile improved from **43.825s to 14.095s (-67.8%)**. Batch-size-1/100000 and rollback/resume comparisons preserve complete table digests.
 
-Matrix refresh hoists usage-independent work into `prepared_definition_states`: GUI-empty filtering, dispatch-row selection, registry-base selection, and rendered-output selection occur once per definition. Per-usage matching and dispatch decisions still run in their original order, and unreachable matches reuse the invalid-match list. The production matrix profile improved from **44.385s to 22.043s (-50.3%)**, with an identical full public-matrix digest.
+Matrix refresh hoists usage-independent work into `prepared_definition_states`: GUI-empty filtering, dispatch-row selection, registry-base selection, and rendered-output selection occur once per definition. Per-usage dispatch decisions still run in their original order, and unreachable matches reuse the invalid-match list. `match_candidates_by_definition` further indexes invalid, rendered, and unknown states by source line; `_matches_usage` still applies its full label/source predicate to each ordered candidate. The production matrix profile improved from **44.385s to 6.260s (-85.9%)**, with an identical full public-matrix digest.
 
 ## 11) A safe debugging workflow
 

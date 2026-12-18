@@ -461,6 +461,17 @@ def _direct_asset_result(
     return "direct-file", "site-image", str(resolved), None
 
 
+def _match_candidates_by_line(
+    state_rows: list[dict[str, Any]],
+) -> dict[int, list[dict[str, Any]]]:
+    """Index possible matches without changing their original relative order."""
+    by_line: dict[int, list[dict[str, Any]]] = {}
+    for state in state_rows:
+        for line in {int(site["line"]) for site in state["_match_sites"]}:
+            by_line.setdefault(line, []).append(state)
+    return by_line
+
+
 def _matches_usage(
     state: dict[str, Any],
     usage: sqlite3.Row,
@@ -853,6 +864,14 @@ def refresh_substitution_matrix(
             list[dict[str, Any]],
         ],
     ] = {}
+    match_candidates_by_definition: dict[
+        str,
+        tuple[
+            dict[int, list[dict[str, Any]]],
+            dict[int, list[dict[str, Any]]],
+            dict[int, list[dict[str, Any]]],
+        ],
+    ] = {}
     for prepared_definition_id, prepared_definition in definitions.items():
         prepared_rows = prepared_definition["states"]
         dispatch_rows = [
@@ -871,10 +890,31 @@ def refresh_substitution_matrix(
                 or _has_dispatch_output(state)
             )
         ]
+        rendered_rows = [
+            state for state in prepared_rows if _has_dispatch_output(state)
+        ]
         prepared_definition_states[prepared_definition_id] = (
             dispatch_rows,
             _registry_base_state(dispatch_rows),
-            [state for state in prepared_rows if _has_dispatch_output(state)],
+            rendered_rows,
+        )
+        match_candidates_by_definition[prepared_definition_id] = (
+            _match_candidates_by_line(
+                [
+                    state
+                    for state in prepared_rows
+                    if state["row"]["integrity"]
+                    in ("invalid-incomplete", "invalid-unreachable")
+                ]
+            ),
+            _match_candidates_by_line(rendered_rows),
+            _match_candidates_by_line(
+                [
+                    state
+                    for state in prepared_rows
+                    if state["row"]["integrity"] == "unknown"
+                ]
+            ),
         )
 
     def dispatch_reason(
@@ -913,22 +953,29 @@ def refresh_substitution_matrix(
                     ([], None, []),
                 )
             )
+            invalid_by_line, rendered_by_line, unknown_by_line = (
+                match_candidates_by_definition.get(
+                    definition_id or "",
+                    ({}, {}, {}),
+                )
+            )
             usage_source = _normal_source(usage["source_file"])
             usage_label = str(usage["label"] or "").lower()
+            source_line = usage["source_line"]
             invalid_matches = [
                 state
-                for state in state_rows
-                if state["row"]["integrity"] in ("invalid-incomplete", "invalid-unreachable")
-                and _matches_usage(state, usage, usage_source, usage_label)
+                for state in invalid_by_line.get(source_line, [])
+                if _matches_usage(state, usage, usage_source, usage_label)
             ]
             same_site_rendered = [
-                state for state in rendered if _matches_usage(state, usage, usage_source, usage_label)
+                state
+                for state in rendered_by_line.get(source_line, [])
+                if _matches_usage(state, usage, usage_source, usage_label)
             ]
             unknown_matches = [
                 state
-                for state in state_rows
-                if state["row"]["integrity"] == "unknown"
-                and _matches_usage(state, usage, usage_source, usage_label)
+                for state in unknown_by_line.get(source_line, [])
+                if _matches_usage(state, usage, usage_source, usage_label)
             ]
             standalone = (metadata.get("standalone") or {})
             animation = metadata.get("animation") or {}

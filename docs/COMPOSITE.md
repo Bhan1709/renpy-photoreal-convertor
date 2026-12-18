@@ -93,7 +93,7 @@ Canonical JSON serialization now fast-paths exact scalar and built-in container 
 
 Parent `states` and `definition_usages` rows are also batched, with ordinal counters initialized once per record type per batch. Definitions and sites remain immediate for lookup and foreign-key correctness. The real profile is now **14.095s**, a **67.8% total improvement** over the original baseline, and individual SQLite `execute` calls fell to **62,882**. Batch-size-1 and 100,000 runs again produced identical table digests.
 
-Matrix refresh now prepares usage-independent dispatch/base/rendered collections once per definition rather than once per usage. On the production run this reduced the matrix profile from **44.385s to 22.043s (-50.3%)**. The complete public-matrix digest, including dispatch and same-site evidence, remained identical.
+Matrix refresh now prepares usage-independent dispatch/base/rendered collections once per definition rather than once per usage. Invalid, rendered, and unknown match candidates are also indexed by source line while retaining original ordering and the full label/source predicate. The production matrix profile fell from **44.385s to 6.260s (-85.9%)** across these two changes. The complete public-matrix digest, including dispatch and same-site evidence, remained identical.
 
 ## Current apply-ready snapshot
 
