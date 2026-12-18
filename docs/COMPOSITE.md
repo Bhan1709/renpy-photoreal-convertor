@@ -89,7 +89,11 @@ A run-attempt `IngestContext` now shares source-hash, definition, site, and witn
 
 `state_sites` and `state_sources` now use transaction-local `executemany` batches flushed before each source-offset update. This reduced the same profile from **35.897s to 19.503s**, a **55.5% total improvement** over the original uncached baseline. Real ingestion at batch sizes 1 and 100,000 produced identical table digests, and rollback tests cover pending-link failures.
 
-Canonical JSON serialization now fast-paths exact scalar and built-in container types while preserving extended-value fallbacks. The real profile is now **14.794s**, a **66.2% total improvement** over the original baseline. A full real-shard comparison against the previous recursive serializer produced identical statistics and every non-`runs` table digest matched.
+Canonical JSON serialization now fast-paths exact scalar and built-in container types while preserving extended-value fallbacks. A full real-shard comparison against the previous recursive serializer produced identical statistics and every non-`runs` table digest matched.
+
+Parent `states` and `definition_usages` rows are also batched, with ordinal counters initialized once per record type per batch. Definitions and sites remain immediate for lookup and foreign-key correctness. The real profile is now **14.095s**, a **67.8% total improvement** over the original baseline, and individual SQLite `execute` calls fell to **62,882**. Batch-size-1 and 100,000 runs again produced identical table digests.
+
+Matrix refresh now prepares usage-independent dispatch/base/rendered collections once per definition rather than once per usage. On the production run this reduced the matrix profile from **44.385s to 22.043s (-50.3%)**. The complete public-matrix digest, including dispatch and same-site evidence, remained identical.
 
 ## Current apply-ready snapshot
 
@@ -131,7 +135,7 @@ Do not treat an older JSON readiness verdict as authoritative when it disagrees 
 
 ## Validation
 
-- 459 host tests passed; 18 engine-gated tests skipped.
+- 460 host tests passed; 18 engine-gated tests skipped.
 - Ruff and mypy pass.
 - SQLite integrity and foreign-key checks pass.
 - Application behavior was verified before the cold cleanup with the same application ID, zero blockers/gaps, and `written=false`.

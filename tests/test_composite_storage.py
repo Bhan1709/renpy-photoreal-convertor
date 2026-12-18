@@ -604,6 +604,52 @@ def test_batched_resume_preserves_definition_and_usage_ordinals(tmp_path: Path) 
     ).fetchone()[0] == 0
 
 
+def test_parent_batching_initializes_ordinals_once_per_batch(tmp_path: Path) -> None:
+    conn = _new_db(tmp_path)
+    records: list[dict] = [{"type": "meta", "partial": False}]
+    for index in range(3):
+        tag = f"def{index}"
+        records.extend(
+            [
+                {
+                    "type": "image_def",
+                    "name": tag,
+                    "tag": tag,
+                    "kind": "screen",
+                    "components": [],
+                    "states": [],
+                },
+                {
+                    "type": "usage",
+                    "statement": "show",
+                    "name": tag,
+                    "tag": tag,
+                    "source_file": f"game/{index}.rpy",
+                    "line": index + 1,
+                    "label": "start",
+                },
+            ]
+        )
+    shard = _write_shard(tmp_path / "parent-batch.ndjson", records)
+    statements: list[str] = []
+    conn.set_trace_callback(statements.append)
+
+    stats = ingest_shard(conn, "run", shard, batch_size=100)
+
+    assert stats.definitions == 3
+    assert stats.usages == 3
+    assert sum(
+        statement.startswith("SELECT COUNT(*) FROM definitions WHERE run_id")
+        for statement in statements
+    ) == 1
+    assert sum(
+        statement.startswith("SELECT COUNT(*) FROM definition_usages WHERE run_id")
+        for statement in statements
+    ) == 1
+    assert conn.execute("SELECT COUNT(*) FROM definitions").fetchone()[0] == 3
+    assert conn.execute("SELECT COUNT(*) FROM definition_usages").fetchone()[0] == 3
+
+
 def test_debug_export_is_atomic_and_marks_itself_non_authoritative(tmp_path: Path) -> None:
     conn = _new_db(tmp_path)
     shard = _write_shard(tmp_path / "shard.ndjson", _sample_records())
@@ -2795,6 +2841,8 @@ def test_ingest_context_rollback_resume_matches_uninterrupted(
     assert source["records_read"] == committed_records
     assert (source["byte_offset"] > 0) is (committed_records > 0)
     assert source["complete"] == 0
+    assert context.state_rows == []
+    assert context.usage_rows == []
     assert context.state_site_rows == []
     assert context.state_source_rows == []
     assert resumed_conn.execute(

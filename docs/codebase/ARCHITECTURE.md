@@ -475,7 +475,11 @@ The first follow-up optimization slice reused prepared definition/state JSON, pr
 
 The context also buffers `state_sites` and `state_sources` parameters only within the current record batch. `_flush_state_links` writes them with `executemany` after their parent rows and before the source-offset update, then clears them; failure invalidation discards any pending rows. Cached/uncached and batch-size-1/100000 comparisons both produced identical non-`runs` table digests.
 
-Storage `canonical_json` returns exact scalar types immediately and bypasses abstract mapping checks for dictionaries and exact lists/tuples. Subclasses, general `Mapping` values, sets, and paths retain the original fallback behavior. With caches, leaf batching, and this serializer fast path, the real introspection-shard profile improved from **43.825s to 14.794s (-66.2%)**; a full real-shard comparison against the previous recursive serializer produced identical table digests.
+Storage `canonical_json` returns exact scalar types immediately and bypasses abstract mapping checks for dictionaries and exact lists/tuples. Subclasses, general `Mapping` values, sets, and paths retain the original fallback behavior. A full real-shard comparison against the previous recursive serializer produced identical table digests.
+
+Parent `states` and `definition_usages` rows are buffered in the same batch flush. Their ordinals initialize from table cardinality once per record type per batch and then advance in record order; definitions and sites remain immediate for matching and foreign keys. With all ingestion optimizations, the real introspection-shard profile improved from **43.825s to 14.095s (-67.8%)**. Batch-size-1/100000 and rollback/resume comparisons preserve complete table digests.
+
+Matrix refresh hoists usage-independent work into `prepared_definition_states`: GUI-empty filtering, dispatch-row selection, registry-base selection, and rendered-output selection occur once per definition. Per-usage matching and dispatch decisions still run in their original order, and unreachable matches reuse the invalid-match list. The production matrix profile improved from **44.385s to 22.043s (-50.3%)**, with an identical full public-matrix digest.
 
 ## 11) A safe debugging workflow
 

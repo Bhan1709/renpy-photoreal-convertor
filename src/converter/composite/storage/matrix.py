@@ -845,6 +845,37 @@ def refresh_substitution_matrix(
     guard_cache: dict[str, tuple[str, str, str | None, str | None] | None] = {}
     dispatch_cache: dict[tuple[str, bool, str | None], str | None] = {}
     dispatch_written: set[str] = set()
+    prepared_definition_states: dict[
+        str,
+        tuple[
+            list[dict[str, Any]],
+            dict[str, Any] | None,
+            list[dict[str, Any]],
+        ],
+    ] = {}
+    for prepared_definition_id, prepared_definition in definitions.items():
+        prepared_rows = prepared_definition["states"]
+        dispatch_rows = [
+            state
+            for state in prepared_rows
+            if not is_gui_emptied_state(
+                prepared_definition["metadata"], state["metadata"]
+            )
+            and state["row"]["integrity"] != "invalid-unreachable"
+            and not (
+                state["row"]["integrity"] == "unsupported"
+                and state["metadata"].get("grounded_by")
+            )
+            and (
+                state["row"]["coverage"] != "unresolved"
+                or _has_dispatch_output(state)
+            )
+        ]
+        prepared_definition_states[prepared_definition_id] = (
+            dispatch_rows,
+            _registry_base_state(dispatch_rows),
+            [state for state in prepared_rows if _has_dispatch_output(state)],
+        )
 
     def dispatch_reason(
         definition_id: str,
@@ -876,21 +907,12 @@ def refresh_substitution_matrix(
             definition = definitions.get(definition_id or "") or {"metadata": {}, "states": []}
             metadata = definition["metadata"]
             state_rows = definition["states"]
-            dispatch_state_rows = [
-                state
-                for state in state_rows
-                if not is_gui_emptied_state(metadata, state["metadata"])
-                and state["row"]["integrity"] != "invalid-unreachable"
-                and not (
-                    state["row"]["integrity"] == "unsupported"
-                    and state["metadata"].get("grounded_by")
+            dispatch_state_rows, registry_base, rendered = (
+                prepared_definition_states.get(
+                    definition_id or "",
+                    ([], None, []),
                 )
-                and (
-                    state["row"]["coverage"] != "unresolved"
-                    or _has_dispatch_output(state)
-                )
-            ]
-            registry_base = _registry_base_state(dispatch_state_rows)
+            )
             usage_source = _normal_source(usage["source_file"])
             usage_label = str(usage["label"] or "").lower()
             invalid_matches = [
@@ -899,7 +921,6 @@ def refresh_substitution_matrix(
                 if state["row"]["integrity"] in ("invalid-incomplete", "invalid-unreachable")
                 and _matches_usage(state, usage, usage_source, usage_label)
             ]
-            rendered = [state for state in state_rows if _has_dispatch_output(state)]
             same_site_rendered = [
                 state for state in rendered if _matches_usage(state, usage, usage_source, usage_label)
             ]
@@ -927,9 +948,8 @@ def refresh_substitution_matrix(
             )
             unreachable_matches = [
                 state
-                for state in state_rows
+                for state in invalid_matches
                 if state["row"]["integrity"] == "invalid-unreachable"
-                and _matches_usage(state, usage, usage_source, usage_label)
             ]
             incomplete_matches = [
                 state for state in invalid_matches if state["row"]["integrity"] != "invalid-unreachable"

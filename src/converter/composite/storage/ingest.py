@@ -75,6 +75,8 @@ class IngestContext:
     definition_candidates: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     site_hashes: dict[str, str | None] = field(default_factory=dict)
     witness_existence: dict[str, bool] = field(default_factory=dict)
+    state_rows: list[tuple[Any, ...]] = field(default_factory=list)
+    usage_rows: list[tuple[Any, ...]] = field(default_factory=list)
     state_site_rows: list[tuple[str, str, str]] = field(default_factory=list)
     state_source_rows: list[tuple[str, int, str, Any, str]] = field(default_factory=list)
     active: bool = True
@@ -106,6 +108,8 @@ class IngestContext:
         self.definition_candidates.clear()
         self.site_hashes.clear()
         self.witness_existence.clear()
+        self.state_rows.clear()
+        self.usage_rows.clear()
         self.state_site_rows.clear()
         self.state_source_rows.clear()
 
@@ -320,16 +324,7 @@ def _upsert_state(
         if not exists:
             witness_id = None
     metadata = {k: v for k, v in state.items() if k != "components"}
-    conn.execute(
-        """
-        INSERT INTO states(
-            state_id, definition_id, state_key, execution_key, visual_key,
-            attrs_json, components_json, coverage, integrity,
-            standalone_eligibility, witness_id, output_path, status,
-            error, metadata_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(state_id) DO NOTHING
-        """,
+    context.state_rows.append(
         (
             state_id,
             definition_id,
@@ -346,7 +341,7 @@ def _upsert_state(
             status,
             state.get("error"),
             canonical_json(metadata),
-        ),
+        )
     )
 
     for provenance in state.get("produced_by") or []:
@@ -597,15 +592,7 @@ def _upsert_usage(
         status, reason = "ambiguous-definition", {"candidates": candidates}
     else:
         status, reason = "unmapped-definition", {}
-    conn.execute(
-        """
-        INSERT INTO definition_usages(
-            usage_id, run_id, definition_id, site_id, raw_name,
-            layer, zorder, behind_json, at_list_json, dynamic_expression, transition_expr,
-            attributes_json, cumulative_attrs_json, status, reason_json
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(usage_id) DO NOTHING
-        """,
+    context.usage_rows.append(
         (
             usage_id,
             run_id,
@@ -622,7 +609,7 @@ def _upsert_usage(
             canonical_json(usage.get("cumulative_attrs") or []),
             status,
             canonical_json(reason),
-        ),
+        )
     )
     return 1
 
@@ -657,6 +644,7 @@ def _process_record(
     *,
     record: dict[str, Any],
     counts: dict[str, int],
+    ordinals: dict[str, int],
     context: IngestContext,
 ) -> None:
     run_id = context.run_id
@@ -665,11 +653,14 @@ def _process_record(
         _upsert_meta(conn, run_id, record)
         counts["meta"] += 1
     elif record_type == "image_def":
-        ordinal = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM definitions WHERE run_id = ?", (run_id,)
-            ).fetchone()[0]
-        )
+        if "definitions" not in ordinals:
+            ordinals["definitions"] = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM definitions WHERE run_id = ?", (run_id,)
+                ).fetchone()[0]
+            )
+        ordinal = ordinals["definitions"]
+        ordinals["definitions"] += 1
         definition_id, _key = _upsert_definition(
             conn,
             run_id=run_id,
@@ -690,11 +681,14 @@ def _process_record(
         counts["image_def"] = ordinal + 1
         counts["definitions"] += 1
     elif record_type == "usage":
-        ordinal = int(
-            conn.execute(
-                "SELECT COUNT(*) FROM definition_usages WHERE run_id = ?", (run_id,)
-            ).fetchone()[0]
-        )
+        if "usages" not in ordinals:
+            ordinals["usages"] = int(
+                conn.execute(
+                    "SELECT COUNT(*) FROM definition_usages WHERE run_id = ?", (run_id,)
+                ).fetchone()[0]
+            )
+        ordinal = ordinals["usages"]
+        ordinals["usages"] += 1
         counts["usages"] += _upsert_usage(
             conn,
             run_id=run_id,
@@ -735,8 +729,22 @@ def _ensure_source(
     ).fetchone()
 
 
-def _flush_state_links(conn: sqlite3.Connection, context: IngestContext) -> None:
-    """Write leaf links inside the current record batch's transaction."""
+def _flush_record_rows(conn: sqlite3.Connection, context: IngestContext) -> None:
+    """Write buffered rows inside the current record batch's transaction."""
+    if context.state_rows:
+        conn.executemany(
+            """
+            INSERT INTO states(
+                state_id, definition_id, state_key, execution_key, visual_key,
+                attrs_json, components_json, coverage, integrity,
+                standalone_eligibility, witness_id, output_path, status,
+                error, metadata_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(state_id) DO NOTHING
+            """,
+            context.state_rows,
+        )
+        context.state_rows.clear()
     if context.state_site_rows:
         conn.executemany(
             """
@@ -758,6 +766,19 @@ def _flush_state_links(conn: sqlite3.Connection, context: IngestContext) -> None
             context.state_source_rows,
         )
         context.state_source_rows.clear()
+    if context.usage_rows:
+        conn.executemany(
+            """
+            INSERT INTO definition_usages(
+                usage_id, run_id, definition_id, site_id, raw_name,
+                layer, zorder, behind_json, at_list_json, dynamic_expression, transition_expr,
+                attributes_json, cumulative_attrs_json, status, reason_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(usage_id) DO NOTHING
+            """,
+            context.usage_rows,
+        )
+        context.usage_rows.clear()
 
 
 def _ingest_shard(
@@ -808,6 +829,7 @@ def _ingest_shard(
                 pass  # Preserve host readability; the raw journal remains evidence.
             if len(batch) >= batch_size:
                 with transaction(conn):
+                    ordinals: dict[str, int] = {}
                     for record in batch:
                         if record.get("type") == "meta" and record.get("target_label"):
                             target_label = str(record["target_label"])
@@ -815,9 +837,10 @@ def _ingest_shard(
                             conn,
                             record=record,
                             counts=counts,
+                            ordinals=ordinals,
                             context=context,
                         )
-                    _flush_state_links(conn, context)
+                    _flush_record_rows(conn, context)
                     conn.execute(
                         """
                         UPDATE ingest_sources
@@ -831,6 +854,7 @@ def _ingest_shard(
 
     if batch:
         with transaction(conn):
+            ordinals = {}
             for record in batch:
                 if record.get("type") == "meta" and record.get("target_label"):
                     target_label = str(record["target_label"])
@@ -838,9 +862,10 @@ def _ingest_shard(
                     conn,
                     record=record,
                     counts=counts,
+                    ordinals=ordinals,
                     context=context,
                 )
-            _flush_state_links(conn, context)
+            _flush_record_rows(conn, context)
             conn.execute(
                 """
                 UPDATE ingest_sources
