@@ -170,3 +170,29 @@ def test_resolve_component_path_is_deterministic_when_ambiguous(
     got = resolve_component_path("x.png", tmp_path, file_index=index)
     assert got is not None
     assert Path(got).as_posix().endswith("a/x.png")
+
+
+def test_cached_suffix_resolution_matches_full_scan(tmp_path: Path) -> None:
+    from converter.composite.renderer import build_file_index
+
+    for relative in (
+        "archive/chars/unique.png",
+        "archive/chars/shared.png",
+        "chars/shared.png",
+        "other/shared.png",
+    ):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"")
+    file_index = build_file_index(tmp_path)
+
+    for source in (
+        "archive/chars/unique.png",
+        "chars/unique.png",
+        "unique.png",
+        "shared.png",
+        "missing.png",
+    ):
+        expected = resolve_component_path(source, tmp_path, file_index=file_index)
+        actual = resolve_component_path(source, tmp_path)
+        assert actual == expected

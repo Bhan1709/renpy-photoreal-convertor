@@ -95,13 +95,31 @@ def _is_image_file(source: str) -> bool:
 
 def build_file_index(game_folder: Path) -> dict[str, list[Path]]:
     index: dict[str, list[Path]] = {}
-    for p in game_folder.rglob("*"):
-        if not p.is_file():
-            continue
-        if p.suffix.lower() not in {".png", ".webp", ".jpg", ".jpeg", ".avif"}:
-            continue
-        rel = p.relative_to(game_folder).as_posix().lower()
-        index.setdefault(rel, []).append(p)
+
+    def visit(folder: Path, relative_folder: str) -> None:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                relative = (
+                    f"{relative_folder}/{entry.name}"
+                    if relative_folder
+                    else entry.name
+                )
+                if entry.is_dir(follow_symlinks=False):
+                    visit(Path(entry.path), relative)
+                    continue
+                if not entry.is_file(follow_symlinks=True):
+                    continue
+                if os.path.splitext(entry.name)[1].lower() not in {
+                    ".png",
+                    ".webp",
+                    ".jpg",
+                    ".jpeg",
+                    ".avif",
+                }:
+                    continue
+                index.setdefault(relative.lower(), []).append(Path(entry.path))
+
+    visit(game_folder, "")
     return index
 
 
@@ -109,6 +127,18 @@ def build_file_index(game_folder: Path) -> dict[str, list[Path]]:
 def cached_file_index(game_folder: Path) -> dict[str, list[Path]]:
     """Memoized file index per game folder (repo-standard lru_cache pattern)."""
     return build_file_index(game_folder)
+
+
+@lru_cache(maxsize=8)
+def cached_suffix_file_index(game_folder: Path) -> dict[str, list[Path]]:
+    """Map every path-boundary suffix to the same candidates as a full scan."""
+    suffix_index: dict[str, list[Path]] = {}
+    for rel, paths in cached_file_index(game_folder).items():
+        parts = rel.split("/")
+        for start in range(len(parts)):
+            suffix = "/".join(parts[start:])
+            suffix_index.setdefault(suffix, []).extend(paths)
+    return suffix_index
 
 
 def resolve_component_path(
@@ -168,8 +198,10 @@ def _resolve_component_path(
     if not _is_image_file(source):
         return None
 
+    suffix_index: dict[str, list[Path]] | None = None
     if file_index is None:
         file_index = cached_file_index(game_folder)
+        suffix_index = cached_suffix_file_index(game_folder)
 
     exact = file_index.get(norm_l, [])
     if len(exact) == 1:
@@ -180,10 +212,13 @@ def _resolve_component_path(
         # lexicographic tie-break.
         return min(exact, key=lambda p: (len(p.as_posix()), p.as_posix()))
 
-    suffix_matches: list[Path] = []
-    for rel, paths in file_index.items():
-        if rel == norm_l or rel.endswith("/" + norm_l):
-            suffix_matches.extend(paths)
+    if suffix_index is not None:
+        suffix_matches = suffix_index.get(norm_l, [])
+    else:
+        suffix_matches = []
+        for rel, paths in file_index.items():
+            if rel == norm_l or rel.endswith("/" + norm_l):
+                suffix_matches.extend(paths)
     uniq = sorted({p.resolve() for p in suffix_matches})
     if len(uniq) == 1:
         return uniq[0]

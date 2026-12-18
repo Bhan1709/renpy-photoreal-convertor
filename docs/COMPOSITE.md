@@ -93,7 +93,7 @@ Canonical JSON serialization now fast-paths exact scalar and built-in container 
 
 Parent `states` and `definition_usages` rows are also batched, with ordinal counters initialized once per record type per batch. Definitions and sites remain immediate for lookup and foreign-key correctness. The real profile is now **14.095s**, a **67.8% total improvement** over the original baseline, and individual SQLite `execute` calls fell to **62,882**. Batch-size-1 and 100,000 runs again produced identical table digests.
 
-Matrix refresh now prepares usage-independent dispatch/base/rendered collections once per definition rather than once per usage. Invalid, rendered, and unknown match candidates are also indexed by source line while retaining original ordering and the full label/source predicate. The production matrix profile fell from **44.385s to 6.260s (-85.9%)** across these two changes. The complete public-matrix digest, including dispatch and same-site evidence, remained identical.
+Matrix refresh now prepares usage-independent dispatch/base/rendered collections once per definition rather than once per usage. Invalid, rendered, and unknown match candidates are also indexed by source line while retaining original ordering and the full label/source predicate. Component resolution uses a cached path-suffix index, and the game-file census uses an exactly equivalent prefix-based `os.scandir` walk. The production matrix profile fell from **44.385s to 3.137s (-92.9%)** across these changes. The complete public-matrix digest, including dispatch, same-site evidence, selected paths, and native fallbacks, remained identical.
 
 ## Current apply-ready snapshot
 
@@ -135,7 +135,7 @@ Do not treat an older JSON readiness verdict as authoritative when it disagrees 
 
 ## Validation
 
-- 460 host tests passed; 18 engine-gated tests skipped.
+- 461 host tests passed; 18 engine-gated tests skipped.
 - Ruff and mypy pass.
 - SQLite integrity and foreign-key checks pass.
 - Application behavior was verified before the cold cleanup with the same application ID, zero blockers/gaps, and `written=false`.
