@@ -144,10 +144,11 @@ def test_carried_sites_deduped_by_full_store() -> None:
     resolved its states from store defaults."""
     assert "screen_carry_sites" in HOOK_RPY
     assert '_cke = ("carry:" + _sp[0], repr(sorted(_snap.items())))' in HOOK_RPY
-    assert (
-        '("carry:" + snm, repr(sorted(snap.items()))) not in _ce_carry_seen'
-        in HOOK_RPY
-    )
+    body = HOOK_RPY.split("def _ce_record_screen_states(", 1)[1].split(
+        "def _ce_apply_assignments(", 1
+    )[0]
+    assert body.count("carry_key = repr(sorted(snap.items()))") == 1
+    assert '("carry:" + snm, carry_key) not in _ce_carry_seen' in body
 
 
 def test_carried_projection_matches_click_branch_values() -> None:
@@ -238,6 +239,15 @@ def test_evaluated_actions_inherit_guards_by_exact_signature() -> None:
     )[0]
     assert "== _sig" in body
     assert "if _cands and all(_c == _cands[0] for _c in _cands):" in body
+    assert body.index("if _sig in _seen:") < body.index("_cands = [")
+
+
+def test_persistent_guard_references_are_cached() -> None:
+    body = HOOK_RPY.split("def _ce_persistent_refs(cond):", 1)[1].split(
+        "class _CePersistentView", 1
+    )[0]
+    assert "_ce_persistent_refs_cache" in body
+    assert "refs = tuple(_ce_persistent_re.findall(key))" in body
 
 
 def test_carried_seed_requires_the_button_to_be_on_screen() -> None:
@@ -889,7 +899,7 @@ def test_hook_collects_art_guards_for_the_review() -> None:
     assert 'getattr(node, "name", "") in ("add", "image")' in HOOK_RPY
     assert 'rec["art_guards"] = _art_guards' in HOOK_RPY
     # A new hook capability ships with a new hook version marker.
-    assert HOOK_VERSION == "v11.6-art-gaps"
+    assert HOOK_VERSION == "v11.7-static-hotspots"
 
 
 def test_say_branch_installs_path_state_before_attribute_mutation() -> None:

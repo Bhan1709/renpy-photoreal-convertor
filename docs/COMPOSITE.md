@@ -95,6 +95,8 @@ Parent `states` and `definition_usages` rows are also batched, with ordinal coun
 
 Matrix refresh now prepares usage-independent dispatch/base/rendered collections once per definition rather than once per usage. Invalid, rendered, and unknown match candidates are also indexed by source line while retaining original ordering and the full label/source predicate. Component resolution uses a cached path-suffix index, and the game-file census uses an exactly equivalent prefix-based `os.scandir` walk. The production matrix profile fell from **44.385s to 3.137s (-92.9%)** across these changes. The complete public-matrix digest, including dispatch, same-site evidence, selected paths, and native fallbacks, remained identical.
 
+Cold introspection now avoids duplicate carry serialization, duplicate-action guard scans, and repeated persistent-reference regex scans. In matched seed-0 cold runs with fresh caches and unchanged exploration settings, host duration improved from **639.41s to 605.49s (-5.3%)**. Walk steps, carried/cap counters, coverage flags, and the ordered address-normalized non-meta shard digest all matched exactly.
+
 ## Current apply-ready snapshot
 
 A replay of all 138 preserved targeted witness shards restored broader apply-ready coverage. The reports directory contains only `matrix.sqlite` and `shards/`; none of the six legacy JSON reports was generated.
@@ -135,7 +137,7 @@ Do not treat an older JSON readiness verdict as authoritative when it disagrees 
 
 ## Validation
 
-- 461 host tests passed; 18 engine-gated tests skipped.
+- 462 host tests passed; 18 engine-gated tests skipped; 88 engine-backed integration tests passed.
 - Ruff and mypy pass.
 - SQLite integrity and foreign-key checks pass.
 - Application behavior was verified before the cold cleanup with the same application ID, zero blockers/gaps, and `written=false`.

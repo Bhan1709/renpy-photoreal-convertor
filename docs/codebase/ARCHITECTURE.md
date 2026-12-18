@@ -483,6 +483,8 @@ Matrix refresh hoists usage-independent work into `prepared_definition_states`: 
 
 `cached_suffix_file_index` replaces full file-index scans for archive-backed assets with exact path-boundary suffix lookups; caller-supplied indexes retain the original scan. `build_file_index` uses `os.scandir` without following directory symlinks and carries relative prefixes, avoiding per-entry `Path.is_file()` and `Path.relative_to()` overhead. Repeated real-folder comparisons produced the identical 19,199-file index. The production matrix profile improved from **44.385s to 3.137s (-92.9%)**, with an identical full public-matrix digest.
 
+Cold introspection retains its exploration model but avoids three pieces of repeated static work: `_ce_record_screen_states` computes the full carry key once per invocation, `_ce_register_action` rejects an already-seen signature before guard inheritance, and `_ce_persistent_refs` caches immutable regex results by condition. Matched seed-0 cold runs reduced host duration from **639.41s to 605.49s (-5.3%)** with identical walk/cap counters and address-normalized non-meta records.
+
 ## 11) A safe debugging workflow
 
 1. Find the definition in `composites.json`.
