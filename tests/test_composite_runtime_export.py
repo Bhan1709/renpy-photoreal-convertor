@@ -326,13 +326,102 @@ def test_click_into_the_branch_must_keep_the_button_on_screen() -> None:
     body = HOOK_RPY.split("def _ce_guards_resolve(", 1)[1].split(
         "def _ce_candidate_value(", 1
     )[0]
-    assert "_ce_guard_chain_holds(guards, _cand_env)" in body
+    assert "_ce_guard_chain_holds(guards, _cand_env, relevant)" in body
     assert "_cand_env.update(_pv)" in body
     chain = HOOK_RPY.split("def _ce_guard_chain_holds(", 1)[1].split(
         "def _ce_click_guards_hold(", 1
     )[0]
     assert "for cond in guards or ():" in chain
     assert "return False" in chain
+
+
+def test_inventory_threshold_does_not_veto_action_grounded_visual_state() -> None:
+    """A resource count may vary by playthrough; visual guards may not.
+
+    The sex-UI arrow first opens the panel, then its potion action requires
+    `potionWhoreMakeup >= 1 and makeupPotionActive == False`. Rejecting the
+    whole conjunction merely because makeup is a rendering variable hid every
+    makeup layer. The same exception must not bypass a contradictory visual
+    guard or a threshold over a rendering variable.
+    """
+    import re
+
+    start = HOOK_RPY.index("    _ce_inventory_guard_plan_cache: dict = {}")
+    end = HOOK_RPY.index("    def _ce_candidate_value(", start)
+    source = "\n".join(
+        line.removeprefix("    ") for line in HOOK_RPY[start:end].splitlines()
+    )
+
+    def cond_vars(cond):
+        names = re.findall(r"[A-Za-z_]\w*", cond)
+        return tuple(
+            dict.fromkeys(
+                name
+                for name in names
+                if name not in {"and", "or", "not", "True", "False", "None"}
+            )
+        )
+
+    def guard_env(_cond, site_vals):
+        return {
+            name: values[0]
+            for name, values in site_vals.items()
+            if values
+        }
+
+    def guard_eval(cond, env):
+        try:
+            return bool(eval(cond, {"__builtins__": {}}, env))
+        except Exception:  # noqa: BLE001 - mirrors the hook's unjudgeable guard
+            return None
+
+    namespace = {
+        "_ce_cond_vars_all": cond_vars,
+        "_ce_guard_env": guard_env,
+        "_ce_guard_eval": guard_eval,
+        "_ce_persistent_refs": lambda _cond: (),
+        "_ce_persistent_assigned": set(),
+    }
+    exec(source, namespace)  # noqa: S102
+    resolve = namespace["_ce_guards_resolve"]
+    guards = (
+        "sexUIActive == 2",
+        "potionWhoreMakeup >= 1 and makeupPotionActive == False",
+    )
+    site = {
+        "sexUIActive": (1,),
+        "potionWhoreMakeup": (0,),
+        "makeupPotionActive": (False,),
+    }
+    pool = [({"sexUIActive": 2}, ("sexUIActive <= 1",))]
+    relevant = {"makeupPotionActive"}
+
+    assert resolve(guards, site, pool, relevant) == (True, {})
+
+    makeup_already_active = dict(site, makeupPotionActive=(True,))
+    assert resolve(guards[1:], makeup_already_active, [], relevant) == (
+        False,
+        {},
+    )
+    assert resolve(
+        ("emXS1Stage >= 4 and emXS1Penis == 0",),
+        {"emXS1Stage": (3,), "emXS1Penis": (0,)},
+        [],
+        {"emXS1Stage", "emXS1Penis"},
+    ) == (False, {})
+
+
+def test_screen_metadata_excludes_nonrendering_action_side_effects() -> None:
+    """A potion's inventory decrement is not a target-state visual dimension."""
+    body = HOOK_RPY.split("visible_combo = {", 1)[1].split(
+        "states.append(entry)", 1
+    )[0]
+    assert "if var in rel_vars" in body
+    assert "sorted(visible_combo.items())" in body
+    assert "for var in visible_combo" in body
+    assert "repr(visible_combo[var])" in body
+    assert "sorted(combo.items())" not in body
+    assert "repr(combo[var])" not in body
 
 
 def test_write_and_remove_hook(tmp_path: Path) -> None:
@@ -922,7 +1011,7 @@ def test_hook_collects_art_guards_for_the_review() -> None:
     assert 'getattr(node, "name", "") in ("add", "image")' in HOOK_RPY
     assert 'rec["art_guards"] = _art_guards' in HOOK_RPY
     # A new hook capability ships with a new hook version marker.
-    assert HOOK_VERSION == "v11.8-static-assignment"
+    assert HOOK_VERSION == "v11.9-inventory-guards"
 
 
 def test_say_branch_installs_path_state_before_attribute_mutation() -> None:
