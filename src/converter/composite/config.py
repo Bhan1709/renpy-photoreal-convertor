@@ -27,6 +27,11 @@ class CompositeConfig:
     output_dir: Path
     report_dir: Path
     raw: dict[str, Any]
+    # Render composites that no script can consume (no runtime/static usage,
+    # no dependency closure, no playthrough witness). Default False: the
+    # generation skips them as unused so every emitted output has a
+    # consumption path. Set true in config.json to render them anyway.
+    render_unused: bool = False
 
     @property
     def project_root(self) -> Path:
@@ -77,4 +82,5 @@ def load_composite_config(config_path: Path = DEFAULT_CONFIG_PATH) -> CompositeC
         output_dir=_resolve(str(payload["output_dir"])),
         report_dir=_resolve(str(payload["report_dir"])),
         raw=dict(payload),
+        render_unused=bool(payload.get("render_unused", False)),
     )

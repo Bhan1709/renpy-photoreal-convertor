@@ -24,6 +24,7 @@ from cli import error, info, kv, loading, progress_bar, rule, success, warning
 
 from . import renderer
 from .config import CompositeConfig, load_composite_config
+from .consumption import consumption_names
 from .gui_filter import GUI_FILTER_MODES, classify_and_filter
 from .integrity import (
     INTEGRITY_VALIDATOR_VERSION,
@@ -117,13 +118,20 @@ def _skip_reason(metadata: Mapping[str, Any]) -> str:
     )
 
 
-def _prune_unused_composites(composites: list[Any]) -> int:
+def _prune_unused_composites(
+    composites: list[Any], consumed: set[str] | None = None
+) -> int:
     """Skip render work outside the execution/dependency closure.
 
     Runtime discovery and manifest evidence remain intact. Duplicate names are
     retained conservatively, and playthrough-only definitions are roots because
-    their live witness is independent execution evidence.
+    their live witness is independent execution evidence. ``consumed`` carries
+    static display/screen evidence from the script corpus (see
+    ``converter.composite.consumption``); those definitions are roots too, so
+    composites a script rewrite could consume are never pruned. Works for both
+    runtime records (with ``states``) and static records (without).
     """
+    consumed = consumed or set()
     by_name: dict[str, list[Any]] = {}
     for rec in composites:
         by_name.setdefault(str(rec.name), []).append(rec)
@@ -132,9 +140,19 @@ def _prune_unused_composites(composites: list[Any]) -> int:
     queue: list[Any] = []
     for rec in composites:
         witnessed = any(
-            state.state.get("coverage") == "playthrough" for state in rec.states
+            state.state.get("coverage") == "playthrough"
+            for state in getattr(rec, "states", ()) or ()
         )
-        if rec.usages or witnessed:
+        name = str(rec.name)
+        unquoted = name.strip().strip('"')
+        token = unquoted.split()[0] if unquoted.split() else unquoted
+        if (
+            rec.usages
+            or witnessed
+            or name in consumed
+            or unquoted in consumed
+            or token in consumed
+        ):
             needed.add(id(rec))
             queue.append(rec)
 
@@ -151,7 +169,7 @@ def _prune_unused_composites(composites: list[Any]) -> int:
         for component in rec.components:
             if isinstance(component, Mapping) and component.get("kind") == "image":
                 references.add(str(component.get("source") or ""))
-        for state in rec.states:
+        for state in getattr(rec, "states", ()) or ():
             for component in state.components:
                 if component.kind == "image":
                     references.add(str(component.source))
@@ -859,9 +877,16 @@ class CompositeGenerator:
         if playthrough:
             kv("Playthrough states added", str(added))
 
-        unused_pruned = _prune_unused_composites(composites)
-        if unused_pruned:
-            kv("Unused composites skipped", str(unused_pruned))
+        if self.config.render_unused:
+            kv(
+                "Unused composite prune",
+                "disabled by config (render_unused=true)",
+            )
+        else:
+            consumed = consumption_names(self._script_paths())
+            unused_pruned = _prune_unused_composites(composites, consumed)
+            if unused_pruned:
+                kv("Unused composites skipped", str(unused_pruned))
 
         gui_filtered_recs = [
             c for c in composites if c.metadata.get("gui_filtered")
@@ -2105,6 +2130,7 @@ class CompositeGenerator:
 
         image_by_name = {img.name: img for img in parsed.images}
         records: list[CompositeRecord] = []
+        planned: list[tuple[CompositeRecord, ImageDef, list[Any]]] = []
         rendered = skipped = errored = 0
         for img in parsed.images:
             tag = img.name.strip().split()[0]
@@ -2129,6 +2155,7 @@ class CompositeGenerator:
                     "source_in_active_script_set": rel_source in active,
                     "resolved_component_count": len(resolved_components),
                     "planned_variants": len(variants),
+                    "renderable": True,
                 },
             )
             verdict = classify_and_filter(
@@ -2151,10 +2178,30 @@ class CompositeGenerator:
                 rec.error = (
                     f"gui-filtered[{verdict.category}]: {verdict.reason}"
                 )
-                records.append(rec)
+            records.append(rec)
+            planned.append((rec, img, variants))
+
+        # Consumption closure before ANY render work, mirroring the runtime
+        # pipeline: a composite the scripts can never display and no used
+        # composite includes would never be consumed by a script rewrite,
+        # so rendering it would emit an orphan output. Static display/screen
+        # statements count as consumption even when the walk never ran.
+        if not cfg.render_unused:
+            consumed = consumption_names(script_paths)
+            unused_pruned = _prune_unused_composites(records, consumed)
+            if unused_pruned:
+                kv("Unused composites skipped", str(unused_pruned))
+
+        for rec, img, variants in planned:
+            if rec.metadata.get("gui_filtered"):
                 skipped += 1
                 continue
-            out_dir = cfg.output_dir / (character or "shared")
+            if not rec.metadata.get("renderable", True):
+                rec.status = "skipped"
+                rec.error = _skip_reason(rec.metadata)
+                skipped += 1
+                continue
+            out_dir = cfg.output_dir / (rec.character or "shared")
             rendered_variants: list[dict[str, Any]] = []
             any_rendered = False
             first_out: str | None = None
@@ -2212,7 +2259,6 @@ class CompositeGenerator:
                     rec.status = "skipped"
                     rec.error = rendered_variants[0].get("error") if rendered_variants else "no variants"
                     skipped += 1
-            records.append(rec)
 
         char_manifest = build_character_manifest(parsed.characters, parsed.images, parsed.usages)
         comp_manifest = build_composite_manifest(records)

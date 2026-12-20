@@ -65,6 +65,265 @@ def test_unused_render_prune_preserves_execution_dependency_closure() -> None:
     assert unused.metadata["unused"] is True
 
 
+def test_static_pipeline_skips_unconsumed_composites_by_default(
+    tmp_path: Path,
+) -> None:
+    """A definition no script can display and no used composite includes
+    must not be rendered: the output could never be consumed by a rewrite."""
+    from dataclasses import replace
+
+    from converter.composite.config import CompositeConfig
+
+    project = tmp_path
+    game = project / "game"
+    _write_png(game / "chars/eileen/base.png")
+    _write_png(game / "bg/orphan.png")
+    _write_png(game / "bg/panel.png", (0, 0, 255, 255))
+    (game / "characters.rpy").write_text(
+        "define e = Character(\"Eileen\", image=\"eileen\")\n"
+        "layeredimage eileen:\n"
+        "    always:\n"
+        "        \"chars/eileen/base.png\"\n",
+        encoding="utf-8",
+    )
+    (game / "script.rpy").write_text(
+        "image orphan = \"bg/orphan.png\"\n"
+        "image panel = \"bg/panel.png\"\n"
+        "label start:\n"
+        "    show eileen\n"
+        "screen panelScreen:\n"
+        "    add \"panel\"\n",
+        encoding="utf-8",
+    )
+    config = project / "config.json"
+    config.write_text(
+        json.dumps(
+            {
+                "game_folder": "game",
+                "source_path": ".",
+                "runtime_base": ".",
+                "runtime_executable": "",
+                "runtime_version": "",
+                "launcher_name": "",
+                "active_script_set": ["characters.rpy", "script.rpy"],
+                "output_dir": "out",
+                "report_dir": "reports",
+            }
+        ),
+        encoding="utf-8",
+    )
+    cfg = CompositeConfig(
+        config_path=config,
+        game_folder=game,
+        source_path=project,
+        runtime_base=project,
+        runtime_executable=None,
+        runtime_version="",
+        launcher_name="",
+        active_script_set=("characters.rpy", "script.rpy"),
+        output_dir=project / "out",
+        report_dir=project / "reports",
+        raw={},
+    )
+
+    summary = CompositeGenerator(cfg).run(mode="static", clean=True)
+    # eileen (static show) and panel (screen add) are consumption roots;
+    # orphan has no consumption path anywhere and is skipped.
+    assert summary["composites_rendered"] == 2
+    assert summary["composites_skipped"] == 1
+    assert (project / "out/shared/panel.webp").exists()
+    assert not (project / "out/shared/orphan.webp").exists()
+    comps = json.loads(
+        (project / "reports/composites.json").read_text(encoding="utf-8")
+    )
+    orphan = next(r for r in comps["composites"] if r["name"] == "orphan")
+    assert orphan["status"] == "skipped"
+    assert "no execution usage or inclusion" in (orphan.get("error") or "")
+
+    enabled = CompositeGenerator(replace(cfg, render_unused=True)).run(
+        mode="static", clean=True
+    )
+    assert enabled["composites_rendered"] == 3
+    assert (project / "out/shared/orphan.webp").exists()
+
+
+def test_runtime_pipeline_prunes_unconsumed_composites_by_default(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The runtime pipeline's execution closure must also be flag-gated:
+    default prunes the unconsumed definition, the override renders it."""
+    from dataclasses import replace
+
+    from converter.composite.config import CompositeConfig
+
+    game = tmp_path / "game"
+    _write_png(game / "images/demo.png")
+    _write_png(game / "images/orphan.png", (0, 0, 255, 255))
+    _write_png(game / "images/latent.png", (0, 255, 0, 255))
+    _write_png(game / "images/panel.png", (255, 255, 0, 255))
+    (game / "script.rpy").write_text(
+        "label start:\n"
+        "    show demo\n"
+        "\n"
+        "label later:\n"
+        "    scene latent with fade\n"
+        "\n"
+        "screen panelScreen:\n"
+        "    add \"panel\"\n",
+        encoding="utf-8",
+    )
+    output_dir = game / "composites"
+    report_dir = output_dir / "reports"
+    cfg = CompositeConfig(
+        config_path=tmp_path / "config.json",
+        game_folder=game,
+        source_path=game,
+        runtime_base=tmp_path,
+        runtime_executable=None,
+        runtime_version="",
+        launcher_name="",
+        active_script_set=("script.rpy",),
+        output_dir=output_dir,
+        report_dir=report_dir,
+        raw={},
+    )
+    source = report_dir / "shards" / "introspect.ndjson"
+    source.parent.mkdir(parents=True)
+    records = [
+        {
+            "type": "meta",
+            "partial": True,
+            "coverage": {"carried_total_cap_exceeded": True},
+            "screen_width": 1920,
+            "screen_height": 1080,
+        },
+        {
+            "type": "image_def",
+            "name": "demo",
+            "tag": "demo",
+            "kind": "simple",
+            "components": [
+                {"kind": "file", "source": "images/demo.png", "x": 0, "y": 0}
+            ],
+            "states": [],
+        },
+        {
+            "type": "usage",
+            "statement": "show",
+            "name": "demo",
+            "tag": "demo",
+            "attributes": [],
+            "cumulative_attrs": [],
+            "source_file": "game/script.rpy",
+            "line": 2,
+            "label": "start",
+        },
+        {
+            "type": "image_def",
+            "name": "orphan",
+            "tag": "orphan",
+            "kind": "simple",
+            "components": [
+                {"kind": "file", "source": "images/orphan.png", "x": 0, "y": 0}
+            ],
+            "states": [],
+        },
+        {
+            "type": "image_def",
+            "name": "latent",
+            "tag": "latent",
+            "kind": "simple",
+            "components": [
+                {"kind": "file", "source": "images/latent.png", "x": 0, "y": 0}
+            ],
+            "states": [],
+        },
+        {
+            "type": "image_def",
+            "name": "panel",
+            "tag": "panel",
+            "kind": "simple",
+            "components": [
+                {"kind": "file", "source": "images/panel.png", "x": 0, "y": 0}
+            ],
+            "states": [],
+        },
+    ]
+    source.write_text(
+        "\n".join(json.dumps(record) for record in records) + "\n",
+        encoding="utf-8",
+    )
+
+    def fail_engine(*args, **kwargs):
+        raise AssertionError("Ren'Py introspection must not run during explicit reuse")
+
+    monkeypatch.setattr(
+        "converter.composite.generator.run_introspection", fail_engine
+    )
+    summary = CompositeGenerator(cfg).run(
+        mode="both",
+        clean=True,
+        workers=1,
+        playthrough=False,
+        gui_filter="off",
+        introspection_shard=source,
+    )
+    # demo has a runtime usage; latent and panel are static display /
+    # screen-add consumption roots; orphan has no consumption path at all.
+    assert summary["composites_rendered"] == 3
+    assert (output_dir / "shared/latent.webp").exists()
+    assert (output_dir / "shared/panel.webp").exists()
+    assert not (output_dir / "shared/orphan.webp").exists()
+
+    enabled = CompositeGenerator(replace(cfg, render_unused=True)).run(
+        mode="both",
+        clean=True,
+        workers=1,
+        playthrough=False,
+        gui_filter="off",
+        introspection_shard=source,
+    )
+    assert enabled["composites_rendered"] == 4
+    assert (output_dir / "shared/orphan.webp").exists()
+
+
+def test_unused_prune_treats_static_consumption_evidence_as_roots() -> None:
+    """Static display evidence must keep a definition render-eligible even
+    when the bounded walk never captured a usage for it."""
+    from converter.composite.generator import _prune_unused_composites
+    from converter.composite.merge import RuntimeComposite, RuntimeState
+    from converter.composite.models import ComponentRef
+
+    def rec(name: str) -> RuntimeComposite:
+        return RuntimeComposite(
+            name=name,
+            tag=name,
+            kind="layeredimage",
+            character=None,
+            states=[
+                RuntimeState(
+                    "",
+                    [ComponentRef(source=f"{name}.png", kind="file")],
+                    {"coverage": "runtime-resolved"},
+                )
+            ],
+            usages=[],
+            components=[],
+            metadata={"renderable": True},
+        )
+
+    statically_shown = rec("bgSideDorm1")
+    dead = rec("monsterTarget11")
+
+    assert (
+        _prune_unused_composites([statically_shown, dead], {"bgSideDorm1"}) == 1
+    )
+    assert statically_shown.metadata["renderable"] is True
+    assert "unused" not in statically_shown.metadata
+    assert dead.metadata["renderable"] is False
+    assert dead.metadata["unused"] is True
+
+
 def test_runtime_run_forwards_explicit_introspection_shard(
     tmp_path: Path, monkeypatch
 ) -> None:

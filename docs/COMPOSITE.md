@@ -14,6 +14,18 @@ Important distinctions:
 - A **usage** is a game statement that may display an output.
 - **Rendered** means pixels exist; **emitted** means the final application references them.
 
+Unconsumed definitions are skipped by default: when a definition has no
+execution usage, no dependency inclusion by a used composite, no playthrough
+witness, and no static display/screen reference in the parsed script corpus
+(`show`/`scene`/`show expression`, `show screen`/`call screen`/`use`, and
+screen `add` statements — see `converter.composite.consumption`), its states
+are marked `skipped` with reason "no execution usage or inclusion by a used
+composite" and it never enters rendering. This keeps every emitted output
+tied to a script consumption path — including sites the bounded walk never
+executed, since script application replaces definitions at the image-registry
+level. Set `"render_unused": true` in `config.json` to render them anyway
+(for example when auditing the full image registry).
+
 ## Commands
 
 ```bash
