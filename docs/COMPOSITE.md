@@ -26,6 +26,25 @@ executed, since script application replaces definitions at the image-registry
 level. Set `"render_unused": true` in `config.json` to render them anyway
 (for example when auditing the full image registry).
 
+Character associations are derived automatically after each runtime run into
+`composite_characters` (`converter.composite.associate.derive`), with an
+honest confidence cascade: `verified` — an executed say site whose resolved
+speaker is the character and whose say tag equals the definition's tag (the
+speaker's own sprite); `execution-grounded` — the say played while the
+definition was displayed (co-occurrence context is approximated from executed
+`show`/`scene`/`hide` sites in per-file script order, recorded as
+`role="supporting"`, never ownership); `inferred` — a unique, boundary-safe
+tag convention (`peXS6` → `pe`; `katB` matches `kat`, never `ka`) for
+definitions without verified evidence; `manual` — ambiguous conventions
+(e.g. two characters sharing one image tag) and unresolvable speakers go to
+`association_reviews` instead of guesses. Narrator lines never associate.
+Ambiguous or unknown speaker aliases are disambiguated by the say site's
+image tag — the hook records the speaking Character's own tag, so a tag
+matching exactly one character resolves the say with evidence (e.g. Captain's
+variable collides with Carmen, but a `sc` say can only be Captain); a tag
+shared by several candidates (Captain/Scarlet on `sc`) stays an explicit
+review. Coverage is printed per run and stored in `summary["association"]`.
+
 ## Commands
 
 ```bash

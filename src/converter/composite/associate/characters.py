@@ -167,8 +167,21 @@ def register_character(conn: sqlite3.Connection, run_id: str, record: CharacterI
     return character_id
 
 
-def resolve_speaker(conn: sqlite3.Connection, run_id: str, speaker: Any) -> SpeakerResolution:
-    """Resolve a raw speaker to a character or an explicit review outcome."""
+def resolve_speaker(
+    conn: sqlite3.Connection,
+    run_id: str,
+    speaker: Any,
+    *,
+    say_tag: str | None = None,
+) -> SpeakerResolution:
+    """Resolve a raw speaker to a character or an explicit review outcome.
+
+    ``say_tag`` is the speaking Character's image tag as the hook recorded
+    it on the say site. When the alias alone is ambiguous (several
+    characters share one variable/name) or unknown, a tag that matches
+    exactly one character resolves the say without becoming a guess: the
+    hook read the tag from the very Character object that spoke.
+    """
     if speaker is None or not str(speaker).strip():
         return SpeakerResolution(character_id=_NARRATOR_ID, status="narrator")
     raw = str(speaker).strip()
@@ -180,6 +193,34 @@ def resolve_speaker(conn: sqlite3.Connection, run_id: str, speaker: Any) -> Spea
     character_ids = sorted({str(row["character_id"]) for row in rows if row["character_id"]})
     if len(character_ids) == 1 and all(row["status"] == "resolved" for row in rows):
         return SpeakerResolution(character_id=character_ids[0], status="resolved")
+    tag = str(say_tag or "").strip()
+    if tag:
+        tag_by_character = {
+            str(row["character_id"]): str(row["image_tag"])
+            for row in conn.execute(
+                """
+                SELECT character_id, image_tag FROM characters
+                WHERE run_id = ? AND image_tag IS NOT NULL AND is_system = 0
+                """,
+                (run_id,),
+            )
+        }
+        if character_ids:
+            matches = [
+                character_id
+                for character_id in character_ids
+                if tag_by_character.get(character_id) == tag
+            ]
+        else:
+            matches = [
+                character_id
+                for character_id, image_tag in tag_by_character.items()
+                if image_tag == tag
+            ]
+        if len(matches) == 1:
+            return SpeakerResolution(
+                character_id=matches[0], status="resolved-by-say-tag"
+            )
     if not rows:
         review_id = _review(
             conn,

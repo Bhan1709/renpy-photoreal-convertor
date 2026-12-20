@@ -12,6 +12,7 @@ from .characters import (
     register_character,
     resolve_speaker,
 )
+from .derive import DerivationStats, derive_character_associations
 from .dialogues import (
     DialogueInput,
     SceneInput,
@@ -26,6 +27,7 @@ __all__ = [
     "AssociateDefinitionInput",
     "AssociationIngestStats",
     "CharacterInput",
+    "DerivationStats",
     "DialogueInput",
     "SceneEvent",
     "SceneInput",
@@ -36,6 +38,7 @@ __all__ = [
     "associate_definition_characters",
     "association_coverage",
     "create_scene_instance",
+    "derive_character_associations",
     "ingest_association_shard",
     "normalize_alias",
     "register_character",

@@ -190,6 +190,46 @@ def _prune_unused_composites(
     return pruned
 
 
+def _derive_associations(
+    cfg: CompositeConfig, run_id: str, shard_path: Path
+) -> dict[str, Any]:
+    """Derive composite↔character links from executed say/show evidence.
+
+    Reads the shard's usage records (say sites carry the resolved speaker),
+    writes ``composite_characters`` through the honest confidence cascade
+    (verified own-sprite speech, execution-grounded co-occurrence, inferred
+    tag convention, reviews for ambiguity), and returns coverage plus
+    derivation stats. Association is enrichment: a failure degrades to an
+    error marker in the summary instead of failing the run.
+    """
+    import json
+
+    from .associate import association_coverage, derive_character_associations
+    from .storage.db import connect
+
+    usages: list[dict[str, Any]] = []
+    with shard_path.open("r", encoding="utf-8", errors="replace") as stream:
+        for line in stream:
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if record.get("type") == "usage":
+                usages.append(record)
+    conn = connect(cfg.report_dir / "matrix.sqlite")
+    try:
+        stats = derive_character_associations(conn, run_id, usages)
+        coverage = association_coverage(conn, run_id)
+    except Exception as exc:  # noqa: BLE001 - enrichment must not fail runs
+        return {"ok": False, "error": str(exc)}
+    finally:
+        conn.close()
+    return {"ok": True, "derived": asdict(stats), **coverage}
+
+
 def _safe_name_text(name: str) -> str:
     return name.replace('"', "").replace("/", "__").replace(" ", "_")
 
@@ -1773,6 +1813,7 @@ class CompositeGenerator:
         summary["substitution_status"] = "ready" if storage["apply_ready"] else "partial"
         summary["substitution"] = storage["matrix"]
         timings["storage_s"] = storage["elapsed_s"]
+        summary["association"] = _derive_associations(cfg, run_id, shard_path)
         timings["total_s"] = round(time.monotonic() - t0, 2)
         if export_json:
             write_json(summary_path, summary)
@@ -1860,6 +1901,23 @@ class CompositeGenerator:
             )
         kv("Composites with usages", f"{len(records) - empty_usages}/{len(records)}")
         kv("SQLite run", f"{run_id} ({storage['lifecycle']})")
+        _association = summary.get("association") or {}
+        if _association.get("ok"):
+            derived = _association.get("derived") or {}
+            kv(
+                "Character associations",
+                f"{_association.get('composite_character_links', 0)} links / "
+                f"{derived.get('definitions_associated', 0)} definitions "
+                f"(verified {derived.get('verified_links', 0)}, grounded "
+                f"{derived.get('grounded_links', 0)}, inferred "
+                f"{derived.get('inferred_links', 0)}, reviews "
+                f"{_association.get('review_open', 0)})",
+            )
+        else:
+            warning(
+                "Character association derivation failed: "
+                + str(_association.get("error"))
+            )
         kv("SQLite database", str(cfg.report_dir / "matrix.sqlite"))
         if export_json:
             kv("Characters manifest", str(char_path))

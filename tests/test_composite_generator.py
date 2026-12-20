@@ -324,6 +324,145 @@ def test_unused_prune_treats_static_consumption_evidence_as_roots() -> None:
     assert dead.metadata["unused"] is True
 
 
+def test_runtime_pipeline_derives_character_associations(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """The runtime pipeline populates composite_characters from the shard:
+    a say by a resolved speaker over the speaker's own sprite verifies."""
+    from converter.composite.config import CompositeConfig
+
+    game = tmp_path / "game"
+    _write_png(game / "images/demo.png")
+    _write_png(game / "images/ha.png", (0, 255, 0, 255))
+    (game / "script.rpy").write_text(
+        'label start:\n    show demo\n    show ha\n    h "Hi"\n',
+        encoding="utf-8",
+    )
+    output_dir = game / "composites"
+    report_dir = output_dir / "reports"
+    cfg = CompositeConfig(
+        config_path=tmp_path / "config.json",
+        game_folder=game,
+        source_path=game,
+        runtime_base=tmp_path,
+        runtime_executable=None,
+        runtime_version="",
+        launcher_name="",
+        active_script_set=("script.rpy",),
+        output_dir=output_dir,
+        report_dir=report_dir,
+        raw={},
+    )
+    source = report_dir / "shards" / "introspect.ndjson"
+    source.parent.mkdir(parents=True)
+    records = [
+        {
+            "type": "meta",
+            "partial": True,
+            "coverage": {"carried_total_cap_exceeded": True},
+            "screen_width": 1920,
+            "screen_height": 1080,
+        },
+        {
+            "type": "character",
+            "variable": "h",
+            "name": "Hazel",
+            "image_tag": "ha",
+            "aliases": ["Haz"],
+            "speaker_variables": ["h"],
+        },
+        {
+            "type": "image_def",
+            "name": "demo",
+            "tag": "demo",
+            "kind": "simple",
+            "components": [
+                {"kind": "file", "source": "images/demo.png", "x": 0, "y": 0}
+            ],
+            "states": [],
+        },
+        {
+            "type": "usage",
+            "statement": "show",
+            "name": "demo",
+            "tag": "demo",
+            "attributes": [],
+            "cumulative_attrs": [],
+            "source_file": "game/script.rpy",
+            "line": 2,
+            "label": "start",
+        },
+        {
+            "type": "image_def",
+            "name": "ha",
+            "tag": "ha",
+            "kind": "simple",
+            "components": [
+                {"kind": "file", "source": "images/ha.png", "x": 0, "y": 0}
+            ],
+            "states": [],
+        },
+        {
+            "type": "usage",
+            "statement": "show",
+            "name": "ha",
+            "tag": "ha",
+            "attributes": [],
+            "cumulative_attrs": [],
+            "source_file": "game/script.rpy",
+            "line": 3,
+            "label": "start",
+        },
+        {
+            "type": "usage",
+            "statement": "say",
+            "speaker": "h",
+            "tag": "ha",
+            "attributes": [],
+            "source_file": "game/script.rpy",
+            "line": 4,
+            "label": "start",
+        },
+    ]
+    source.write_text(
+        "\n".join(json.dumps(record) for record in records) + "\n",
+        encoding="utf-8",
+    )
+
+    def fail_engine(*args, **kwargs):
+        raise AssertionError("Ren'Py introspection must not run during explicit reuse")
+
+    monkeypatch.setattr(
+        "converter.composite.generator.run_introspection", fail_engine
+    )
+    summary = CompositeGenerator(cfg).run(
+        mode="both",
+        clean=True,
+        workers=1,
+        playthrough=False,
+        gui_filter="off",
+        introspection_shard=source,
+    )
+
+    association = summary["association"]
+    assert association["ok"] is True
+    # ha↔Hazel verified (own-sprite say) + demo↔Hazel grounded (Hazel spoke
+    # while demo was displayed).
+    assert association["composite_character_links"] == 2
+    assert association["derived"]["verified_links"] == 1
+    assert association["derived"]["grounded_links"] == 1
+    assert association["aliases_resolved"] >= 1
+    # The derivation must persist: verify from a fresh readonly connection.
+    from converter.composite.storage import connect as storage_connect
+
+    fresh = storage_connect(report_dir / "matrix.sqlite", readonly=True)
+    persisted = fresh.execute(
+        "SELECT COUNT(*) FROM composite_characters"
+    ).fetchone()[0]
+    fresh.close()
+    assert persisted == 2
+
+
 def test_runtime_run_forwards_explicit_introspection_shard(
     tmp_path: Path, monkeypatch
 ) -> None:
