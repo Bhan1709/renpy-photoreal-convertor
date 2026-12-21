@@ -49,6 +49,60 @@ def _quoted(text: str) -> str | None:
     return match.group(1) or match.group(2) or ""
 
 
+def consumption_from_lines(lines: Iterable[str]) -> set[str]:
+    """Names referenced by display and screen statements in script lines.
+
+    The per-line core of :func:`consumption_names`, exposed so the
+    generator's fused corpus scan (consumption + definition provenance in
+    one read pass) shares exactly this implementation.
+    """
+    candidates: set[str] = set()
+    for raw in lines:
+        line = _strip_comment(raw)
+        if not line.strip():
+            continue
+        show = _SHOW_RE.match(line)
+        if show is not None:
+            target = show.group(1)
+            if _EXPRESSION_RE.match(target):
+                for match in _STRING_RE.finditer(target):
+                    value = match.group(1) or match.group(2) or ""
+                    if value:
+                        candidates.add(value)
+            else:
+                screen_target = _SCREEN_TARGET_RE.match(target)
+                if screen_target is not None:
+                    candidates.add(screen_target.group(1))
+                else:
+                    token = _TOKEN_RE.match(target)
+                    if token is not None:
+                        candidates.add(token.group(0))
+            continue
+        add = _ADD_RE.match(line)
+        if add is not None:
+            target = add.group(1)
+            if target.startswith(("\"", "'")):
+                value = _quoted(target)
+                if value:
+                    candidates.add(value)
+            else:
+                token = _TOKEN_RE.match(target)
+                if token is not None:
+                    candidates.add(token.group(0))
+            continue
+        use = _USE_RE.match(line)
+        if use is not None:
+            candidates.add(use.group(1))
+            continue
+        call_screen = _CALL_SCREEN_RE.match(line)
+        if call_screen is not None:
+            candidates.add(call_screen.group(1))
+            continue
+        for match in _RENPY_DISPLAY_RE.finditer(line):
+            candidates.add(match.group(2))
+    return candidates
+
+
 def consumption_names(script_paths: Iterable[Path]) -> set[str]:
     """Names referenced by display and screen statements in the scripts."""
     candidates: set[str] = set()
@@ -57,47 +111,5 @@ def consumption_names(script_paths: Iterable[Path]) -> set[str]:
             text = path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        for raw in text.splitlines():
-            line = _strip_comment(raw)
-            if not line.strip():
-                continue
-            show = _SHOW_RE.match(line)
-            if show is not None:
-                target = show.group(1)
-                if _EXPRESSION_RE.match(target):
-                    for match in _STRING_RE.finditer(target):
-                        value = match.group(1) or match.group(2) or ""
-                        if value:
-                            candidates.add(value)
-                else:
-                    screen_target = _SCREEN_TARGET_RE.match(target)
-                    if screen_target is not None:
-                        candidates.add(screen_target.group(1))
-                    else:
-                        token = _TOKEN_RE.match(target)
-                        if token is not None:
-                            candidates.add(token.group(0))
-                continue
-            add = _ADD_RE.match(line)
-            if add is not None:
-                target = add.group(1)
-                if target.startswith(("\"", "'")):
-                    value = _quoted(target)
-                    if value:
-                        candidates.add(value)
-                else:
-                    token = _TOKEN_RE.match(target)
-                    if token is not None:
-                        candidates.add(token.group(0))
-                continue
-            use = _USE_RE.match(line)
-            if use is not None:
-                candidates.add(use.group(1))
-                continue
-            call_screen = _CALL_SCREEN_RE.match(line)
-            if call_screen is not None:
-                candidates.add(call_screen.group(1))
-                continue
-            for match in _RENPY_DISPLAY_RE.finditer(line):
-                candidates.add(match.group(2))
+        candidates |= consumption_from_lines(text.splitlines())
     return candidates

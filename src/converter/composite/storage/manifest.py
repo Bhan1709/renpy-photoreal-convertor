@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ..fingerprint import composite_identity, pixel_fp
-from ..integrity import validate_state
+from ..integrity import registered_sources, validate_state
 from .db import canonical_json, stable_hash, transaction
 from .ingest import visual_components
 
@@ -294,6 +294,7 @@ def _update_state(
     components: list[dict[str, Any]] | None = None,
     raw_definition: dict[str, Any] | None = None,
     raw_state: dict[str, Any] | None = None,
+    definition_registered_sources: list[str] | None = None,
 ) -> bool:
     metadata = _metadata_of(state)
     metadata.update(
@@ -317,7 +318,9 @@ def _update_state(
         if components is not None
         else json.loads(state["components_json"] or "[]")
     )
-    verdict = validate_state(raw_definition, raw_state)
+    verdict = validate_state(
+        raw_definition, raw_state, registered_sources_list=definition_registered_sources
+    )
     integrity = str(verdict.get("status"))
     manifest_status = str(manifest_state.get("status") or "pending")
     standalone = str(state["standalone_eligibility"])
@@ -391,33 +394,39 @@ def _ingest_composites_payload(
         raise TypeError("composites manifest must contain a list of records")
     stats = ManifestIngestStats()
     counts = stats.__dict__
-    candidate_cache: dict[tuple[str, ...], list[tuple[sqlite3.Row, str]]] = {}
+    # Per-DEFINITION candidate cache: the previous per-definition-TUPLE key
+    # re-fetched every state (plus full definition raw/metadata JSON) for each
+    # distinct definition combination — the single largest manifest-ingest
+    # cost on the production payload.
+    candidate_cache: dict[str, list[tuple[sqlite3.Row, str]]] = {}
     raw_definitions: dict[str, dict[str, Any]] = {}
+    registered_by_definition: dict[str, list[str]] = {}
     raw_states: dict[str, dict[str, Any]] = {}
 
-    def _candidates(definition_ids: list[str]) -> list[tuple[sqlite3.Row, str]]:
-        key = tuple(sorted(definition_ids))
-        cached = candidate_cache.get(key)
+    def _load_candidates(definition_id: str) -> list[tuple[sqlite3.Row, str]]:
+        cached = candidate_cache.get(definition_id)
         if cached is not None:
             return cached
-        placeholders = ",".join("?" for _ in definition_ids)
-        candidates = conn.execute(
-            f"""
+        rows = conn.execute(
+            """
             SELECT s.state_id, s.definition_id, s.metadata_json, s.components_json,
                    s.standalone_eligibility, d.raw_json AS definition_raw_json,
                    d.metadata_json AS definition_metadata_json
             FROM states s JOIN definitions d ON d.definition_id = s.definition_id
-            WHERE s.definition_id IN ({placeholders})
+            WHERE s.definition_id = ?
             """,
-            definition_ids,
+            (definition_id,),
         ).fetchall()
         cached = []
-        for row in candidates:
-            definition_id = str(row["definition_id"])
+        for row in rows:
             state_id = str(row["state_id"])
             if definition_id not in raw_definitions:
-                raw_definitions[definition_id] = json.loads(
-                    row["definition_raw_json"] or "{}"
+                raw_definition = json.loads(row["definition_raw_json"] or "{}")
+                raw_definitions[definition_id] = raw_definition
+                # One registered-source walk per definition, reused by every
+                # state verdict of this definition below.
+                registered_by_definition[definition_id] = registered_sources(
+                    raw_definition
                 )
             try:
                 components = json.loads(row["components_json"] or "[]")
@@ -433,8 +442,14 @@ def _ingest_composites_payload(
                 components, definition_metadata
             )
             cached.append((row, _state_identity(state_metadata, components)))
-        candidate_cache[key] = cached
+        candidate_cache[definition_id] = cached
         return cached
+
+    def _candidates(definition_ids: list[str]) -> list[tuple[sqlite3.Row, str]]:
+        result: list[tuple[sqlite3.Row, str]] = []
+        for definition_id in dict.fromkeys(definition_ids):
+            result.extend(_load_candidates(definition_id))
+        return result
 
     for record in records:
         counts["records"] += 1
@@ -644,6 +659,9 @@ def _ingest_composites_payload(
                             else None
                         ),
                         raw_definition=raw_definitions.get(target_definition_id),
+                        definition_registered_sources=registered_by_definition.get(
+                            target_definition_id
+                        ),
                     )
                     counts["outputs_updated"] += int(updated)
                     continue
@@ -670,6 +688,9 @@ def _ingest_composites_payload(
                 ),
                 raw_definition=raw_definitions.get(str(matches[0]["definition_id"])),
                 raw_state=raw_states.get(str(matches[0]["state_id"])),
+                definition_registered_sources=registered_by_definition.get(
+                    str(matches[0]["definition_id"])
+                ),
             )
             counts["states_matched"] += 1
             counts["outputs_updated"] += int(updated)
@@ -718,15 +739,24 @@ def validate_run_integrity(conn: sqlite3.Connection, run_id: str) -> int:
     ).fetchall()
     updated = 0
     raw_definitions: dict[str, dict[str, Any]] = {}
+    registered_by_definition: dict[str, list[str]] = {}
     with transaction(conn):
         for row in rows:
             definition_id = str(row["definition_id"])
             if definition_id not in raw_definitions:
-                raw_definitions[definition_id] = json.loads(row["definition_raw_json"])
+                raw_definition = json.loads(row["definition_raw_json"])
+                raw_definitions[definition_id] = raw_definition
+                registered_by_definition[definition_id] = registered_sources(
+                    raw_definition
+                )
             raw_definition = raw_definitions[definition_id]
             raw_state = json.loads(row["metadata_json"])
             raw_state["components"] = json.loads(row["components_json"] or "[]")
-            verdict = validate_state(raw_definition, raw_state)
+            verdict = validate_state(
+                raw_definition,
+                raw_state,
+                registered_sources_list=registered_by_definition[definition_id],
+            )
             if raw_state.get("renderable") is False and verdict.get("status") not in (
                 "invalid-incomplete",
                 "invalid-unreachable",

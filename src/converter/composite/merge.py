@@ -33,6 +33,7 @@ from .integrity import (
     apply_verdict,
     is_render_eligible,
     manifest_status,
+    registered_sources,
     representative_components,
     standalone_metadata,
     summarize_records,
@@ -436,6 +437,10 @@ def plan_states(
     """
     kind = image_def.get("kind", "displayable")
     animation = animation_metadata(image_def)
+    # One walk per definition, not per state verdict: every matched-rule
+    # validate_state below would otherwise re-scan the definition's full
+    # state list.
+    definition_registered_sources = registered_sources(image_def)
 
     worker_states = image_def.get("states")
     if worker_states:
@@ -495,7 +500,12 @@ def plan_states(
                 n += 1
             used_suffixes.add(suffix)
 
-            integrity = validate_state(image_def, st, comps)
+            integrity = validate_state(
+                image_def,
+                st,
+                comps,
+                registered_sources_list=definition_registered_sources,
+            )
             if not comps:
                 # Resolved at runtime with nothing visible (all conditions
                 # false at this site). Recorded, never rendered, and never
@@ -730,13 +740,22 @@ def plan_states(
                 state=variant_meta,
             )
         )
+    fallback_registered_sources = registered_sources(image_def)
     for planned in states:
         planned.state.update(interaction_evidence)
         raw_state = {
             **planned.state,
             "components": planned.components,
         }
-        apply_verdict(planned.state, validate_state(image_def, raw_state, planned.components))
+        apply_verdict(
+            planned.state,
+            validate_state(
+                image_def,
+                raw_state,
+                planned.components,
+                registered_sources_list=fallback_registered_sources,
+            ),
+        )
         if animation:
             planned.state["animation_frame"] = animation.get("representative_frame")
             planned.state["animation_complete"] = False
@@ -1624,6 +1643,7 @@ def plan_composites(
             _stripped = 0
             _emptied: list[dict[str, Any]] = []
             _kept_states: list[RuntimeState] = []
+            strip_registered_sources = registered_sources(image_def)
             for st in states:
                 kept = [c for c in st.components if not is_gui_asset(c.source)]
                 if len(kept) == len(st.components):
@@ -1644,7 +1664,15 @@ def plan_composites(
                 # Re-run integrity after GUI stripping: removing a UI layer
                 # must not silently turn a previously valid stack into an
                 # incomplete character export.
-                apply_verdict(st.state, validate_state(image_def, st.state, kept))
+                apply_verdict(
+                    st.state,
+                    validate_state(
+                        image_def,
+                        st.state,
+                        kept,
+                        registered_sources_list=strip_registered_sources,
+                    ),
+                )
                 # component_count was derived pre-strip; the fingerprint
                 # stays the state's IDENTITY (it keys playthrough dedupe),
                 # so only the count is refreshed.

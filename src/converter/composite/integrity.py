@@ -90,27 +90,50 @@ def _source_sites(state: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def _component_sources(components: Iterable[Any] | None) -> list[str]:
+    # `type(x) is dict` short-circuits before the Mapping ABC check: the
+    # validator runs over tens of thousands of plain-JSON components per run,
+    # and the ABC machinery dominated its profile (optimization-slice 5
+    # pattern). Subclasses still take the isinstance path.
     sources: list[str] = []
+    seen: set[str] = set()
     for component in components or ():
-        if isinstance(component, Mapping):
+        if type(component) is dict or isinstance(component, Mapping):
             source = component.get("source")
         else:
             source = getattr(component, "source", None)
-        if source and str(source) not in sources:
-            sources.append(str(source))
+        if source:
+            text = str(source)
+            if text not in seen:
+                seen.add(text)
+                sources.append(text)
     return sources
 
 
-def _registered_sources(image_def: Mapping[str, Any]) -> list[str]:
+def registered_sources(image_def: Mapping[str, Any]) -> list[str]:
+    """Every source the definition (and each of its states) registers.
+
+    validate_state is pure and its callers reuse one definition object
+    across many state verdicts, but the old private version re-walked the
+    definition's ENTIRE state list for every matched-rule verdict (846k
+    component checks / 8.7M Mapping-ABC checks on the production manifest).
+    It is now public so batch callers can compute it ONCE per definition and
+    pass it to :func:`validate_state` via ``registered_sources=`` — no
+    module-level mutable cache (forbidden by the module-state guard).
+    """
     sources = _component_sources(image_def.get("components") or ())
+    seen = set(sources)
     for source in image_def.get("files") or ():
-        if source and str(source) not in sources:
-            sources.append(str(source))
+        if source:
+            text = str(source)
+            if text not in seen:
+                seen.add(text)
+                sources.append(text)
     for state in image_def.get("states") or ():
-        if not isinstance(state, Mapping):
+        if type(state) is not dict and not isinstance(state, Mapping):
             continue
         for source in _component_sources(state.get("components") or ()):
-            if source not in sources:
+            if source not in seen:
+                seen.add(source)
                 sources.append(source)
     return sources
 
@@ -204,6 +227,13 @@ def _rule_matches(
     return False
 
 
+@lru_cache(maxsize=256)
+def _predicate_pattern(source: str, flags: int) -> re.Pattern[str]:
+    # Rule predicates are fixed strings evaluated per state per source;
+    # compiling once removes the per-call re.parse cost.
+    return re.compile(source, flags)
+
+
 def _predicate_matches(
     predicate: Mapping[str, Any],
     values: Mapping[str, Any],
@@ -226,8 +256,9 @@ def _predicate_matches(
         if predicate.get("basename"):
             source_texts = [source.replace("\\", "/").rsplit("/", 1)[-1] for source in source_texts]
         flags = re.IGNORECASE if predicate.get("ignore_case") else 0
+        pattern = _predicate_pattern(str(predicate["source"]), flags)
         found = any(
-            re.search(str(predicate["source"]), source, flags) is not None
+            pattern.search(source) is not None
             for source in source_texts
         )
         return found is bool(predicate.get("present", True))
@@ -306,12 +337,19 @@ def validate_state(
     image_def: Mapping[str, Any],
     state: Mapping[str, Any],
     components: Iterable[Any] | None = None,
+    *,
+    registered_sources_list: list[str] | None = None,
 ) -> dict[str, Any]:
     """Return the integrity verdict for one resolved state.
 
     The function is pure and performs no filesystem access.  Source evidence
     records registry/resolved paths; actual file existence remains the
     renderer's existing missing-component responsibility.
+
+    ``registered_sources_list`` lets batch callers supply the definition's
+    precomputed :func:`registered_sources` (they usually validate many states
+    of one definition); without it the definition is walked per verdict as
+    before.
     """
     values = {
         str(key): value
@@ -319,6 +357,11 @@ def validate_state(
     }
     selected_sources = _component_sources(
         components if components is not None else state.get("components") or ()
+    )
+    definition_sources = (
+        registered_sources_list
+        if registered_sources_list is not None
+        else registered_sources(image_def)
     )
 
     def evidence(required_groups: list[str]) -> dict[str, Any]:
@@ -330,7 +373,9 @@ def validate_state(
             "source_sites": _source_sites(state),
             "asset_evidence": {
                 "selected_sources": selected_sources,
-                "registered_sources": _registered_sources(image_def),
+                # Copy: callers may pass a shared per-definition list, and
+                # verdict payloads must never alias caller state.
+                "registered_sources": list(definition_sources),
                 "note": (
                     "No layer selected is not evidence that the source asset "
                     "is missing. Registered/resolved source paths are retained "
@@ -517,7 +562,7 @@ def standalone_metadata(
     """Classify the two required output-role overrides; retain other behavior."""
     direct = any(usage.get("statement") in ("show", "scene") for usage in usages)
     if part_of and not direct and visual_only and not interactive:
-        own_sources = set(_registered_sources(image_def))
+        own_sources = set(registered_sources(image_def))
         included = bool(own_sources & set(parent_sources))
         status = "part-only" if included else "dormant-part"
         return {
@@ -627,17 +672,24 @@ def build_usage_substitution_index(
             for state in states
             if state.get("status") == "rendered" and state.get("output_path")
         ]
+        # The invalid-status filter is usage-independent — hoist it out of the
+        # per-usage loop so only `_state_matches_usage` runs per usage over
+        # the (usually few) invalid states.
+        invalid_state_metas = [
+            state.get("state") or {}
+            for state in states
+            if (state.get("state") or {}).get("integrity", {}).get("status")
+            in _INVALID_STATUSES
+        ]
         for usage in record.get("usages") or ():
             key = f"{usage.get('source_file')}:{usage.get('line')}"
             statement = usage.get("statement")
             standalone = metadata.get("standalone") or {}
             animation = metadata.get("animation") or {}
             invalid_matches = [
-                state
-                for state in states
-                if (state.get("state") or {}).get("integrity", {}).get("status")
-                in _INVALID_STATUSES
-                and _state_matches_usage(state.get("state") or {}, usage)
+                state_meta
+                for state_meta in invalid_state_metas
+                if _state_matches_usage(state_meta, usage)
             ]
 
             output_path: Any = None
@@ -708,8 +760,8 @@ def build_usage_substitution_index(
             if invalid_matches:
                 entry["integrity_verdicts"] = sorted(
                     {
-                        str((state.get("state") or {}).get("integrity", {}).get("status"))
-                        for state in invalid_matches
+                        str(state_meta.get("integrity", {}).get("status"))
+                        for state_meta in invalid_matches
                     }
                 )
             index.setdefault(key, []).append(entry)

@@ -90,6 +90,11 @@ def connect(path: Path, *, readonly: bool = False, initialize: bool = True) -> s
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
     conn.execute("PRAGMA busy_timeout = 5000")
+    # 64 MiB page cache + in-memory temp tables: state payloads average
+    # ~3KB, so the 2MB default cache thrashed during bulk ingest (measured
+    # 16.5s -> 14.7s on the real introspection shard).
+    conn.execute("PRAGMA cache_size = -65536")
+    conn.execute("PRAGMA temp_store = MEMORY")
     if not readonly:
         conn.execute("PRAGMA journal_mode = WAL")
         conn.execute("PRAGMA synchronous = NORMAL")

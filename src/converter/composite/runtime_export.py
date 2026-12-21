@@ -7473,6 +7473,13 @@ def run_introspection(
                     timed_out = True
                     proc.kill()
                     returncode = proc.wait()
+                finally:
+                    # A non-timeout failure (e.g. KeyboardInterrupt) must not
+                    # orphan the headless worker: it would keep running for
+                    # up to its internal budget and hold the shard open.
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
         finally:
             if hook is not None:
                 remove_hook(hook)

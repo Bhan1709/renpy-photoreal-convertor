@@ -1300,6 +1300,10 @@ class PlaythroughResult:
     timed_out: bool
     returncode: int | None
     worker_log_tail: str
+    # The already-parsed witness records from run_playthrough's own shard
+    # read, so callers can reuse them instead of re-reading the file. None
+    # for failed runs that never produced a shard.
+    parsed_states: list[dict[str, Any]] | None = None
 
 
 def _failed(reason: str) -> PlaythroughResult:
@@ -1435,7 +1439,20 @@ def run_playthrough(
             (out_dir / "last_playthrough_hook.rpy").write_text(
                 hook.read_text(encoding="utf-8"), encoding="utf-8"
             )
-            cmd = [str(exe), str(launcher), ".", "run"]
+            cmd = [
+                str(exe),
+                str(launcher),
+                ".",
+                "run",
+                # Command-line --savedir: applied in renpy/main.py BEFORE
+                # renpy.persistent.init(), so persistent data is fully
+                # isolated from the staged game and any real user saves.
+                # (The hook's init-999 savedir override is too late for the
+                # initial persistent read — the spike runner learned this the
+                # hard way and needed repair_persistent to undo pollution.)
+                "--savedir",
+                str(saves),
+            ]
             with open(log_path, "wb") as log_fh:
                 proc = subprocess.Popen(
                     cmd,
@@ -1451,6 +1468,14 @@ def run_playthrough(
                     timed_out = True
                     proc.kill()
                     returncode = proc.wait()
+                finally:
+                    # A non-timeout failure (e.g. KeyboardInterrupt) must not
+                    # orphan the engine: it would keep a window open, hold
+                    # the shard file, and lock game/saves against the
+                    # restore below.
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
         finally:
             if hook is not None:
                 remove_hook(hook)
@@ -1472,6 +1497,7 @@ def run_playthrough(
         timed_out=timed_out,
         returncode=returncode,
         worker_log_tail=_log_tail(log_path),
+        parsed_states=states,
     )
 
 

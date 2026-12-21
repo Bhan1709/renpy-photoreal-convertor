@@ -12,7 +12,9 @@ Two pipelines:
 from __future__ import annotations
 
 import hashlib
+import json
 import os
+import re
 import time
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -24,7 +26,7 @@ from cli import error, info, kv, loading, progress_bar, rule, success, warning
 
 from . import renderer
 from .config import CompositeConfig, load_composite_config
-from .consumption import consumption_names
+from .consumption import consumption_from_lines, consumption_names
 from .gui_filter import GUI_FILTER_MODES, classify_and_filter
 from .integrity import (
     INTEGRITY_VALIDATOR_VERSION,
@@ -191,34 +193,22 @@ def _prune_unused_composites(
 
 
 def _derive_associations(
-    cfg: CompositeConfig, run_id: str, shard_path: Path
+    cfg: CompositeConfig, run_id: str, usages: list[dict[str, Any]]
 ) -> dict[str, Any]:
     """Derive composite↔character links from executed say/show evidence.
 
-    Reads the shard's usage records (say sites carry the resolved speaker),
-    writes ``composite_characters`` through the honest confidence cascade
+    ``usages`` are the shard's ALREADY-PARSED usage records (say sites carry
+    the resolved speaker) — the same records ``load_shard`` collected, passed
+    here instead of re-reading the full NDJSON shard. Writes
+    ``composite_characters`` through the honest confidence cascade
     (verified own-sprite speech, execution-grounded co-occurrence, inferred
     tag convention, reviews for ambiguity), and returns coverage plus
     derivation stats. Association is enrichment: a failure degrades to an
     error marker in the summary instead of failing the run.
     """
-    import json
-
     from .associate import association_coverage, derive_character_associations
     from .storage.db import connect
 
-    usages: list[dict[str, Any]] = []
-    with shard_path.open("r", encoding="utf-8", errors="replace") as stream:
-        for line in stream:
-            line = line.strip()
-            if not line.startswith("{"):
-                continue
-            try:
-                record = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if record.get("type") == "usage":
-                usages.append(record)
     conn = connect(cfg.report_dir / "matrix.sqlite")
     try:
         stats = derive_character_associations(conn, run_id, usages)
@@ -353,46 +343,126 @@ def _dedupe_output_files(
     return len(remap)
 
 
+# Definition-provenance regexes for the fused corpus scan: where each
+# composite is DEFINED (layeredimage/image/screen statements). The runtime
+# ships compiled .rpyc only, so provenance comes from the staged sources.
+_LAYERED_DEF_RE = re.compile(r"^layeredimage\s+([^:\s]+)\s*:")
+_IMAGE_DEF_RE = re.compile(r"^image\s+([^=:\n]+?)\s*(?:=|:)")
+_SCREEN_DEF_RE = re.compile(r"^screen\s+([A-Za-z_][A-Za-z0-9_]*)\s*:")
+
+
+def _load_corpus_scan_cache(cache_path: Path) -> dict[str, Any] | None:
+    try:
+        payload = json.loads(cache_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if (
+        not isinstance(payload, dict)
+        or payload.get("schema") != 1
+        or not isinstance(payload.get("consumption"), list)
+        or not isinstance(payload.get("definition_index"), dict)
+    ):
+        return None
+    return payload
+
+
+def _store_corpus_scan_cache(cache_path: Path, payload: dict[str, Any]) -> None:
+    """Persist the fused scan atomically; a failure just costs the next run."""
+    try:
+        cache_path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = cache_path.with_suffix(".tmp")
+        temporary.write_text(
+            json.dumps(payload, sort_keys=True), encoding="utf-8"
+        )
+        os.replace(temporary, cache_path)
+    except OSError:
+        pass
+
+
 class CompositeGenerator:
     def __init__(self, config: CompositeConfig):
         self.config = config
+        # Per-run caches (reset by _run_runtime): layer stat identities for
+        # render-cache keys, and the fused corpus scan.
+        self._layer_stats: dict[str, list[Any]] = {}
+        self._corpus_scan_result: tuple[set[str], dict[str, dict[str, Any]]] | None = None
 
-    def _build_definition_index(self) -> dict[str, dict[str, Any]]:
-        """Map image name -> {file, line} from the staged .rpy sources.
+    def _scan_script_corpus(
+        self,
+    ) -> tuple[set[str], dict[str, dict[str, Any]]]:
+        """One-pass consumption + definition scan over the staged scripts.
 
-        Answers "where is this composite DEFINED" (layeredimage/image
-        statements). The runtime ships compiled .rpyc only, so this scans the
-        staged sources (game_folder), skipping extracted-archive dirs.
+        Replaces the two separate full-corpus reads per run — the
+        consumption scanner (``consumption_names``) and the definition
+        provenance index (the old ``_build_definition_index``) — with one
+        read pass, memoized under ``composite-cache`` keyed on the
+        (path, size, mtime_ns) census of every scanned script. That is the
+        same identity scheme as the introspection and render caches, so the
+        result refreshes whenever a script changes and ``--cold`` re-scans.
+
+        Definition provenance regexes apply to ``.rpy`` files only (matching
+        the old index); consumption statements apply to ``.rpy`` and
+        ``*_ren.py`` (matching the old scanner).
         """
-        import re
-
-        game = self.config.game_folder
-        archive_dirs = {p.with_suffix("") for p in game.rglob("*.rpa")}
-        layered_re = re.compile(r"^layeredimage\s+([^:\s]+)\s*:")
-        image_re = re.compile(r"^image\s+([^=:\n]+?)\s*(?:=|:)")
-        screen_re = re.compile(r"^screen\s+([A-Za-z_][A-Za-z0-9_]*)\s*:")
-        index: dict[str, dict[str, Any]] = {}
-        for rpy in sorted(game.rglob("*.rpy")):
-            if any(ad in rpy.parents for ad in archive_dirs):
-                continue
+        if self._corpus_scan_result is not None:
+            return self._corpus_scan_result
+        script_paths = self._script_paths()
+        census: list[list[Any]] = []
+        for path in script_paths:
             try:
-                text = rpy.read_text(encoding="utf-8", errors="replace")
+                stat = path.stat()
             except OSError:
                 continue
-            for lineno, line in enumerate(text.splitlines(), start=1):
-                stripped = line.strip()
-                m = layered_re.match(stripped) or image_re.match(stripped)
-                if m is None:
-                    m = screen_re.match(stripped)
-                if not m:
+            try:
+                location = path.resolve().as_posix()
+            except OSError:
+                location = path.as_posix()
+            census.append([location, int(stat.st_size), int(stat.st_mtime_ns)])
+        census.sort()
+        digest = hashlib.sha256(
+            json.dumps(census, separators=(",", ":")).encode("utf-8")
+        ).hexdigest()[:32]
+        cache_root = self.config.output_dir.parent / "composite-cache" / "corpus-scan"
+        cache_path = cache_root / f"{digest}.json"
+        payload = _load_corpus_scan_cache(cache_path)
+        if payload is None:
+            game = self.config.game_folder
+            consumed: set[str] = set()
+            def_index: dict[str, dict[str, Any]] = {}
+            for path in script_paths:
+                try:
+                    text = path.read_text(encoding="utf-8", errors="replace")
+                except OSError:
                     continue
-                name = m.group(1).strip().strip("\"'")
-                if name and name not in index:
-                    index[name] = {
-                        "file": rpy.relative_to(game).as_posix(),
-                        "line": lineno,
-                    }
-        return index
+                consumed |= consumption_from_lines(text.splitlines())
+                if path.suffix.lower() != ".rpy":
+                    continue
+                try:
+                    relative = path.relative_to(game).as_posix()
+                except ValueError:
+                    relative = path.as_posix()
+                for lineno, line in enumerate(text.splitlines(), start=1):
+                    stripped = line.strip()
+                    matched = _LAYERED_DEF_RE.match(stripped) or _IMAGE_DEF_RE.match(stripped)
+                    if matched is None:
+                        matched = _SCREEN_DEF_RE.match(stripped)
+                    if not matched:
+                        continue
+                    name = matched.group(1).strip().strip("\"'")
+                    if name and name not in def_index:
+                        def_index[name] = {"file": relative, "line": lineno}
+            payload = {
+                "schema": 1,
+                "consumption": sorted(consumed),
+                "definition_index": def_index,
+            }
+            _store_corpus_scan_cache(cache_path, payload)
+        result = (
+            set(payload["consumption"]),
+            dict(payload["definition_index"]),
+        )
+        self._corpus_scan_result = result
+        return result
 
     @classmethod
     def from_config(cls, config_path: Path | None = None) -> CompositeGenerator:
@@ -734,6 +804,9 @@ class CompositeGenerator:
         # initializer's children inherit (renderer reads it per call).
         os.environ["RENPY_EXPORT_WEBP_QUALITY"] = str(int(quality))
         os.environ["RENPY_EXPORT_WEBP_EFFORT"] = str(int(effort))
+        # Per-run caches: layer mtimes are only stable within one run.
+        self._layer_stats = {}
+        self._corpus_scan_result = None
 
         rule("Composite generation (runtime)")
         kv("Game folder", str(cfg.game_folder))
@@ -863,9 +936,17 @@ class CompositeGenerator:
                     "interactions": pt.interactions,
                 }
                 if pt.ok and pt.shard_path is not None:
-                    pt_states, _pt_meta, _pt_errors = read_playthrough_shard(pt.shard_path)
+                    # run_playthrough already parsed the shard for its own
+                    # summary — reuse that parse instead of re-reading the
+                    # file (the result carries the parsed witness states;
+                    # pt.errors is the same capture-error count).
+                    pt_states = (
+                        pt.parsed_states
+                        if pt.parsed_states is not None
+                        else read_playthrough_shard(pt.shard_path)[0]
+                    )
                     pending_states.extend(pt_states)
-                    live_read_errors += len(_pt_errors)
+                    live_read_errors += pt.errors
                 else:
                     warning(
                         f"Playthrough capture did not complete ({pt.done_reason or 'no states'}); "
@@ -923,7 +1004,7 @@ class CompositeGenerator:
                 "disabled by config (render_unused=true)",
             )
         else:
-            consumed = consumption_names(self._script_paths())
+            consumed, _corpus_index = self._scan_script_corpus()
             unused_pruned = _prune_unused_composites(composites, consumed)
             if unused_pruned:
                 kv("Unused composites skipped", str(unused_pruned))
@@ -1148,6 +1229,7 @@ class CompositeGenerator:
 
         render_t0 = time.monotonic()
         records: list[dict[str, Any]] = []
+        records_by_id: dict[str, dict[str, Any]] = {}
         rendered = skipped = errored = 0
         states_with_missing = 0
         dedup = 0
@@ -1239,30 +1321,20 @@ class CompositeGenerator:
                             rendered_components=[],
                         ),
                         records,
+                        records_by_id,
                     )
                     continue
                 _rc_hit = _rc_hits.get((sprite_i, state_idx))
                 if _rc_hit is not None:
-                    # Cache hit: populate the state's NORMAL output path
-                    # from the cached bytes (hardlink, copy on link
-                    # failure), then record through the standard helper.
+                    # Cache hit: the hit-detection pass already restored the
+                    # state's NORMAL output path from the cached bytes
+                    # (hardlink, copy on link failure) — a hit is only
+                    # recorded after that restore succeeded. Re-storing here
+                    # always failed with FileExistsError and then either
+                    # no-opped on the same inode or duplicated a full byte
+                    # copy, so just record through the standard helper.
                     _rc_cached, _rc_out, origin_x, origin_y = _rc_hit
                     render_origins[_rc_out] = (origin_x, origin_y)
-                    try:
-                        Path(_rc_out).parent.mkdir(
-                            parents=True, exist_ok=True
-                        )
-                        os.link(_rc_cached, _rc_out)
-                    except OSError:
-                        try:
-                            import shutil as _shutil
-
-                            Path(_rc_out).parent.mkdir(
-                                parents=True, exist_ok=True
-                            )
-                            _shutil.copyfile(_rc_cached, _rc_out)
-                        except OSError:
-                            pass
                     self._record_state(
                         rec,
                         state,
@@ -1277,6 +1349,7 @@ class CompositeGenerator:
                             origin_y=origin_y,
                         ),
                         records,
+                        records_by_id,
                     )
                     rendered += 1
                     continue
@@ -1345,7 +1418,7 @@ class CompositeGenerator:
                     errored += 1
                 else:
                     skipped += 1
-                self._record_state(rec, state, rr, records)
+                self._record_state(rec, state, rr, records, records_by_id)
 
         # Byte-level sweep: states whose PLACEMENTS differ can still render
         # identical pixels (a layer fully occluded by another). Hash the
@@ -1462,8 +1535,10 @@ class CompositeGenerator:
         records.sort(key=lambda r: str(r["name"]))
 
         # Provenance: where each composite is DEFINED (.rpy source) and a
-        # site -> composite usage index for downstream substitution.
-        def_index = self._build_definition_index()
+        # site -> composite usage index for downstream substitution. The
+        # fused corpus scan already ran for the unused-composite prune; this
+        # reuses its cached result instead of re-reading every script.
+        _consumed, def_index = self._scan_script_corpus()
         if not def_index:
             # A game staged without decompile ships only .rpyc, so the
             # source index is silently empty and every `defined_at` falls
@@ -1813,7 +1888,7 @@ class CompositeGenerator:
         summary["substitution_status"] = "ready" if storage["apply_ready"] else "partial"
         summary["substitution"] = storage["matrix"]
         timings["storage_s"] = storage["elapsed_s"]
-        summary["association"] = _derive_associations(cfg, run_id, shard_path)
+        summary["association"] = _derive_associations(cfg, run_id, shard.usages)
         timings["total_s"] = round(time.monotonic() - t0, 2)
         if export_json:
             write_json(summary_path, summary)
@@ -1945,13 +2020,20 @@ class CompositeGenerator:
         layer file is missing."""
         import hashlib
 
+        # Layer files are static during a run and repeat across a sprite's
+        # states — stat each unique layer once (the old per-state stat cost
+        # ~37k os.stat calls on the production corpus).
         ident = []
         for lp in layer_paths:
-            try:
-                st = os.stat(lp)
-            except OSError:
-                return None
-            ident.append([lp, st.st_size, st.st_mtime_ns])
+            stat = self._layer_stats.get(lp)
+            if stat is None:
+                try:
+                    st = os.stat(lp)
+                except OSError:
+                    return None
+                stat = [lp, st.st_size, st.st_mtime_ns]
+                self._layer_stats[lp] = stat
+            ident.append(stat)
         payload = {
             "v": self.RENDER_CACHE_VERSION,
             "integrity_validator": INTEGRITY_VALIDATOR_VERSION,
@@ -2100,6 +2182,7 @@ class CompositeGenerator:
         state: RuntimeState,
         rr: Any,
         records: list[dict[str, Any]],
+        records_by_id: dict[str, dict[str, Any]],
     ) -> None:
         """Append/merge a rendered-state entry into the runtime manifest records."""
         state_metadata = dict(state.state)
@@ -2124,29 +2207,32 @@ class CompositeGenerator:
             entry["skipped_components"] = rr.skipped_components
         if rr.duplicate_of:
             entry["duplicate_of"] = rr.duplicate_of
-        for existing in records:
-            if existing.get("composite_id") == rec.identity:
-                existing["states"].append(entry)
-                if rr.status == "rendered" and existing.get("output_path") is None:
-                    existing["output_path"] = entry["output_path"]
-                if rr.status == "rendered" and rr.error:
-                    existing["missing_components"] = rr.error
-                return
-        records.append(
-            {
-                "name": rec.name,
-                "composite_id": rec.identity,
-                "tag": rec.tag,
-                "kind": rec.kind,
-                "character": rec.character,
-                "output_path": entry["output_path"] if rr.status == "rendered" else None,
-                "components": rec.components,
-                "usages": rec.usages,
-                "states": [entry],
-                "missing_components": rr.error if (rr.status == "rendered" and rr.error) else None,
-                "metadata": rec.metadata,
-            }
-        )
+        # O(1) merge by composite identity — the previous linear scan over
+        # the accumulating records list made the record loop O(states ×
+        # composites).
+        existing = records_by_id.get(rec.identity)
+        if existing is not None:
+            existing["states"].append(entry)
+            if rr.status == "rendered" and existing.get("output_path") is None:
+                existing["output_path"] = entry["output_path"]
+            if rr.status == "rendered" and rr.error:
+                existing["missing_components"] = rr.error
+            return
+        record = {
+            "name": rec.name,
+            "composite_id": rec.identity,
+            "tag": rec.tag,
+            "kind": rec.kind,
+            "character": rec.character,
+            "output_path": entry["output_path"] if rr.status == "rendered" else None,
+            "components": rec.components,
+            "usages": rec.usages,
+            "states": [entry],
+            "missing_components": rr.error if (rr.status == "rendered" and rr.error) else None,
+            "metadata": rec.metadata,
+        }
+        records.append(record)
+        records_by_id[rec.identity] = record
 
     def _run_static(
         self,

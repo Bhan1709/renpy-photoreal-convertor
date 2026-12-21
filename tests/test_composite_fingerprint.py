@@ -108,8 +108,9 @@ def test_record_state_keeps_duplicate_definitions_separate() -> None:
     )
     state = RuntimeState("__base", [], {"coverage": "runtime-resolved"})
     result = RenderResult(output_path=None, status="skipped")
-    generator._record_state(first, state, result, records)
-    generator._record_state(second, state, result, records)
+    records_by_id: dict[str, dict] = {}
+    generator._record_state(first, state, result, records, records_by_id)
+    generator._record_state(second, state, result, records, records_by_id)
     assert [record["composite_id"] for record in records] == ["first", "second"]
     assert all(len(record["states"]) == 1 for record in records)
 
@@ -150,6 +151,7 @@ def test_render_origin_survives_manifest_and_cache_round_trips(tmp_path: Path) -
             origin_y=-4,
         ),
         records,
+        {},
     )
     assert records[0]["states"][0]["state"]["render_origin"] == {
         "x": -9,

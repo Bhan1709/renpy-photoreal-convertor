@@ -552,8 +552,12 @@ def _match_definition(
         if not tag:
             continue
         if tag not in context.definition_candidates:
+            # Tie-break by definition_id: duplicate names (one tag defined as
+            # both a layeredimage and a screen) otherwise order by SQLite scan
+            # order, which varies between rebuilds and gets frozen into the
+            # ambiguous-definition reason payload.
             rows = conn.execute(
-                "SELECT definition_id, name, tag, kind FROM definitions WHERE run_id = ? AND tag = ? ORDER BY name",
+                "SELECT definition_id, name, tag, kind FROM definitions WHERE run_id = ? AND tag = ? ORDER BY name, definition_id",
                 (run_id, tag),
             ).fetchall()
             context.definition_candidates[tag] = [dict(row) for row in rows]

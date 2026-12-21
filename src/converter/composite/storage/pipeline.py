@@ -205,10 +205,18 @@ def persist_runtime_run(
         stage_timings["finalize_s"] = round(time.perf_counter() - stage_started, 2)
         stage_started = time.perf_counter()
         with loading("Compacting SQLite database"):
-            conn.execute("ANALYZE")
-            conn.execute("VACUUM")
+            # A VACUUM with nothing to reclaim is a full read+write of the
+            # database (2.7s at 139MB, at the post-finalize synchronous=FULL
+            # level). Cold runs never deleted anything — skip it unless free
+            # pages actually exist.
+            free_pages = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+            if free_pages:
+                conn.execute("ANALYZE")
+                conn.execute("VACUUM")
         stage_timings["compact_s"] = round(time.perf_counter() - stage_started, 2)
+        stage_started = time.perf_counter()
         checks = database_checks(conn)
+        stage_timings["checks_s"] = round(time.perf_counter() - stage_started, 2)
 
         metrics_row = conn.execute(
             "SELECT metrics_json FROM runs WHERE run_id = ?", (run_id,)
