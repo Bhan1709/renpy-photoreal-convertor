@@ -7304,6 +7304,48 @@ def stage_introspection_shard(config: CompositeConfig, source: Path) -> Path:
     return staged
 
 
+# Converter-owned directories inside the runtime tree that a second engine
+# worker never needs: outputs, caches, and Python bytecode.
+_RUNTIME_COPY_SKIP_DIRS = frozenset(
+    {"__pycache__", "composites", "composite-cache", "zzz_parity"}
+)
+
+
+def stage_runtime_copy(config: CompositeConfig) -> Path:
+    """Hardlink-tree copy of the runtime tree for a second engine worker.
+
+    The introspection and playthrough runners both write a temporary hook
+    and isolate archives/saves INSIDE the runtime gamedir, so two concurrent
+    workers need separate trees: a playthrough hook compiled by the
+    introspection worker would apply the game's `default` statements into
+    the walked store, and concurrent archive moves would cross contaminate
+    both workers. Hardlinks keep the copy cheap (no data duplication; the
+    runners' move/restore operations act on the copy's links only).
+
+    The copy is rebuilt on every call — a hardlink keeps the content it was
+    linked to, so a reused tree would go stale when a source file is
+    replaced. Returns the new runtime base.
+    """
+    source = config.runtime_base
+    target = config.output_dir.parent / "composite-cache" / "runtime-copy"
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True)
+    for root, dirs, files in os.walk(source):
+        rel = Path(root).relative_to(source)
+        dirs[:] = sorted(d for d in dirs if d not in _RUNTIME_COPY_SKIP_DIRS)
+        (target / rel).mkdir(parents=True, exist_ok=True)
+        for f in files:
+            src = Path(root) / f
+            dst = target / rel / f
+            try:
+                os.link(src, dst)
+            except OSError:
+                # Cross-volume or link-unsafe (e.g. special files): copy.
+                shutil.copy2(src, dst)
+    return target
+
+
 def runtime_gamedir(config: CompositeConfig) -> Path:
     """Return the game directory the Ren'Py runtime actually loads.
 

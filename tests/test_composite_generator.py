@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import shutil
 from pathlib import Path
 
+import pytest
 from PIL import Image
 
 from converter.composite.generator import CompositeGenerator
@@ -809,3 +811,61 @@ def test_skip_reason_distinguishes_all_five_decisions() -> None:
 
     empty = _skip_reason({})
     assert "no visible layers" in empty
+
+
+def test_stage_runtime_copy_hardlinks_and_skips_converter_dirs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The parallel-playthrough runtime copy: hardlinked content, converter
+    dirs excluded, rebuilt fresh on every call."""
+    from converter.composite.config import CompositeConfig
+    from converter.composite.runtime_export import stage_runtime_copy
+
+    runtime = tmp_path / "runtime"
+    (runtime / "game").mkdir(parents=True)
+    (runtime / "renpy").mkdir()
+    (runtime / "game" / "script.rpy").write_text("label start:\n    return\n", encoding="utf-8")
+    (runtime / "game" / "saves").mkdir()
+    (runtime / "game" / "saves" / "page_1.save").write_text("save", encoding="utf-8")
+    (runtime / "renpy" / "__pycache__").mkdir()
+    (runtime / "renpy" / "__pycache__" / "core.pyc").write_text("x", encoding="utf-8")
+    (runtime / "game" / "composites").mkdir()
+    (runtime / "game" / "composites" / "old.webp").write_text("old", encoding="utf-8")
+
+    config = CompositeConfig(
+        config_path=tmp_path / "config.json",
+        game_folder=runtime / "game",
+        source_path=runtime,
+        runtime_base=runtime,
+        runtime_executable=None,
+        runtime_version="8.3.2",
+        launcher_name="game.py",
+        active_script_set=("script.rpy",),
+        output_dir=tmp_path / "out",
+        report_dir=tmp_path / "out" / "reports",
+        raw={},
+    )
+    copy = stage_runtime_copy(config)
+    try:
+        # Content is hardlinked (same inode on link-capable filesystems).
+        assert (copy / "game" / "script.rpy").read_text(encoding="utf-8") == (
+            "label start:\n    return\n"
+        )
+        assert (copy / "game" / "script.rpy").stat().st_ino == (
+            runtime / "game" / "script.rpy"
+        ).stat().st_ino
+        # Converter-owned dirs are excluded; worker data is not.
+        assert not (copy / "game" / "composites").exists()
+        assert (copy / "game" / "saves" / "page_1.save").exists()
+        assert not (copy / "renpy" / "__pycache__").exists()
+        # Editing the source never rewinds the copy: the tree is rebuilt
+        # from scratch on the next call.
+        (runtime / "game" / "script.rpy").write_text(
+            "label start:\n    'edited'\n", encoding="utf-8"
+        )
+        copy2 = stage_runtime_copy(config)
+        assert (copy2 / "game" / "script.rpy").read_text(encoding="utf-8") == (
+            "label start:\n    'edited'\n"
+        )
+    finally:
+        shutil.rmtree(copy, ignore_errors=True)

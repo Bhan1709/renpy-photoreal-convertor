@@ -15,10 +15,12 @@ import hashlib
 import json
 import os
 import re
+import shutil
+import threading
 import time
 from collections.abc import Mapping
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -69,6 +71,7 @@ from .runtime_export import (
     reuse_introspection_shard,
     run_introspection,
     stage_introspection_shard,
+    stage_runtime_copy,
 )
 from .runtime_probe import probe_runtime
 
@@ -823,18 +826,73 @@ class CompositeGenerator:
         timings: dict[str, float] = {}
         t0 = time.monotonic()
 
+        # Playthrough ∥ introspection overlap: the live capture consumes
+        # nothing from the introspection shard (labels come from the CLI),
+        # but both runners write a temporary hook and isolate archives/saves
+        # INSIDE the runtime gamedir — so the parallel playthrough runs
+        # against its own hardlink-tree copy of the runtime (a playthrough
+        # hook compiled by the introspection worker would apply the game's
+        # `default` statements into the walked store). Saves the whole
+        # capture stage (~55-70s) on every default cold run. Set
+        # RENPY_COMPOSITE_SEQUENTIAL=1 to force the old sequential order.
+        _playthrough_parallel = (
+            playthrough
+            and not playthrough_shards
+            and os.environ.get("RENPY_COMPOSITE_SEQUENTIAL", "") != "1"
+        )
+        _pt_results: list = []
+        _pt_error: list = []
+        _pt_thread: threading.Thread | None = None
+        if _playthrough_parallel:
+            kv("Playthrough", "capturing in parallel with introspection (isolated runtime copy)")
+
+            def _run_playthrough_parallel() -> None:
+                _copy_base: Path | None = None
+                try:
+                    _copy_base = stage_runtime_copy(cfg)
+                    _pt_cfg = replace(cfg, runtime_base=_copy_base)
+                    _pt_results.append(
+                        run_playthrough_targets(
+                            _pt_cfg,
+                            cfg.report_dir / "shards",
+                            playthrough_targets or ("start",),
+                            max_interactions=max_interactions,
+                            timeout=playthrough_timeout,
+                            target_stores=playthrough_target_stores,
+                        )
+                    )
+                except BaseException as exc:  # noqa: BLE001 - re-raised on join
+                    _pt_error.append(exc)
+                finally:
+                    if _copy_base is not None:
+                        shutil.rmtree(_copy_base, ignore_errors=True)
+
+            _pt_thread = threading.Thread(
+                target=_run_playthrough_parallel,
+                name="composite-playthrough",
+                daemon=True,
+            )
+            _pt_thread.start()
+
         shard_dir = cfg.report_dir / "shards"
-        if staged_introspection is not None:
-            with loading("Reusing explicitly supplied runtime introspection shard"):
-                result = reuse_introspection_shard(staged_introspection, shard_dir)
-        else:
-            with loading("Running Ren'Py runtime introspection (headless worker)"):
-                result = run_introspection(
-                    cfg,
-                    shard_dir,
-                    timeout=introspect_timeout,
-                    enumerate_unobserved=enumerate_unobserved,
-                )
+        try:
+            if staged_introspection is not None:
+                with loading("Reusing explicitly supplied runtime introspection shard"):
+                    result = reuse_introspection_shard(staged_introspection, shard_dir)
+            else:
+                with loading("Running Ren'Py runtime introspection (headless worker)"):
+                    result = run_introspection(
+                        cfg,
+                        shard_dir,
+                        timeout=introspect_timeout,
+                        enumerate_unobserved=enumerate_unobserved,
+                    )
+        finally:
+            # An exception here must not orphan the parallel playthrough:
+            # join it so its runner can terminate the engine cleanly.
+            if _pt_thread is not None and _pt_thread.is_alive():
+                info("Waiting for the parallel playthrough capture to finish")
+                _pt_thread.join()
         timings["introspect_s"] = round(time.monotonic() - t0, 2)
         # A timed-out worker can still leave a USABLE partial shard (the
         # meta record and every image_def written before the kill). Salvage
@@ -846,6 +904,11 @@ class CompositeGenerator:
             and result.record_counts.get("image_def", 0) > 0
         )
         if (not result.ok or result.shard_path is None) and not partial_shard:
+            # A failed introspection must not orphan the parallel
+            # playthrough either: join it before reporting the failure.
+            if _pt_thread is not None and _pt_thread.is_alive():
+                info("Waiting for the parallel playthrough capture to finish")
+                _pt_thread.join()
             warning(
                 f"Introspection failed (returncode={result.returncode}, "
                 f"timed_out={result.timed_out}, duration={result.duration_s:.1f}s)"
@@ -914,15 +977,26 @@ class CompositeGenerator:
         live_read_errors = 0
         if playthrough:
             pt_t0 = time.monotonic()
-            with loading("Running playthrough capture (headless, fast-skip)"):
-                target_results = run_playthrough_targets(
-                    cfg,
-                    cfg.report_dir / "shards",
-                    playthrough_targets or ("start",),
-                    max_interactions=max_interactions,
-                    timeout=playthrough_timeout,
-                    target_stores=playthrough_target_stores,
-                )
+            if _pt_thread is not None:
+                # The capture started before introspection; only the
+                # residual wall time lands here (the rest is already inside
+                # introspect_s).
+                if _pt_thread.is_alive():
+                    with loading("Waiting for the parallel playthrough capture"):
+                        _pt_thread.join()
+                if _pt_error:
+                    raise _pt_error[0]
+                target_results = _pt_results[0] if _pt_results else []
+            else:
+                with loading("Running playthrough capture (headless, fast-skip)"):
+                    target_results = run_playthrough_targets(
+                        cfg,
+                        cfg.report_dir / "shards",
+                        playthrough_targets or ("start",),
+                        max_interactions=max_interactions,
+                        timeout=playthrough_timeout,
+                        target_stores=playthrough_target_stores,
+                    )
             timings["playthrough_s"] = round(time.monotonic() - pt_t0, 2)
             target_infos: list[dict[str, Any]] = []
             labels = tuple(playthrough_targets or ("start",))
@@ -973,6 +1047,10 @@ class CompositeGenerator:
                         + sum(pt.states for pt in target_results)
                     ),
                     "interactions": sum(pt.interactions for pt in target_results),
+                    # The capture ran concurrently with introspection on an
+                    # isolated runtime copy: its wall time mostly lives in
+                    # introspect_s, so playthrough_s is the residual join.
+                    "parallel": _playthrough_parallel,
                 }
             )
             if playthrough_info["errors"]:
