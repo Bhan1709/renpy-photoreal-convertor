@@ -873,6 +873,11 @@ class CompositeGenerator:
         with loading("Planning composites from execution evidence"):
             shard = load_shard(result.shard_path)  # type: ignore[arg-type]
             composites, tag_summaries = plan_composites(shard, gui_filter=gui_filter)
+        if shard.decode_errors:
+            warning(
+                f"Introspection shard had {shard.decode_errors} unparsable "
+                "line(s) (truncated by a killed worker?); those records are lost."
+            )
         timings["merge_s"] = round(time.monotonic() - merge_t0, 2)
 
         playthrough_info: dict[str, Any] = {"enabled": bool(playthrough)}
@@ -975,6 +980,24 @@ class CompositeGenerator:
                     f"Playthrough captured {playthrough_info['states']} states with "
                     f"{playthrough_info['errors']} capture errors (see the playthrough shards)."
                 )
+            # `no-new-states` counts as ok=True (a legitimate loop exit), but
+            # it can also mean a long same-visuals dialogue stretch stopped
+            # the capture BEFORE later CGs/states were witnessed. That
+            # completeness limit must be a decision, not a silent early end.
+            stalled = [
+                str(t.get("label"))
+                for t in target_infos
+                if t.get("done_reason") == "no-new-states"
+            ]
+            if stalled:
+                warning(
+                    "Playthrough capture stopped early on "
+                    + ", ".join(stalled)
+                    + " (150 interactions without a new state). Later-game "
+                    "states after that point were not witnessed; use "
+                    "--target-label to witness them explicitly."
+                )
+                playthrough_info["stalled_targets"] = stalled
             if playthrough_strict and not overall_ok:
                 failed = next((pt.done_reason for pt in target_results if not pt.ok), "no states")
                 error(
@@ -1139,6 +1162,7 @@ class CompositeGenerator:
         # output_dir is therefore NOT the state count — read duplicate_of to
         # recover which states share a file.
         fp_registry: dict[Any, str] = {}
+        canonical_by_path: dict[str, tuple[int, int]] = {}
         dup_outputs: dict[tuple[int, int], dict[str, Any]] = {}
         deduped_count = 0
         for sprite_i, task in enumerate(sprite_tasks):
@@ -1147,7 +1171,9 @@ class CompositeGenerator:
                     continue
                 first = fp_registry.get(fp)
                 if first is None:
-                    fp_registry[fp] = task["states"][state_idx][0]
+                    canonical_out = task["states"][state_idx][0]
+                    fp_registry[fp] = canonical_out
+                    canonical_by_path[str(canonical_out)] = (sprite_i, state_idx)
                     continue
                 dup_outputs[(sprite_i, state_idx)] = {
                     "output_path": first,
@@ -1356,19 +1382,51 @@ class CompositeGenerator:
                 dup_info = dup_outputs.get((sprite_i, state_idx))
                 if dup_info is not None:
                     # Content dedupe: identical pixels already on disk under
-                    # the first state's name; no separate file is written.
+                    # the first state's name; no separate file is written —
+                    # but ONLY when the canonical state actually rendered.
+                    # A failed canonical (missing art, encoder error) used to
+                    # leave every duplicate recorded "rendered" against an
+                    # output that was never written. Duplicates share the
+                    # canonical's layers, so re-rendering would fail
+                    # identically; record the failure honestly instead.
                     duplicate_path = str(dup_info["output_path"])
-                    origin_x, origin_y = render_origins.get(duplicate_path, (0, 0))
-                    rr = RenderResult(
-                        output_path=Path(dup_info["output_path"]),
-                        status="rendered",
-                        error=None,
-                        rendered_components=[],
-                        duplicate_of=dup_info.get("duplicate_of"),
-                        skipped_components=task_skipped.get(state_idx) or None,
-                        origin_x=origin_x,
-                        origin_y=origin_y,
-                    )
+                    canonical_pos = canonical_by_path.get(duplicate_path)
+                    canonical_rendered = False
+                    canonical_error: str | None = None
+                    if canonical_pos is not None:
+                        if canonical_pos in _rc_hits:
+                            canonical_rendered = True
+                        else:
+                            canonical_res = completed_results.get(
+                                canonical_pos[0], {}
+                            ).get(canonical_pos[1])
+                            if canonical_res is not None:
+                                canonical_rendered = (
+                                    canonical_res.get("status") == "rendered"
+                                )
+                                canonical_error = canonical_res.get("error")
+                    if canonical_rendered:
+                        origin_x, origin_y = render_origins.get(duplicate_path, (0, 0))
+                        rr = RenderResult(
+                            output_path=Path(dup_info["output_path"]),
+                            status="rendered",
+                            error=None,
+                            rendered_components=[],
+                            duplicate_of=dup_info.get("duplicate_of"),
+                            skipped_components=task_skipped.get(state_idx) or None,
+                            origin_x=origin_x,
+                            origin_y=origin_y,
+                        )
+                    else:
+                        rr = RenderResult(
+                            output_path=None,
+                            status="error",
+                            error=(
+                                "duplicate of a state that failed to render: "
+                                + str(canonical_error or "unknown render failure")
+                            ),
+                            rendered_components=[],
+                        )
                 else:
                     default_res: dict[str, Any] = {
                         "output_path": None,
@@ -2003,7 +2061,7 @@ class CompositeGenerator:
             kv(f"Timing {stage}", f"{secs:.2f}s")
         return summary
 
-    RENDER_CACHE_VERSION = 4
+    RENDER_CACHE_VERSION = 5
 
     def _render_cache_key(
         self,
@@ -2016,8 +2074,9 @@ class CompositeGenerator:
     ) -> str | None:
         """Content key for one rendered state: the ordered placements, the
         layer FILES' identities (path, size, mtime), the output profile, the
-        cache version, and the integrity_validator/verdict. None when any
-        layer file is missing."""
+        cache version, the renderer logic version + encoder identity, and
+        the integrity_validator/verdict. None when any layer file is
+        missing."""
         import hashlib
 
         # Layer files are static during a run and repeat across a sprite's
@@ -2041,6 +2100,10 @@ class CompositeGenerator:
             "fmt": fmt,
             "q": quality,
             "e": effort,
+            # Compositing semantics and encoder identity: a cache entry is
+            # only valid for the exact renderer that produced it.
+            "renderer": renderer.RENDERER_LOGIC_VERSION,
+            "encoder": renderer.encode_backend(),
             "layers": sorted(ident),
             "placements": [list(p) for p in placements],
         }
@@ -2099,6 +2162,18 @@ class CompositeGenerator:
                     # drop would under-report what the composite shows.
                     skipped_components.append((state_idx, f"{comp.kind}:{comp.source}"))
                     continue
+                if comp.transform:
+                    # The hook flattens a transform's position effects into
+                    # x/y/anchors, but any RESIDUAL transform (rotate, blur,
+                    # custom ATL) cannot be applied by the renderer. Drawing
+                    # the layer without it would fabricate pixels the game
+                    # does not show — skip it and record why. (No component
+                    # in the production corpus carries a residual transform;
+                    # this is the honest path if one ever does.)
+                    skipped_components.append(
+                        (state_idx, f"transform:{comp.transform}:{comp.source}")
+                    )
+                    continue
                 pth = resolve_component_path(comp.source, self.config.game_folder)
                 if pth is None:
                     missing.append((state_idx, comp.source))
@@ -2127,11 +2202,14 @@ class CompositeGenerator:
                         comp.zoom_y,
                     )
                 )
-            # Drop duplicate placements (same file, position and transforms).
+            # Drop duplicate placements (same file, position and transforms)
+            # only when OPAQUE: a translucent layer drawn twice double-blends,
+            # so its repeat changes pixels and must render (the visual
+            # fingerprint retains translucent repeats for the same reason).
             seen: set[tuple] = set()
             deduped: list[tuple] = []
             for p in placements:
-                if p in seen:
+                if p in seen and (p[6] is None or float(p[6]) >= 1.0):
                     continue
                 seen.add(p)
                 deduped.append(p)

@@ -24,7 +24,15 @@ def test_pixel_fingerprint_preserves_non_adjacent_repeated_layers() -> None:
     a = ComponentRef(source="a.png", alpha=0.5, zorder=0)
     b = ComponentRef(source="b.png", zorder=1)
     a_top = ComponentRef(source="a.png", alpha=0.5, zorder=2)
-    assert len(ordered_visual_components([a, a_top])) == 1
+    a_opaque = ComponentRef(source="a.png", zorder=0)
+    a_opaque_top = ComponentRef(source="a.png", zorder=2)
+    # Adjacent OPAQUE repeats are visually redundant and collapse...
+    assert len(ordered_visual_components([a_opaque, a_opaque_top])) == 1
+    # ...but adjacent TRANSLUCENT repeats double-blend and must survive:
+    # the renderer draws both, so the fingerprint may not collapse them.
+    assert len(ordered_visual_components([a, a_top])) == 2
+    assert pixel_fp([a, a_top]) != pixel_fp([a])
+    # Non-adjacent repeats are always retained: A, B, A differs from A, B.
     assert len(ordered_visual_components([a, b, a_top])) == 3
     assert pixel_fp([a, b, a_top]) != pixel_fp([a, b])
 

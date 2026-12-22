@@ -161,6 +161,18 @@ def persist_runtime_run(
         ).fetchone()
         if existing is None:
             create_run(conn, provider="runtime", run_id=run_id, options=options)
+        else:
+            # Same run ID, changed derived inputs (the checkpoint key
+            # covers the manifest payload, so a payload change lands here):
+            # prior manifest findings describe the PREVIOUS payload and are
+            # deterministically re-created by this run's manifest ingest
+            # below. Frontiers/errors are shard-created and the shard is
+            # already recorded under this run, so they are neither stale
+            # nor re-created — leave them.
+            with transaction(conn):
+                conn.execute(
+                    "DELETE FROM integrity_findings WHERE run_id = ?", (run_id,)
+                )
         ingest_context = IngestContext(conn, run_id, game_folder)
         stage_started = time.perf_counter()
         with loading("Ingesting introspection evidence into SQLite"):

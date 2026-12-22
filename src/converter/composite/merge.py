@@ -102,6 +102,10 @@ class ShardData:
     usages: list[dict[str, Any]]
     characters: list[dict[str, Any]]
     errors: list[dict[str, Any]] = field(default_factory=list)
+    # Lines that failed JSON parsing and were skipped. A salvaged shard (the
+    # worker was killed mid-write) can lose records to truncation — the
+    # count makes that loss measurable instead of silent.
+    decode_errors: int = 0
 
 
 def _safe(text: str, maxlen: int) -> str:
@@ -119,6 +123,7 @@ def load_shard(path: Path) -> ShardData:
     usages: list[dict[str, Any]] = []
     characters: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    decode_errors = 0
     with path.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             line = line.strip()
@@ -127,6 +132,9 @@ def load_shard(path: Path) -> ShardData:
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
+                # A killed worker truncates the final line; count the loss
+                # so a salvaged shard's completeness stays measurable.
+                decode_errors += 1
                 continue
             rtype = rec.get("type")
             if rtype == "meta":
@@ -145,6 +153,7 @@ def load_shard(path: Path) -> ShardData:
         usages=usages,
         characters=characters,
         errors=errors,
+        decode_errors=decode_errors,
     )
 
 
@@ -1226,6 +1235,7 @@ def merge_playthrough_states(
                 tag = unquoted
                 candidates = registered
         target: RuntimeComposite | None = candidates[0] if candidates else None
+        ambiguous_attachment = len(candidates) > 1
         if len(candidates) > 1 and pt.get("file") and isinstance(pt.get("line"), int):
             line = int(pt["line"])
             file = pt.get("file")
@@ -1240,6 +1250,7 @@ def merge_playthrough_states(
                 return min(distances, default=10**9)
 
             target = min(candidates, key=_site_distance)
+            ambiguous_attachment = False
         if target is None:
             defined_at = {
                 key: pt.get(key)
@@ -1296,7 +1307,23 @@ def merge_playthrough_states(
         # Witness shards are durable execution evidence, but their historical
         # hash algorithm is not. Recompute from the STATIC captured stack so a
         # stripped parent cannot reuse the old control-baked output identity.
-        fp = pixel_fp(kept_components)
+        #
+        # The dedupe fingerprint must share the PLANNED-state basis: worker
+        # fingerprints hash the RENDERABLE ComponentRef stack (colors/text/
+        # displayable placeholders stripped, ATL frames collapsed), while the
+        # old witness fp hashed raw dicts of ALL kinds — any stack containing
+        # a non-renderable component (i.e. every screen) hashed differently
+        # on the two paths and NEVER deduped against the introspection state
+        # that renders the same pixels, so every such witness was re-rendered
+        # and only the byte sweep cleaned up the duplication afterwards. The
+        # state's own components below stay uncollapsed: the frame-sequence
+        # inference needs the raw per-capture stacks.
+        _fp_comps = [to_component_ref(c) for c in kept_components]
+        _fp_comps = [c for c in _fp_comps if c.kind in RENDERABLE_KINDS]
+        _fp_comps = representative_components(
+            _fp_comps, target.metadata.get("animation")
+        )
+        fp = _fingerprint(_fp_comps)
         existing = {
             (
                 s.state.get("fingerprint"),
@@ -1355,6 +1382,12 @@ def merge_playthrough_states(
             "side_image": pt.get("side_image"),
             "symbolic_overrides": playthrough_overrides,
         }
+        if ambiguous_attachment:
+            # A witness attached to the FIRST candidate of several duplicate
+            # definitions without site evidence: the attribution is
+            # shard-order dependent, so record it instead of presenting it
+            # as site-proven.
+            state_meta["attachment"] = "first-candidate"
         state_meta.update(interaction_evidence)
         pseudo_definition = {
             "name": target.name,

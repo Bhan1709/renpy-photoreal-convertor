@@ -378,8 +378,17 @@ def test_derivation_cascade(tmp_path: Path) -> None:
     for name in ("am", "amXS4", "em", "bgCafe", "scB"):
         definition(f"def-{name}", name)
 
-    def show(name: str) -> dict:
-        return {"statement": "show", "name": name, "tag": name}
+    def show(name: str, line: int) -> dict:
+        # Real shard show records always carry their site position; the
+        # derivation consumes usages in per-file script order, so the shows
+        # need theirs to express the intended interleaving.
+        return {
+            "statement": "show",
+            "name": name,
+            "tag": name,
+            "source_file": "game/script.rpy",
+            "line": line,
+        }
 
     def say(speaker: str | None, tag: str | None, line: int) -> dict:
         return {
@@ -391,19 +400,19 @@ def test_derivation_cascade(tmp_path: Path) -> None:
         }
 
     usages = [
-        show("bgCafe"),
-        show("am"),
+        show("bgCafe", 5),
+        show("am", 8),
         say("a", "am", 10),  # verified: Amber's own sprite
         say("a", "am", 12),  # second site, same verified link
-        show("amXS4"),
+        show("amXS4", 14),
         say("e", "em", 15),  # Emma speaks: grounded co-occurrence links
         say(None, None, 16),  # narrator: never associates
         # Unknown alias, but the hook recorded the speaking Character's
         # image tag 'em': resolved by say tag, never a review.
         say("ghost_speaker", "em", 17),
-        show("scB"),
+        show("scB", 19),
         say("capt", "sc", 20),  # Captain speaks while scB displayed
-        show("em"),
+        show("em", 24),
         say("e", "em", 25),  # verified: Emma's own sprite
         # No alias and no say tag: stays an explicit review.
         say("???_voice", None, 26),

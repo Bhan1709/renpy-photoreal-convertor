@@ -160,7 +160,22 @@ def _derive_character_associations(
     speakers_unresolved = 0
     speakers_resolved_by_tag = 0
 
-    for usage in usages:
+    # The co-display approximation below consumes show/scene/hide in
+    # iteration order, and the shard writes usage records in WALK order —
+    # inter-file interleaving would clear `displayed` on a scene from one
+    # file while another file's dialogue was still pending, mis-attributing
+    # execution-grounded links. Order the corpus the same way
+    # build_scene_records publishes it: per file, by source line.
+    ordered_usages = sorted(
+        enumerate(usages),
+        key=lambda pair: (
+            str(pair[1].get("source_file") or ""),
+            int(pair[1].get("line") or 0),
+            pair[0],
+        ),
+    )
+
+    for _usage_ordinal, usage in ordered_usages:
         statement = str(usage.get("statement") or "")
         if statement == "scene":
             displayed.clear()

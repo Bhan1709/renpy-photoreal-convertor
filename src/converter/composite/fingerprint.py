@@ -68,15 +68,17 @@ def _visual_row(component: Any) -> dict[str, Any]:
 def ordered_visual_components(components: Iterable[Any]) -> list[dict[str, Any]]:
     """Return visual components in the renderer's stable stacking order.
 
-    Adjacent repeats are redundant even when their numeric zorders differ.
-    Non-adjacent repeats are retained: ``A, B, A`` can differ from ``A, B``
-    when a translucent A is composited over B.
+    Adjacent OPAQUE repeats are redundant even when their numeric zorders
+    differ. Translucent repeats are retained: drawing the same translucent
+    layer twice double-blends, so ``A(0.5), B, A(0.5)`` differs from
+    ``A(0.5), B`` — and even two adjacent translucent draws differ from one.
+    Non-adjacent repeats are always retained for the same reason.
     """
     ordered = sorted(enumerate(components), key=lambda pair: (_zorder(pair[1]), pair[0]))
     rows: list[dict[str, Any]] = []
     for _index, component in ordered:
         row = _visual_row(component)
-        if rows and rows[-1] == row:
+        if rows and rows[-1] == row and row["alpha"] >= 1.0:
             continue
         rows.append(row)
     return rows

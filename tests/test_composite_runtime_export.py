@@ -1011,7 +1011,7 @@ def test_hook_collects_art_guards_for_the_review() -> None:
     assert 'getattr(node, "name", "") in ("add", "image")' in HOOK_RPY
     assert 'rec["art_guards"] = _art_guards' in HOOK_RPY
     # A new hook capability ships with a new hook version marker.
-    assert HOOK_VERSION == "v11.9-inventory-guards"
+    assert HOOK_VERSION == "v11.10-truncation-honesty"
 
 
 def test_say_branch_installs_path_state_before_attribute_mutation() -> None:

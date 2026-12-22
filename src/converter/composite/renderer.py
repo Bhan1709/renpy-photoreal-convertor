@@ -25,6 +25,24 @@ try:
 except Exception:  # noqa: BLE001
     Image = None  # type: ignore
 
+# Bump whenever compositing/encoding SEMANTICS change (anchor math, blend
+# order, encoder settings...). The render cache key includes this, so a
+# renderer change can never serve stale cached pixels without a version
+# bump — the manual cache-version constant alone did not cover renderer.py
+# itself.
+RENDERER_LOGIC_VERSION = 1
+
+
+def encode_backend() -> str:
+    """Which encoder produces output bytes ('vips' or 'pillow').
+
+    The two encoders differ (quality mapping, alpha handling), so the
+    encoder identity is part of the render-cache key: a cache entry written
+    on a pyvips-less machine must not be linked as the output of a pyvips
+    state.
+    """
+    return "vips" if HAS_PYVIPS else "pillow"
+
 
 @dataclass
 class RenderResult:
@@ -345,7 +363,19 @@ def _render_pillow(layers: list[tuple[Path, tuple[int, int], float | None, float
         canvas.alpha_composite(im, (x, y))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.suffix.lower() == ".webp":
-        canvas.save(out_path, format="WEBP", quality=90, method=6)
+        # Follow the active WebP profile (Q75/effort-0 by default) instead of
+        # the old hardcoded Q90/method-6: method-6 is the SLOWEST effort, and
+        # the mismatch made Pillow renders diverge from the documented
+        # output profile (the cache key now records the encoder identity).
+        # Pillow's `method` and libvips' `effort` share the scale
+        # (0 = fastest ... 6 = slowest/best).
+        quality, effort = webp_profile()
+        canvas.save(
+            out_path,
+            format="WEBP",
+            quality=int(quality),
+            method=max(0, min(6, int(effort))),
+        )
     else:
         canvas.save(out_path)
     return RenderResult(
@@ -365,14 +395,31 @@ def render_file_stack(
     ordered = sorted(components, key=lambda c: getattr(c, "zorder", 0))
     layers: list[tuple[Path, tuple[int, int], float | None, float | None]] = []
     missing: list[str] = []
+    unrenderable_transforms: list[str] = []
     for comp in ordered:
         if comp.kind not in ("file", "image") or not _is_image_file(comp.source):
+            continue
+        if getattr(comp, "transform", None):
+            # A residual transform the renderer cannot apply (the hook
+            # flattens position effects into x/y/anchors; rotate/blur/custom
+            # ATL do not survive). Drawing the layer without it would
+            # fabricate pixels — fail the state instead of guessing.
+            unrenderable_transforms.append(f"{comp.transform}:{comp.source}")
             continue
         pth = resolve_component_path(comp.source, game_folder)
         if pth is not None:
             layers.append((pth, _pos_from_component(comp), comp.xanchor, comp.yanchor))
         else:
             missing.append(comp.source)
+    if unrenderable_transforms:
+        return RenderResult(
+            output_path=None,
+            status="error",
+            error=(
+                "component carries a residual transform the renderer cannot "
+                "apply: " + ", ".join(unrenderable_transforms[:8])
+            ),
+        )
     if missing:
         return RenderResult(
             output_path=None,
