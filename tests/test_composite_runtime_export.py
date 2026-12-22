@@ -143,7 +143,11 @@ def test_carried_sites_deduped_by_full_store() -> None:
     by what the screen DRAWS kept 2 of 446 stores and the photo viewer
     resolved its states from store defaults."""
     assert "screen_carry_sites" in HOOK_RPY
-    assert '_cke = ("carry:" + _sp[0], repr(sorted(_snap.items())))' in HOOK_RPY
+    # The carry key is the interned full-store fingerprint (identical
+    # string to the old per-site repr; the snapshot itself is interned by
+    # the state's Zobrist digest).
+    assert '_cke = ("carry:" + _sp[0], _snap_fp)' in HOOK_RPY
+    assert "_ce_interned_snap(st[5], st[2])" in HOOK_RPY
     body = HOOK_RPY.split("def _ce_record_screen_states(", 1)[1].split(
         "def _ce_apply_assignments(", 1
     )[0]
@@ -187,9 +191,13 @@ def test_screen_ungrounded_dim_with_grounded_siblings_is_unresolved() -> None:
     body = HOOK_RPY.split("def _ce_resolve_screen_states(rel_vars):", 1)[
         1
     ].split("states, used_images, err = _ce_resolve_screen_states", 1)[0]
-    assert "len(_siblings) >= 2" in body
+    # The scan is decided from precomputed per-var grounding counts
+    # (O(sites × vars)), not a per-site sibling rescan: at least two
+    # siblings, every sibling grounding the dim, none holding the default.
+    assert "len(_site_ground) >= 3" in body
+    assert "_ground_count.get(_v2, 0) != len(" in body
+    assert "_default_equal.get(_v2, 0)" in body
     assert "_unknown_dims.append(_v2)" in body
-    assert "repr(_sv) == repr(_d2)" in body
 
 
 def test_carried_namespace_propagates_through_path() -> None:
@@ -259,7 +267,11 @@ def test_assignment_plans_cache_only_static_work() -> None:
     )[0]
     assert "_ce_assignment_plan_cache" in plan
     assert "renpy.python.py_eval" in plan
-    assert "for entry in _ce_assignment_plan(n):" in apply
+    # The plan is fetched exactly once and the apply loop consumes the
+    # hoisted result; an empty plan short-circuits before the vm copy.
+    assert "_plan = _ce_assignment_plan(n)" in apply
+    assert "for entry in _plan:" in apply
+    assert "if not _plan:" in apply
     assert "src.splitlines()" not in apply
     assert "_ce_random_candidates(_rhs)" in apply
     assert "_ce_eval_assign(_var, _op, _rhs, vm)" in apply

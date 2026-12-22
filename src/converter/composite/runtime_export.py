@@ -136,11 +136,22 @@ init 999 python hide:
                     self._emit(json.dumps(record, ensure_ascii=True, default=str))
                 except Exception:
                     pass
+            # Meta and error records must reach the disk immediately: the
+            # killed-worker salvage reads them (phase integrity, fatal
+            # detection). Everything else batches — one flush syscall per
+            # record used to cost thousands of writes per run.
+            if (
+                self.count % 256 == 0
+                or record.get("type") in ("meta", "error")
+            ):
+                try:
+                    self.f.flush()
+                except Exception:
+                    pass
 
         def _emit(self, line):
             self.f.write(line)
             self.f.write("\n")
-            self.f.flush()
             self.count += 1
 
         def error(self, where, exc):
@@ -1400,10 +1411,18 @@ init 999 python hide:
         for _v, _vals in dims.items():
             for _cand in _vals.values():
                 observed_vals.setdefault(_v, set()).add(repr(_cand))
-        for _tsnm in sorted(_ce_screen_label_sets):
-            for _tvars, _tl, _tg in _ce_action_transitions.get(_tsnm) or ():
-                for _v, _vv in _tvars.items():
-                    observed_vals.setdefault(_v, set()).add(repr(_vv))
+        # Image-independent: union the transition census, built lazily on
+        # first use (the shared sets are only read here — update() copies
+        # elements in).
+        if _ce_transition_observed_box[0] is None:
+            _census: dict = {}
+            for _tsnm in sorted(_ce_screen_label_sets):
+                for _tvars, _tl, _tg in _ce_action_transitions.get(_tsnm) or ():
+                    for _v, _vv in _tvars.items():
+                        _census.setdefault(_v, set()).add(repr(_vv))
+            _ce_transition_observed_box[0] = _census
+        for _v, _vals in _ce_transition_observed_box[0].items():
+            observed_vals.setdefault(_v, set()).update(_vals)
 
         for site_attrs, snapshot, site_loc in site_states_all:
             if len(states) >= state_budget or not time_left():
@@ -2653,6 +2672,12 @@ init 999 python hide:
     # shown beside it), otherwise unrelated buttons rendered inside
     # unrelated composites.
     _ce_screen_label_sets: dict = {}
+    # Image-independent observed-value census from every screen action
+    # transition, built LAZILY on first use inside _ce_layered_states (the
+    # transitions table is filled by the screen scan before the registry
+    # loop). Unioned per image instead of re-walking the full transition
+    # table for each of the ~642 images.
+    _ce_transition_observed_box: list = [None]
     # image tag -> labels that show/say it. Lets a layered image scope
     # widget-click grounding to screens CO-VISIBLE with the site — the same
     # rule screens use. Without it the global action pool was multiplied
@@ -4100,9 +4125,17 @@ init 999 python hide:
         ):
             if n.__class__.__name__ not in ("Python", "EarlyPython", "Default"):
                 return vm, set(), zero_run
+            _plan = _ce_assignment_plan(n)
+            if not _plan:
+                # No actionable assignments (post-v11.8 most `$`/`default`
+                # nodes have empty plans): the store content is unchanged.
+                # The old path still copied the full vm (~443 entries per
+                # step) and rebuilt an identical-fingerprint state that the
+                # claim system then rejected downstream.
+                return vm, set(zero_run), set()
             vm = dict(vm)
             _changed: set = set()
-            for entry in _ce_assignment_plan(n):
+            for entry in _plan:
                 kind = entry[0]
                 if kind == "literal":
                     _kind, var, val = entry
@@ -4176,6 +4209,34 @@ init 999 python hide:
         def _ce_snap_fp(snap):
             return repr(sorted((v, vals) for v, vals in snap.items()))
 
+        # Copy-on-write store snapshots are content-determined by the
+        # state's Zobrist digest (the same identity the claim system
+        # already relies on), but every show/say/site record rebuilt a
+        # ~443-entry canonical dict + full repr per site — the dominant
+        # per-site cost and a principal driver of peak RSS. Intern the
+        # (snapshot, fingerprint) pair once per distinct digest; consumers
+        # only read snapshots (they build fresh dicts from them), so
+        # sharing is safe.
+        _ce_snap_intern: dict = {}
+        _CE_SNAP_INTERN_LIMIT = 200000
+
+        def _ce_interned_snap(digest, vm):
+            hit = _ce_snap_intern.get(digest)
+            if hit is not None:
+                return hit
+            snap = {
+                v: tuple(sorted(s, key=repr))
+                for v, s in vm.items()
+                if s
+            }
+            hit = (snap, repr(sorted((v, vals) for v, vals in snap.items())))
+            if len(_ce_snap_intern) >= _CE_SNAP_INTERN_LIMIT:
+                # Distinct digests are claim-bounded, but a runaway
+                # exploration must not grow the cache without bound.
+                _ce_snap_intern.clear()
+            _ce_snap_intern[digest] = hit
+            return hit
+
         def _is_seq(v):
             return isinstance(v, (_CE_LIST, _CE_TUPLE))
 
@@ -4246,12 +4307,8 @@ init 999 python hide:
                         rec["dynamic_name"] = True
                     usage_records.append(rec)
             if cum is not None and eff_tag and cls in ("Show", "Scene"):
-                snap = {
-                    v: tuple(sorted(s, key=repr))
-                    for v, s in st[2].items()
-                    if s
-                }
-                skey = (eff_tag, cum, _ce_snap_fp(snap))
+                snap, _snap_fp = _ce_interned_snap(st[5], st[2])
+                skey = (eff_tag, cum, _snap_fp)
                 if skey not in _ce_site_seen:
                     _ce_site_seen.add(skey)
                     _ce_walk_stats["sites"] += 1
@@ -4341,12 +4398,8 @@ init 999 python hide:
                     ctx_images.attributes.update(saved_attributes)
             except Exception:
                 cum = tuple(attrs)
-            snap = {
-                v: tuple(sorted(s, key=repr))
-                for v, s in st[2].items()
-                if s
-            }
-            skey = (tag, cum, _ce_snap_fp(snap))
+            snap, _snap_fp = _ce_interned_snap(st[5], st[2])
+            skey = (tag, cum, _snap_fp)
             if skey in _ce_site_seen:
                 return
             _ce_site_seen.add(skey)
@@ -4517,6 +4570,39 @@ init 999 python hide:
                 hops += 1
             return node
 
+        # Per-node elif-negation strings: entry conditions are static per
+        # If node, but the walk rebuilt (and re-parsed) the negation string
+        # on every visit of every entry. Index i holds the negation of
+        # every non-constant entry condition before entry i — exactly the
+        # walk's _prev_conds accumulation at that point. AST nodes live
+        # for the whole run, so id-keyed entries cannot dangle.
+        _ce_if_neg_cache: dict = {}
+
+        def _ce_if_negations(node):
+            cached = _ce_if_neg_cache.get(id(node))
+            if cached is not None:
+                return cached
+            negs: list = []
+            prev: list = []
+            for entry in (getattr(node, "entries", None) or []):
+                negs.append(
+                    (
+                        "not ("
+                        + " or ".join("(" + c + ")" for c in prev)
+                        + ")"
+                    )
+                    if prev
+                    else ""
+                )
+                cond = entry[0]
+                cond_s = str(cond).strip() if cond is not None else None
+                if cond_s is not None and cond_s != "True":
+                    prev.append(cond_s)
+            if len(_ce_if_neg_cache) > 100000:
+                _ce_if_neg_cache.clear()
+            _ce_if_neg_cache[id(node)] = negs
+            return negs
+
         def _ce_step(node, st, rstack, trail=()):
             """Process ONE statement; return (next_node, state, stack) successors."""
             cls = node.__class__.__name__
@@ -4548,44 +4634,70 @@ init 999 python hide:
                         _record_at_end=_at_frame,
                         zero_run=st[4],
                     )
-                    # A pure-clear run that ends at a show/scene: the script
-                    # just RESET part of an image's variables (the "clear the
-                    # CG" pattern). The dims it did NOT clear are leftovers
-                    # of the cleared scene — the game's store carries the
-                    # scene's values, not the defaults — and the path state
-                    # has lost them (the flow's earlier assignments merged
-                    # away). Substituting the default would fabricate a
-                    # stack (q1cg3 rendered without its sex-scene
-                    # anal/tentacle/cum layers), so they are marked unknown:
-                    # the state is recorded, never rendered. Injecting HERE
-                    # — into the vm, at the run's end — rather than at the
-                    # show matters: the convergence node's per-path claim
-                    # cap otherwise admits only the first few arrivals,
-                    # none of which carry the run.
-                    if _zero2 and _nxt is not None and _nxt.__class__.__name__ in (
-                        "Show",
-                        "Scene",
-                    ):
-                        _zero2 = _ce_consume_clear_run(_vm2, _zero2, _nxt)
-                    # Zobrist delta: XOR out the changed vars' old keys,
-                    # XOR in the new (O(assigned vars), not O(vm)).
-                    _h = st[5]
-                    for _cv in _changed2:
-                        _ov2 = st[2].get(_cv)
-                        if _ov2:
-                            _h ^= _ce_zkey("v", _cv, _ov2)
-                        _nv2 = _vm2.get(_cv)
-                        if _nv2:
-                            _h ^= _ce_zkey("v", _cv, _nv2)
-                    for _z in st[4]:
-                        if _z not in _zero2:
-                            _h ^= _ce_zkey("z", _z, None)
-                    for _z in _zero2:
-                        if _z not in st[4]:
-                            _h ^= _ce_zkey("z", _z, None)
-                    st = _ce_mkstate(st[0], st[1], _vm2, st[3], _zero2, _h)
-                    if node.next is not None:
-                        succ.append((node.next, st, rstack, trail))
+                    if not _changed2:
+                        # No-op assignment: the store content is unchanged —
+                        # reuse the state object instead of copying the vm
+                        # and rebuilding an identical-fingerprint state.
+                        _zero3 = _zero2
+                        if (
+                            _zero3
+                            and _nxt is not None
+                            and _nxt.__class__.__name__ in ("Show", "Scene")
+                        ):
+                            # The clear-run consumer may inject UNKNOWN into
+                            # the vm; the copy-on-write vm is shared across
+                            # paths, so inject on a copy (rare: only when a
+                            # pure-clear run ends at a show/scene).
+                            _vm3 = dict(st[2])
+                            _zero3 = _ce_consume_clear_run(_vm3, _zero3, _nxt)
+                            _h3 = st[5]
+                            for _z in st[4]:
+                                if _z not in _zero3:
+                                    _h3 ^= _ce_zkey("z", _z, None)
+                            st = _ce_mkstate(
+                                st[0], st[1], _vm3, st[3], _zero3, _h3
+                            )
+                        if node.next is not None:
+                            succ.append((node.next, st, rstack, trail))
+                    else:
+                        # A pure-clear run that ends at a show/scene: the script
+                        # just RESET part of an image's variables (the "clear the
+                        # CG" pattern). The dims it did NOT clear are leftovers
+                        # of the cleared scene — the game's store carries the
+                        # scene's values, not the defaults — and the path state
+                        # has lost them (the flow's earlier assignments merged
+                        # away). Substituting the default would fabricate a
+                        # stack (q1cg3 rendered without its sex-scene
+                        # anal/tentacle/cum layers), so they are marked unknown:
+                        # the state is recorded, never rendered. Injecting HERE
+                        # — into the vm, at the run's end — rather than at the
+                        # show matters: the convergence node's per-path claim
+                        # cap otherwise admits only the first few arrivals,
+                        # none of which carry the run.
+                        if _zero2 and _nxt is not None and _nxt.__class__.__name__ in (
+                            "Show",
+                            "Scene",
+                        ):
+                            _zero2 = _ce_consume_clear_run(_vm2, _zero2, _nxt)
+                        # Zobrist delta: XOR out the changed vars' old keys,
+                        # XOR in the new (O(assigned vars), not O(vm)).
+                        _h = st[5]
+                        for _cv in _changed2:
+                            _ov2 = st[2].get(_cv)
+                            if _ov2:
+                                _h ^= _ce_zkey("v", _cv, _ov2)
+                            _nv2 = _vm2.get(_cv)
+                            if _nv2:
+                                _h ^= _ce_zkey("v", _cv, _nv2)
+                        for _z in st[4]:
+                            if _z not in _zero2:
+                                _h ^= _ce_zkey("z", _z, None)
+                        for _z in _zero2:
+                            if _z not in st[4]:
+                                _h ^= _ce_zkey("z", _z, None)
+                        st = _ce_mkstate(st[0], st[1], _vm2, st[3], _zero2, _h)
+                        if node.next is not None:
+                            succ.append((node.next, st, rstack, trail))
                 elif cls in ("Say", "TranslateSay"):
                     # TranslateSay subclasses Say — translation toolchains
                     # rewrite every say statement into it (all 24k dialogue
@@ -4708,8 +4820,12 @@ init 999 python hide:
                     # only when none of them matched.
                     has_else = False
                     _prev_conds: list = []
+                    _plain_verdicts: list = []
+                    _negs = _ce_if_negations(node)
                     _matched = False
-                    for entry in (getattr(node, "entries", None) or []):
+                    for _ei, entry in enumerate(
+                        getattr(node, "entries", None) or []
+                    ):
                         cond, block = entry[0], None
                         if _is_seq(entry) and len(entry) > 1:
                             block = entry[1]
@@ -4722,8 +4838,10 @@ init 999 python hide:
                         # _ce_branch_assumptions).
                         _assume = None
                         _res_own = None
+                        _plain_v = None
                         if cond_s and cond_s != "True":
                             _res_own = _ce_walk_cond(cond_s, st[2])
+                            _plain_v = _res_own
                             if _res_own is False:
                                 _assume = _ce_branch_assumptions(cond_s, st[2])
                         _st_use = st
@@ -4737,11 +4855,23 @@ init 999 python hide:
                             # The assumption-augmented store is a different
                             # playthrough: re-judge against it.
                             _res_own = _ce_walk_cond(cond_s, _st_use[2])
-                        if _prev_conds:
-                            _neg = "not (" + " or ".join(
-                                "(" + c + ")" for c in _prev_conds
-                            ) + ")"
-                            _reach = _ce_walk_cond(_neg, _st_use[2])
+                        if _prev_conds and not _assume:
+                            # Fast path: with this entry unassumed, its reach
+                            # on THIS store is exact Boolean algebra over the
+                            # predecessors' plain-store verdicts — no negation
+                            # eval. Unjudgeable predecessors fall back to the
+                            # cached negation string.
+                            if all(v is False for v in _plain_verdicts):
+                                _reach = True
+                            elif any(v is True for v in _plain_verdicts):
+                                _reach = False
+                            else:
+                                _reach = _ce_walk_cond(_negs[_ei], _st_use[2])
+                        elif _prev_conds:
+                            # Assumed entry: the augmented store may flip
+                            # predecessor verdicts — judge the negation
+                            # against it, as before.
+                            _reach = _ce_walk_cond(_negs[_ei], _st_use[2])
                         else:
                             _reach = True
                         if cond_s == "True":
@@ -4773,6 +4903,7 @@ init 999 python hide:
                                     _matched = True
                         if cond_s is not None:
                             _prev_conds.append(cond_s)
+                            _plain_verdicts.append(_plain_v)
                     if (
                         not has_else
                         and not _matched
@@ -4794,11 +4925,7 @@ init 999 python hide:
                     if _sp is not None:
                         _sfn = str(getattr(node, "filename", "") or "")
                         _sln = int(getattr(node, "linenumber", 0) or 0)
-                        _snap = {
-                            v: tuple(sorted(s, key=repr))
-                            for v, s in st[2].items()
-                            if s
-                        }
+                        _snap, _snap_fp = _ce_interned_snap(st[5], st[2])
                         # The SAME fingerprint as the mid-scene capture: the
                         # show site's state and a mid-scene state with the
                         # same rendering are one state, not two. The
@@ -4816,7 +4943,7 @@ init 999 python hide:
                             len(_snap) >= _ce_start_vm_size[0]
                             and _ce_start_vm_size[0] > 0,
                         )
-                        _cke = ("carry:" + _sp[0], repr(sorted(_snap.items())))
+                        _cke = ("carry:" + _sp[0], _snap_fp)
                         if _cke not in _ce_carry_seen:
                             _ce_carry_seen.add(_cke)
                             screen_carry_sites.setdefault(_sp[0], []).append(
@@ -6010,6 +6137,12 @@ init 999 python hide:
                             # `_ce_cond_vars_all` returns a LIST (Ren'Py
                             # rebinds the `list` builtin in game code).
                             _pool_gvars |= set(_ce_cond_vars_all(_g2))
+                    # Applicability keyed on the pool guards' site values —
+                    # the same scheme as _ce_layered_states' pool cache. The
+                    # album-class screens have ~446 sites over a handful of
+                    # distinct guard projections; recomputing per site made
+                    # the screen phase pay the full guard walk every time.
+                    _pool_ok_cache: dict = {}
                     # Per-site grounding of this screen's rendering
                     # variables, so a site can be judged against its
                     # siblings: a dim the path never assigned falls back to
@@ -6024,6 +6157,30 @@ init 999 python hide:
                             if _vals2 and _vals2[0] is not _CE_UNKNOWN:
                                 _g2[_v2] = _vals2[0]
                         _site_ground.append(_g2)
+                    # Per-var grounding statistics: the sibling-default scan
+                    # below used to rescan ALL sibling grounds per site per
+                    # variable (O(sites² × vars) — ~10M lookups on the 446-site
+                    # album screens). The predicate "every OTHER site grounds
+                    # this dim, and none to the store default" is decidable
+                    # from two counts computed once per screen.
+                    _ground_count: dict = {}
+                    for _g2 in _site_ground:
+                        for _v2, _sv in _g2.items():
+                            # A None ground reads as ungrounded in the scan.
+                            if _sv is None:
+                                continue
+                            _ground_count[_v2] = _ground_count.get(_v2, 0) + 1
+                    _default_equal: dict = {}
+                    for _v2 in rel_vars:
+                        _d2 = _ce_store_defaults.get(_v2, _CE_MISSING)
+                        if _d2 is not _CE_MISSING:
+                            _dr = repr(_d2)
+                            _default_equal[_v2] = sum(
+                                1
+                                for _g2 in _site_ground
+                                if _g2.get(_v2) is not None
+                                and repr(_g2[_v2]) == _dr
+                            )
                     try:
                         for _si, (_node, _snap, _loc) in enumerate(_sites):
                             if len(states) >= screen_states_cap or time.time() - screen_t0 > screen_budget_s:
@@ -6056,31 +6213,25 @@ init 999 python hide:
                             # reaches through play. Recorded unresolved,
                             # never rendered (the photo viewer's body without
                             # a face came from exactly this substitution).
-                            _siblings = [
-                                _g2
-                                for _j2, _g2 in enumerate(_site_ground)
-                                if _j2 != _si
-                            ]
-                            if len(_siblings) >= 2:
+                            # Counted, not rescanned: this site does not
+                            # ground the dim (it is not in _base/_unknown_
+                            # dims), so "every sibling grounds it" is
+                            # grounded_count == len - 1, and no sibling may
+                            # hold the store default.
+                            if len(_site_ground) >= 3:
                                 for _v2 in rel_vars:
                                     if _v2 in _base or _v2 in _unknown_dims:
+                                        continue
+                                    if _ground_count.get(_v2, 0) != len(
+                                        _site_ground
+                                    ) - 1:
                                         continue
                                     _d2 = _ce_store_defaults.get(
                                         _v2, _CE_MISSING
                                     )
-                                    _ok2 = True
-                                    for _g2 in _siblings:
-                                        _sv = _g2.get(_v2)
-                                        if _sv is None:
-                                            _ok2 = False
-                                            break
-                                        if _d2 is not _CE_MISSING and (
-                                            repr(_sv) == repr(_d2)
-                                        ):
-                                            _ok2 = False
-                                            break
-                                    if _ok2:
-                                        _unknown_dims.append(_v2)
+                                    if _d2 is not _CE_MISSING and _default_equal.get(_v2, 0):
+                                        continue
+                                    _unknown_dims.append(_v2)
                             # The same base state, the same guard values and
                             # the same call arguments always yield the same
                             # composition AND the same click set — resolve
@@ -6128,8 +6279,19 @@ init 999 python hide:
                             combos = [_base]
                             _action_dims: dict = {}
                             # ...but whether a pool button EXISTS does depend
-                            # on the site: resolve that once per site.
-                            _pool_ok = _ce_pool_applicable(_pool, _snap)
+                            # on the site: resolve that once per distinct
+                            # guard projection (shared across sites).
+                            _pvkey = tuple(
+                                sorted(
+                                    (k, repr(_snap[k][0]))
+                                    for k in _pool_gvars
+                                    if k in _snap
+                                )
+                            )
+                            _pool_ok = _pool_ok_cache.get(_pvkey)
+                            if _pool_ok is None:
+                                _pool_ok = _ce_pool_applicable(_pool, _snap)
+                                _pool_ok_cache[_pvkey] = _pool_ok
                             _gcache: dict = {}
                             _dbg_rows: list = []
                             for _tsnm in _pool_screens:
