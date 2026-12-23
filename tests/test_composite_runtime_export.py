@@ -55,6 +55,13 @@ def test_nested_image_capture_inspects_unselected_layers() -> None:
     assert 'getattr(layer, "conditions", None)' in HOOK_RPY
 
 
+def test_direct_atl_animations_export_generic_temporal_metadata() -> None:
+    assert "def _ce_atl_animation(d):" in HOOK_RPY
+    assert '"representative_sources": representative_sources' in HOOK_RPY
+    assert "animation = _ce_atl_animation(disp)" in HOOK_RPY
+    assert 'rec["animation"] = animation' in HOOK_RPY
+
+
 def test_ungrounded_default_check_is_narrow() -> None:
     """Do not reject a state when another grounded dim explains the branch."""
     assert "if _cv in _active_cond_vars:" in HOOK_RPY
@@ -68,20 +75,21 @@ def test_hook_bodies_compile_as_python3() -> None:
     catches unbalanced blocks before that. Ren'Py compiles the whole .rpy at
     startup, so the Python-3 requirement is real for every Ren'Py 7.x (all
     Python 2.7, 7.6 included) — see require_python3_runtime."""
-    from converter.composite.playthrough import PLAYTHROUGH_HOOK_RPY
+    from converter.composite.playthrough import generated_playthrough_hook_text
+    from converter.composite.runtime_export import generated_hook_text
 
-    def _python_body(hook: str, placeholder: str = "@@") -> str:
+    def _python_body(hook: str) -> str:
         # Ren'Py compiles the `init 999 python hide:` block: drop the header
-        # lines, dedent one level, and substitute the host-side placeholders.
-        lines = hook.replace(placeholder, "('sub','stituted')").split("\n")
+        # lines and dedent one level after all host-side code is injected.
+        lines = hook.split("\n")
         start = next(i for i, line in enumerate(lines) if line and line[0] in " \t")
         return "\n".join(
             line.removeprefix("    ") for line in lines[start:]
         )
 
-    compile(_python_body(HOOK_RPY), "export_hook", "exec")
+    compile(_python_body(generated_hook_text()), "export_hook", "exec")
     compile(
-        _python_body(PLAYTHROUGH_HOOK_RPY, "@@GUI_SCREEN_NAMES@@"),
+        _python_body(generated_playthrough_hook_text()),
         "playthrough_hook",
         "exec",
     )
@@ -135,11 +143,16 @@ def test_carried_sites_deduped_by_full_store() -> None:
     by what the screen DRAWS kept 2 of 446 stores and the photo viewer
     resolved its states from store defaults."""
     assert "screen_carry_sites" in HOOK_RPY
-    assert '_cke = ("carry:" + _sp[0], repr(sorted(_snap.items())))' in HOOK_RPY
-    assert (
-        '("carry:" + snm, repr(sorted(snap.items()))) not in _ce_carry_seen'
-        in HOOK_RPY
-    )
+    # The carry key is the interned full-store fingerprint (identical
+    # string to the old per-site repr; the snapshot itself is interned by
+    # the state's Zobrist digest).
+    assert '_cke = ("carry:" + _sp[0], _snap_fp)' in HOOK_RPY
+    assert "_ce_interned_snap(st[5], st[2])" in HOOK_RPY
+    body = HOOK_RPY.split("def _ce_record_screen_states(", 1)[1].split(
+        "def _ce_apply_assignments(", 1
+    )[0]
+    assert body.count("carry_key = repr(sorted(snap.items()))") == 1
+    assert '("carry:" + snm, carry_key) not in _ce_carry_seen' in body
 
 
 def test_carried_projection_matches_click_branch_values() -> None:
@@ -178,9 +191,13 @@ def test_screen_ungrounded_dim_with_grounded_siblings_is_unresolved() -> None:
     body = HOOK_RPY.split("def _ce_resolve_screen_states(rel_vars):", 1)[
         1
     ].split("states, used_images, err = _ce_resolve_screen_states", 1)[0]
-    assert "len(_siblings) >= 2" in body
+    # The scan is decided from precomputed per-var grounding counts
+    # (O(sites × vars)), not a per-site sibling rescan: at least two
+    # siblings, every sibling grounding the dim, none holding the default.
+    assert "len(_site_ground) >= 3" in body
+    assert "_ground_count.get(_v2, 0) != len(" in body
+    assert "_default_equal.get(_v2, 0)" in body
     assert "_unknown_dims.append(_v2)" in body
-    assert "repr(_sv) == repr(_d2)" in body
 
 
 def test_carried_namespace_propagates_through_path() -> None:
@@ -230,6 +247,42 @@ def test_evaluated_actions_inherit_guards_by_exact_signature() -> None:
     )[0]
     assert "== _sig" in body
     assert "if _cands and all(_c == _cands[0] for _c in _cands):" in body
+    assert body.index("if _sig in _seen:") < body.index("_cands = [")
+
+
+def test_persistent_guard_references_are_cached() -> None:
+    body = HOOK_RPY.split("def _ce_persistent_refs(cond):", 1)[1].split(
+        "class _CePersistentView", 1
+    )[0]
+    assert "_ce_persistent_refs_cache" in body
+    assert "refs = tuple(_ce_persistent_re.findall(key))" in body
+
+
+def test_assignment_plans_cache_only_static_work() -> None:
+    plan = HOOK_RPY.split("def _ce_assignment_plan(n):", 1)[1].split(
+        "def _ce_apply_assignments(", 1
+    )[0]
+    apply = HOOK_RPY.split("def _ce_apply_assignments(", 1)[1].split(
+        "def _ce_snap_fp(", 1
+    )[0]
+    assert "_ce_assignment_plan_cache" in plan
+    assert "renpy.python.py_eval" in plan
+    # The plan is fetched exactly once and the apply loop consumes the
+    # hoisted result; an empty plan short-circuits before the vm copy.
+    assert "_plan = _ce_assignment_plan(n)" in apply
+    assert "for entry in _plan:" in apply
+    assert "if not _plan:" in apply
+    assert "src.splitlines()" not in apply
+    assert "_ce_random_candidates(_rhs)" in apply
+    assert "_ce_eval_assign(_var, _op, _rhs, vm)" in apply
+
+
+def test_trail_atoms_are_cached_per_ast_node() -> None:
+    body = HOOK_RPY.split("def _ce_trail_atom(n):", 1)[1].split(
+        "defaults_applied = 0", 1
+    )[0]
+    assert "_ce_trail_atom_cache" in body
+    assert "trail0[-13:] + (_ce_trail_atom(node),)" in body
 
 
 def test_carried_seed_requires_the_button_to_be_on_screen() -> None:
@@ -285,13 +338,102 @@ def test_click_into_the_branch_must_keep_the_button_on_screen() -> None:
     body = HOOK_RPY.split("def _ce_guards_resolve(", 1)[1].split(
         "def _ce_candidate_value(", 1
     )[0]
-    assert "_ce_guard_chain_holds(guards, _cand_env)" in body
+    assert "_ce_guard_chain_holds(guards, _cand_env, relevant)" in body
     assert "_cand_env.update(_pv)" in body
     chain = HOOK_RPY.split("def _ce_guard_chain_holds(", 1)[1].split(
         "def _ce_click_guards_hold(", 1
     )[0]
     assert "for cond in guards or ():" in chain
     assert "return False" in chain
+
+
+def test_inventory_threshold_does_not_veto_action_grounded_visual_state() -> None:
+    """A resource count may vary by playthrough; visual guards may not.
+
+    The sex-UI arrow first opens the panel, then its potion action requires
+    `potionWhoreMakeup >= 1 and makeupPotionActive == False`. Rejecting the
+    whole conjunction merely because makeup is a rendering variable hid every
+    makeup layer. The same exception must not bypass a contradictory visual
+    guard or a threshold over a rendering variable.
+    """
+    import re
+
+    start = HOOK_RPY.index("    _ce_inventory_guard_plan_cache: dict = {}")
+    end = HOOK_RPY.index("    def _ce_candidate_value(", start)
+    source = "\n".join(
+        line.removeprefix("    ") for line in HOOK_RPY[start:end].splitlines()
+    )
+
+    def cond_vars(cond):
+        names = re.findall(r"[A-Za-z_]\w*", cond)
+        return tuple(
+            dict.fromkeys(
+                name
+                for name in names
+                if name not in {"and", "or", "not", "True", "False", "None"}
+            )
+        )
+
+    def guard_env(_cond, site_vals):
+        return {
+            name: values[0]
+            for name, values in site_vals.items()
+            if values
+        }
+
+    def guard_eval(cond, env):
+        try:
+            return bool(eval(cond, {"__builtins__": {}}, env))
+        except Exception:  # noqa: BLE001 - mirrors the hook's unjudgeable guard
+            return None
+
+    namespace = {
+        "_ce_cond_vars_all": cond_vars,
+        "_ce_guard_env": guard_env,
+        "_ce_guard_eval": guard_eval,
+        "_ce_persistent_refs": lambda _cond: (),
+        "_ce_persistent_assigned": set(),
+    }
+    exec(source, namespace)  # noqa: S102
+    resolve = namespace["_ce_guards_resolve"]
+    guards = (
+        "sexUIActive == 2",
+        "potionWhoreMakeup >= 1 and makeupPotionActive == False",
+    )
+    site = {
+        "sexUIActive": (1,),
+        "potionWhoreMakeup": (0,),
+        "makeupPotionActive": (False,),
+    }
+    pool = [({"sexUIActive": 2}, ("sexUIActive <= 1",))]
+    relevant = {"makeupPotionActive"}
+
+    assert resolve(guards, site, pool, relevant) == (True, {})
+
+    makeup_already_active = dict(site, makeupPotionActive=(True,))
+    assert resolve(guards[1:], makeup_already_active, [], relevant) == (
+        False,
+        {},
+    )
+    assert resolve(
+        ("emXS1Stage >= 4 and emXS1Penis == 0",),
+        {"emXS1Stage": (3,), "emXS1Penis": (0,)},
+        [],
+        {"emXS1Stage", "emXS1Penis"},
+    ) == (False, {})
+
+
+def test_screen_metadata_excludes_nonrendering_action_side_effects() -> None:
+    """A potion's inventory decrement is not a target-state visual dimension."""
+    body = HOOK_RPY.split("visible_combo = {", 1)[1].split(
+        "states.append(entry)", 1
+    )[0]
+    assert "if var in rel_vars" in body
+    assert "sorted(visible_combo.items())" in body
+    assert "for var in visible_combo" in body
+    assert "repr(visible_combo[var])" in body
+    assert "sorted(combo.items())" not in body
+    assert "repr(combo[var])" not in body
 
 
 def test_write_and_remove_hook(tmp_path: Path) -> None:
@@ -486,7 +628,7 @@ def test_random_rhs_enumerates_bounded_candidates() -> None:
 
 
 def test_random_candidates_wire_into_assignments() -> None:
-    body = HOOK_RPY.split("_tgt = _ce_assign_target(line)", 1)[1].split(
+    body = HOOK_RPY.split("_kind, _var, _op, _rhs = entry", 1)[1].split(
         "new_zero_run = set(zero_run)", 1
     )[0]
     assert "_ce_random_candidates(_rhs) if _op == \"=\" else None" in body
@@ -550,6 +692,127 @@ def test_playthrough_persistence_guard_removed() -> None:
     and the no-progress grace window are the stop criteria."""
     body = _pt_full_body()
     assert "screen_visits" not in body
+
+
+def test_playthrough_nested_layered_witnesses_use_local_components() -> None:
+    """A nested hover sprite is witnessed without its parent Drag offset."""
+    from types import SimpleNamespace
+
+    from converter.composite.playthrough import PLAYTHROUGH_HOOK_RPY
+
+    start = PLAYTHROUGH_HOOK_RPY.index("    def _ce_collect_nested_layered")
+    end = PLAYTHROUGH_HOOK_RPY.index("    def _ce_effective_store", start)
+    source = PLAYTHROUGH_HOOK_RPY[start:end]
+    source = "\n".join(line[4:] for line in source.splitlines())
+
+    class LayeredImage:
+        def __init__(self, components):
+            self.components = components
+            self.children = []
+            self.child = None
+
+    class MultiBox:
+        def __init__(self, components):
+            self.components = components
+            self.children = []
+            self.child = None
+
+    class Image:
+        def __init__(self):
+            self.children = []
+            self.child = None
+
+    class ImageReference:
+        def __init__(self, name, target):
+            self.name = name
+            self.target = target
+            self.children = []
+            self.child = None
+
+        def find_target(self):
+            return None
+
+    class Container:
+        child = None
+
+        def __init__(self, *children):
+            self.children = list(children)
+
+    class Style:
+        def __init__(self, child):
+            self.child = child
+
+    class Drag:
+        def __init__(self, style_child):
+            self.children = []
+            self.child = None
+            self.style = Style(style_child)
+
+    def walk_live(displayable, _depth, components):
+        if isinstance(displayable, (LayeredImage, MultiBox)):
+            components.extend(displayable.components)
+
+    definition = LayeredImage([])
+    namespace = {
+        "_CE_LIST": list,
+        "_CE_TUPLE": tuple,
+        "_MAX_DEPTH": 14,
+        "_st": {"depth_truncated": False},
+        "_ce_walk_live": walk_live,
+        "renpy": SimpleNamespace(
+            display=SimpleNamespace(
+                image=SimpleNamespace(
+                    images={("acorn1Graphic",): definition},
+                )
+            )
+        ),
+    }
+    exec(source, namespace)  # noqa: S102
+    hover = [{"source": "bgs/home/alchemy/acorn1-hover.png", "x": 0, "y": 0}]
+    root = Container(
+        Drag(ImageReference(("acorn1Graphic",), MultiBox(hover))),
+        ImageReference("bgs/home/alchemy/acorn1.png", Image()),
+    )
+    found = []
+    namespace["_ce_collect_nested_layered"](root, 0, found)
+
+    assert found == [("acorn1Graphic", hover)]
+    assert "_ce_snapshot_nested_layered(root, name)" in PLAYTHROUGH_HOOK_RPY
+    assert '"nested_of": parent' in PLAYTHROUGH_HOOK_RPY
+
+
+def test_capture_wrappers_mark_only_new_control_subtree_components() -> None:
+    """Control provenance is occurrence-based and leaves prior static art alone."""
+    from converter.composite.playthrough import PLAYTHROUGH_HOOK_RPY
+
+    start = PLAYTHROUGH_HOOK_RPY.index("    def _ce_walk_live(d, depth, comps):")
+    end = PLAYTHROUGH_HOOK_RPY.index("    def _ce_collect_nested_layered", start)
+    source = "\n".join(
+        line[4:] for line in PLAYTHROUGH_HOOK_RPY[start:end].splitlines()
+    )
+
+    def walk_impl(displayable, _depth, components):
+        components.append({"source": "chars/item.png", "kind": "file"})
+
+    namespace = {
+        "_ce_walk_live_impl": walk_impl,
+        "_CE_LIST": list,
+        "_CE_TUPLE": tuple,
+    }
+    exec(source, namespace)  # noqa: S102
+    walk = namespace["_ce_walk_live"]
+    drag = type("Drag", (), {})()
+    components = [{"source": "bgs/static.png", "kind": "file"}]
+    walk(drag, 0, components)
+
+    assert "interactive" not in components[0]
+    assert components[1]["interactive"] is True
+    assert components[1]["control_kind"] == "Drag"
+
+    reference = type("ImageReference", (), {"name": ("itemGraphic",)})()
+    walk(reference, 0, components)
+    assert components[-1]["nested_image"] == "itemGraphic"
+    assert "interactive" not in components[-1]
 
 
 def test_playthrough_hook_still_compiles() -> None:
@@ -666,7 +929,10 @@ def test_ambient_animation_frames_do_not_count_as_progress() -> None:
     only a tag's first captures count as progress."""
     body = _pt_full_body()
     assert '"tag_counts"' in body
-    assert "> 24:" in body
+    assert "RENPY_EXPORT_TAG_STATE_CAP" in body
+    assert ">= _TAG_STATE_CAP:" in body
+    assert '"capture_truncated": bool(' in body
+    assert '"candidates_truncated": action_truncated[0]' in body
     assert "<= 8:" in body
 
 
@@ -744,6 +1010,7 @@ def test_cli_defaults_match_the_runtime_pipeline() -> None:
     assert _default("gui_filter") == "all"
     assert _default("playthrough") is True
     assert _default("introspect_timeout") == DEFAULT_TIMEOUT_S
+    assert _default("introspection_shard") is None
 
 
 def test_hook_collects_art_guards_for_the_review() -> None:
@@ -756,7 +1023,7 @@ def test_hook_collects_art_guards_for_the_review() -> None:
     assert 'getattr(node, "name", "") in ("add", "image")' in HOOK_RPY
     assert 'rec["art_guards"] = _art_guards' in HOOK_RPY
     # A new hook capability ships with a new hook version marker.
-    assert HOOK_VERSION == "v11.6-art-gaps"
+    assert HOOK_VERSION == "v11.10-truncation-honesty"
 
 
 def test_say_branch_installs_path_state_before_attribute_mutation() -> None:
@@ -826,8 +1093,9 @@ def test_walk_trail_is_bounded_to_emitted_provenance() -> None:
     """Only trail[-14:] is ever read; appending to an unbounded tuple copied
     the whole trail on every step of every path (quadratic over long
     labels)."""
-    body = HOOK_RPY.split("node_trail = trail0[-13:]", 1)[1][:400]
-    assert "node.__class__.__name__" in body
+    body = HOOK_RPY.split("def _ce_trail_atom(n):", 1)[1][:700]
+    assert "n.__class__.__name__" in body
+    assert "node_trail = trail0[-13:] + (_ce_trail_atom(node),)" in HOOK_RPY
 
 
 def test_processed_queue_prefix_is_released() -> None:
@@ -917,6 +1185,72 @@ def test_hook_states_are_built_by_the_constructor() -> None:
         for m in re.finditer(r"(?:st|_st_use) = \((?!_ce_)", body)
     ]
     assert offenders == [], f"hand-built state tuples: {offenders}"
+
+
+def test_game_local_saves_are_isolated_and_restored(tmp_path: Path) -> None:
+    """A CLI savedir does not stop MultiLocation from touching game/saves;
+    engine runners must move that directory aside and restore the original."""
+    from converter.composite.runtime_export import (
+        isolate_game_saves,
+        restore_game_saves,
+    )
+
+    gamedir = tmp_path / "game"
+    saves = gamedir / "saves"
+    saves.mkdir(parents=True)
+    persistent = saves / "persistent"
+    persistent.write_bytes(b"original")
+    holding = tmp_path / "holding"
+    holding.mkdir()
+
+    moved = isolate_game_saves(gamedir, holding)
+    assert moved is not None
+    assert not saves.exists()
+    assert (holding / "game_saves" / "persistent").read_bytes() == b"original"
+
+    # A worker re-creates game/saves during the run; only that leftover may go.
+    saves.mkdir()
+    (saves / "worker").write_bytes(b"fixture")
+    removed = restore_game_saves(moved)
+    assert removed is True
+    assert (saves / "persistent").read_bytes() == b"original"
+    assert not (saves / "worker").exists()
+
+    assert isolate_game_saves(gamedir / "missing", holding) is None
+    assert restore_game_saves(None) is False
+
+
+def test_engine_runners_isolate_game_local_saves() -> None:
+    from converter.composite.playthrough import run_playthrough
+    from converter.composite.runtime_export import run_introspection
+
+    for path in (run_playthrough.__code__.co_filename, run_introspection.__code__.co_filename):
+        source = Path(path).read_text(encoding="utf-8")
+        assert "isolate_game_saves(" in source
+        assert "restore_game_saves(" in source
+
+
+def test_introspect_cache_key_covers_the_exact_hook_body() -> None:
+    """A code change with an unchanged hand-written HOOK_VERSION must change
+    the cache key; otherwise stale shards can masquerade as fresh output."""
+    import hashlib
+
+    from converter.composite.runtime_export import (
+        HOOK_RPY,
+        HOOK_VERSION,
+        generated_hook_text,
+        hook_content_hash,
+    )
+
+    expected = hashlib.sha256(generated_hook_text().encode("utf-8")).hexdigest()
+    assert hook_content_hash() == expected
+    assert HOOK_VERSION in generated_hook_text()
+    assert "@@HOOK_VERSION@@" not in generated_hook_text()
+    assert "@@GUI_SCREEN_NAMES@@" not in generated_hook_text()
+    # A one-byte hook edit cannot share the old cache identity.
+    mutated = HOOK_RPY + "\n# changed\n"
+    mutated_hash = hashlib.sha256(mutated.encode("utf-8")).hexdigest()
+    assert mutated_hash != hook_content_hash()
 
 
 def test_introspect_cache_key_is_stable_and_timeout_sensitive() -> None:
@@ -1020,3 +1354,113 @@ def test_introspection_cache_hit_skips_the_engine(tmp_path: Path) -> None:
     broken = replace(cfg, runtime_executable=Path("nonexistent.exe"))
     miss = run_introspection(broken, tmp_path, timeout=3600.0)
     assert miss.ok is False
+
+
+def test_explicit_introspection_shard_survives_clean_and_keeps_coverage(
+    tmp_path: Path,
+) -> None:
+    from converter.composite.generator import CompositeGenerator
+    from converter.composite.runtime_export import (
+        reuse_introspection_shard,
+        stage_introspection_shard,
+    )
+
+    cfg = replace(
+        load_composite_config(),
+        output_dir=tmp_path / "game" / "composites",
+        report_dir=tmp_path / "game" / "composites" / "reports",
+    )
+    source = cfg.report_dir / "shards" / "introspect.ndjson"
+    source.parent.mkdir(parents=True)
+    records = [
+        {
+            "type": "meta",
+            "partial": True,
+            "coverage": {"carried_total_cap_exceeded": True},
+        },
+        {
+            "type": "image_def",
+            "name": "preserved",
+            "tag": "preserved",
+            "kind": "screen",
+            "components": [],
+            "states": [],
+        },
+    ]
+    source.write_text(
+        "\n".join(json.dumps(record) for record in records) + "\n",
+        encoding="utf-8",
+    )
+    staged = stage_introspection_shard(cfg, source)
+    assert staged != source
+    assert staged.read_bytes() == source.read_bytes()
+
+    CompositeGenerator(cfg)._clean_outputs()
+    assert not source.exists()
+    assert staged.is_file()
+
+    result = reuse_introspection_shard(staged, cfg.report_dir / "shards")
+    assert result.ok is True
+    assert result.duration_s == 0.0
+    assert result.meta is not None
+    assert result.meta["partial"] is True
+    assert result.meta["coverage"]["carried_total_cap_exceeded"] is True
+    assert result.record_counts["image_def"] == 1
+
+
+def test_reuse_introspection_shard_accepts_same_source_and_destination(
+    tmp_path: Path,
+) -> None:
+    from converter.composite.runtime_export import reuse_introspection_shard
+
+    source = tmp_path / "introspect.ndjson"
+    records = [
+        {"type": "meta", "partial": False},
+        {
+            "type": "image_def",
+            "name": "demo",
+            "tag": "demo",
+            "kind": "simple",
+            "components": [],
+        },
+    ]
+    source.write_text(
+        "\n".join(json.dumps(record) for record in records) + "\n",
+        encoding="utf-8",
+    )
+    result = reuse_introspection_shard(source, tmp_path)
+    assert result.ok is True
+    assert result.shard_path == source
+    assert result.record_counts["image_def"] == 1
+
+
+def test_explicit_introspection_shard_rejects_fatal_before_clean(
+    tmp_path: Path,
+) -> None:
+    from converter.composite.runtime_export import stage_introspection_shard
+
+    cfg = replace(
+        load_composite_config(),
+        output_dir=tmp_path / "game" / "composites",
+        report_dir=tmp_path / "game" / "composites" / "reports",
+    )
+    source = cfg.report_dir / "shards" / "introspect.ndjson"
+    source.parent.mkdir(parents=True)
+    records = [
+        {"type": "meta", "partial": True},
+        {
+            "type": "image_def",
+            "name": "broken",
+            "tag": "broken",
+            "kind": "screen",
+            "components": [],
+        },
+        {"type": "error", "where": "fatal", "error": "boom"},
+    ]
+    source.write_text(
+        "\n".join(json.dumps(record) for record in records) + "\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="phase integrity"):
+        stage_introspection_shard(cfg, source)
+    assert source.is_file()

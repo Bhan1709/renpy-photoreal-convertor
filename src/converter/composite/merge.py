@@ -15,7 +15,7 @@ Pure, testable host-side logic: consumes the NDJSON shard produced by
 
 from __future__ import annotations
 
-import hashlib
+import ast
 import json
 import re
 from collections import Counter, defaultdict
@@ -26,7 +26,20 @@ from typing import Any, cast
 
 from converter.utility.immutability import freeze_mapping
 
+from .fingerprint import composite_identity, pixel_fp
 from .gui_filter import GUI_FILTER_MODES, classify_and_filter, is_gui_asset
+from .integrity import (
+    animation_metadata,
+    apply_verdict,
+    is_render_eligible,
+    manifest_status,
+    registered_sources,
+    representative_components,
+    standalone_metadata,
+    summarize_records,
+    suppression_reason,
+    validate_state,
+)
 from .models import ComponentRef
 
 RENDERABLE_KINDS = ("file", "image")
@@ -69,6 +82,18 @@ class RuntimeComposite:
     components: list[dict[str, Any]]
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    @property
+    def identity(self) -> str:
+        return str(
+            self.metadata.get("composite_id")
+            or composite_identity(
+                self.name,
+                self.kind,
+                self.metadata.get("defined_at"),
+                int(self.metadata.get("definition_ordinal", 0) or 0),
+            )
+        )
+
 
 @dataclass
 class ShardData:
@@ -77,6 +102,10 @@ class ShardData:
     usages: list[dict[str, Any]]
     characters: list[dict[str, Any]]
     errors: list[dict[str, Any]] = field(default_factory=list)
+    # Lines that failed JSON parsing and were skipped. A salvaged shard (the
+    # worker was killed mid-write) can lose records to truncation — the
+    # count makes that loss measurable instead of silent.
+    decode_errors: int = 0
 
 
 def _safe(text: str, maxlen: int) -> str:
@@ -94,6 +123,7 @@ def load_shard(path: Path) -> ShardData:
     usages: list[dict[str, Any]] = []
     characters: list[dict[str, Any]] = []
     errors: list[dict[str, Any]] = []
+    decode_errors = 0
     with path.open("r", encoding="utf-8", errors="replace") as fh:
         for line in fh:
             line = line.strip()
@@ -102,6 +132,9 @@ def load_shard(path: Path) -> ShardData:
             try:
                 rec = json.loads(line)
             except json.JSONDecodeError:
+                # A killed worker truncates the final line; count the loss
+                # so a salvaged shard's completeness stays measurable.
+                decode_errors += 1
                 continue
             rtype = rec.get("type")
             if rtype == "meta":
@@ -120,6 +153,7 @@ def load_shard(path: Path) -> ShardData:
         usages=usages,
         characters=characters,
         errors=errors,
+        decode_errors=decode_errors,
     )
 
 
@@ -168,34 +202,234 @@ def to_component_ref(comp: dict[str, Any]) -> ComponentRef:
 
 
 def _fingerprint(components: list[ComponentRef]) -> str:
-    """Hash the full ordered stack (user point 4): never just the changed attr.
+    """Hash the renderer's ordered visual stack, including equal-zorder order."""
+    return pixel_fp(components)
 
-    Every visual input must be present or two states that differ only by a
-    transform (alpha, zoom, anchor) collapse into one and a grounded variant
-    is silently lost."""
-    key = tuple(
-        sorted(
-            (
-                c.source,
-                c.x,
-                c.y,
-                c.zorder,
-                c.flip_x,
-                c.flip_y,
-                c.alpha,
-                c.zoom,
-                c.zoom_y,
-                c.crop,
-                c.xanchor,
-                c.yanchor,
-            )
-            for c in components
+
+def _mutually_exclusive_literal_conditions(conditions: list[str]) -> bool:
+    """Prove alternatives without evaluating them or inventing combinations."""
+    if len(conditions) < 2:
+        return True
+    axis: str | None = None
+    values: list[Any] = []
+    for condition in conditions:
+        try:
+            expression = ast.parse(condition, mode="eval").body
+        except (SyntaxError, ValueError):
+            return False
+        if not (
+            isinstance(expression, ast.Compare)
+            and len(expression.ops) == 1
+            and isinstance(expression.ops[0], ast.Eq)
+            and len(expression.comparators) == 1
+            and isinstance(expression.comparators[0], ast.Constant)
+        ):
+            return False
+        current_axis = ast.dump(expression.left, include_attributes=False)
+        if axis is None:
+            axis = current_axis
+        elif axis != current_axis:
+            return False
+        value = expression.comparators[0].value
+        if any(value == previous for previous in values):
+            return False
+        values.append(value)
+    return axis is not None
+
+
+def _interaction_policy(
+    image_def: Mapping[str, Any],
+    registry_sources: Mapping[str, list[str]] | Mapping[str, set[str]],
+) -> dict[str, Any]:
+    """Describe control artwork that must not be baked into a screen.
+
+    Fresh captures mark the exact interactive subtree. Older shards have no
+    per-component ownership, but their screen AST scan already records
+    ``control_assets``. Resolve those assets through the registry for a legacy
+    fallback, and reject any source also used by a non-control ``add``/``image``
+    guard: matching that occurrence by filename would be ambiguous.
+    """
+    if image_def.get("kind") != "screen":
+        return {}
+    controls = {str(value) for value in image_def.get("control_assets") or []}
+    if not controls:
+        return {}
+    noncontrol = {
+        str(guard.get("file") or "")
+        for guard in image_def.get("art_guards") or []
+        if guard.get("file")
+    }
+    sources: set[str] = set()
+    images: set[str] = set()
+    resolved_image_sources: dict[str, set[str]] = {}
+    for name in sorted(controls):
+        candidates = [name]
+        if name not in registry_sources and name.split():
+            candidates.append(name.split()[0])
+        resolved = next(
+            (set(registry_sources[candidate]) for candidate in candidates if candidate in registry_sources),
+            None,
         )
+        if resolved is None:
+            sources.add(name)
+            continue
+        images.add(name)
+        resolved_image_sources[name] = resolved
+        sources.update(resolved)
+    ambiguous = sources & noncontrol
+    for name in images & noncontrol:
+        ambiguous.update(resolved_image_sources.get(name) or set())
+    sources.difference_update(ambiguous)
+    return {
+        "sources": sources,
+        "ambiguous_sources": ambiguous,
+        "images": images,
+    }
+
+
+def _interaction_policy_metadata(policy: Mapping[str, Any]) -> dict[str, Any]:
+    """JSON-safe parent-level provenance used during playthrough replay."""
+    if not policy:
+        return {}
+    metadata: dict[str, Any] = {
+        "interaction_control_sources": sorted(policy.get("sources") or ()),
+        "interaction_control_images": sorted(policy.get("images") or ()),
+    }
+    if policy.get("ambiguous_sources"):
+        metadata["interaction_ambiguous_sources"] = sorted(
+            policy["ambiguous_sources"]
+        )
+    return metadata
+
+
+def _partition_interaction_components(
+    kind: str,
+    components: list[dict[str, Any]],
+    policy: Mapping[str, Any] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return static, interactive, and legacy-ambiguous component occurrences."""
+    if kind != "screen":
+        return list(components), [], []
+    policy = policy or {}
+    control_sources = set(policy.get("sources") or ())
+    ambiguous_sources = set(policy.get("ambiguous_sources") or ())
+    kept: list[dict[str, Any]] = []
+    interactive: list[dict[str, Any]] = []
+    ambiguous: list[dict[str, Any]] = []
+    for component in components:
+        source = str(component.get("source") or "")
+        if component.get("interactive"):
+            # Execution provenance identifies this exact occurrence, even when
+            # the same source also appears in a legitimate static add.
+            interactive.append(component)
+        elif source in ambiguous_sources:
+            ambiguous.append(component)
+        elif source in control_sources:
+            interactive.append(component)
+        else:
+            kept.append(component)
+    return kept, interactive, ambiguous
+
+
+def _interaction_evidence(
+    raw_components: list[dict[str, Any]],
+    kept: list[dict[str, Any]],
+    interactive: list[dict[str, Any]],
+    ambiguous: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Explain every control removed from a static parent state."""
+    if not interactive and not ambiguous:
+        return {}
+    execution = sum(bool(component.get("interactive")) for component in interactive)
+    provenance = (
+        "execution"
+        if execution == len(interactive)
+        else "control-assets"
+        if execution == 0
+        else "execution+control-assets"
     )
-    return hashlib.sha1(repr(key).encode("utf-8")).hexdigest()[:12]
+    metadata: dict[str, Any] = {
+        "captured_component_count": len(raw_components),
+        "interactive_components_stripped": len(interactive),
+        "interactive_component_sources": sorted(
+            {
+                str(component.get("source") or "")
+                for component in interactive
+                if component.get("source")
+            }
+        ),
+        "interactive_control_images": sorted(
+            {
+                str(component.get("nested_image") or "")
+                for component in interactive
+                if component.get("nested_image")
+            }
+        ),
+        "interactive_capture_provenance": provenance,
+    }
+    if not kept and interactive:
+        metadata.update(
+            {
+                "interaction_only": True,
+                "renderable": False,
+                "error": (
+                    "screen state contains only retained interactive controls; "
+                    "no static background is emitted"
+                ),
+            }
+        )
+    if ambiguous:
+        metadata.update(
+            {
+                "interactive_control_ambiguous": True,
+                "interaction_ambiguous_sources": sorted(
+                    {
+                        str(component.get("source") or "")
+                        for component in ambiguous
+                        if component.get("source")
+                    }
+                ),
+                "renderable": False,
+                "error": (
+                    "legacy control artwork also appears as static screen art; "
+                    "native screen retained because occurrence ownership is ambiguous"
+                ),
+            }
+        )
+    return metadata
 
 
-def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
+def _refresh_interaction_roles(composites: list[RuntimeComposite]) -> None:
+    """Aggregate state-level control decisions on each parent screen."""
+    for rec in composites:
+        if rec.kind != "screen":
+            continue
+        if any(
+            state.state.get("interactive_control_ambiguous") for state in rec.states
+        ):
+            rec.metadata["interaction_ambiguous"] = True
+        else:
+            rec.metadata.pop("interaction_ambiguous", None)
+        stripped = sum(
+            bool(state.state.get("interactive_components_stripped"))
+            for state in rec.states
+        )
+        if stripped:
+            rec.metadata["interaction_states_stripped"] = stripped
+        resolved = [
+            state for state in rec.states if state.state.get("coverage") != "unresolved"
+        ]
+        if resolved and all(state.state.get("interaction_only") for state in resolved):
+            rec.metadata["interaction_only"] = True
+        else:
+            rec.metadata.pop("interaction_only", None)
+
+
+def plan_states(
+    image_def: dict[str, Any],
+    *,
+    interaction_policy: Mapping[str, Any] | None = None,
+) -> list[RuntimeState]:
     """Plan the renderable states for one shard ``image_def``.
 
     - layered images with worker-resolved ``states``: use them directly — each
@@ -211,10 +445,16 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
       component per (x, y, zorder) position — first frame wins.
     """
     kind = image_def.get("kind", "displayable")
+    animation = animation_metadata(image_def)
+    # One walk per definition, not per state verdict: every matched-rule
+    # validate_state below would otherwise re-scan the definition's full
+    # state list.
+    definition_registered_sources = registered_sources(image_def)
 
     worker_states = image_def.get("states")
     if worker_states:
         states: list[RuntimeState] = []
+        suppressed_states: list[RuntimeState] = []
         seen_fp: dict[str, str] = {}
         # Pixel-identical states dropped here are recorded as aliases so the
         # dropped attribute set still resolves to the kept file — otherwise a
@@ -239,40 +479,16 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
                     }
                 )
                 continue
-            comps = [to_component_ref(c) for c in st.get("components", [])]
+            raw_components = list(st.get("components") or [])
+            kept_components, interactive, ambiguous = _partition_interaction_components(
+                kind, raw_components, interaction_policy
+            )
+            interaction_evidence = _interaction_evidence(
+                raw_components, kept_components, interactive, ambiguous
+            )
+            comps = [to_component_ref(c) for c in kept_components]
             comps = [c for c in comps if c.kind in RENDERABLE_KINDS]
-            if not comps:
-                # Resolved at runtime with nothing visible (all conditions
-                # false at this site). Recorded, never rendered, and never
-                # replaced by registry-default planning.
-                _tag_e = str(st.get("state_tag") or "")
-                empty_states.append(
-                    RuntimeState(
-                        suffix=f"__empty_{_safe(_tag_e, 80)}" if _tag_e else "__empty",
-                        components=[],
-                        state={
-                            "kind": kind,
-                            "coverage": "empty",
-                            "renderable": False,
-                            "state_tag": st.get("state_tag"),
-                        },
-                    )
-                )
-                continue
-            fp = _fingerprint(comps)
-            if fp in seen_fp:
-                # Identical full stack from a different attribute set: alias
-                # it to the kept state instead of dropping it silently.
-                _attrs = st.get("attrs") or []
-                _tag = st.get("state_tag")
-                if _attrs:
-                    _sfx = f"__{'_'.join(_safe(a, 24) for a in _attrs)[:80]}"
-                elif _tag:
-                    _sfx = f"__{_safe(str(_tag), 80)}"
-                else:
-                    _sfx = "__base"
-                state_aliases.setdefault(_sfx, seen_fp[fp])
-                continue
+            comps = representative_components(comps, animation)
             attrs = st.get("attrs", [])
             state_tag = st.get("state_tag")
             # Name a state by EVERYTHING that distinguishes it: its attribute
@@ -292,7 +508,39 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
                 suffix = f"__{base}~{n}"
                 n += 1
             used_suffixes.add(suffix)
-            seen_fp[fp] = suffix
+
+            integrity = validate_state(
+                image_def,
+                st,
+                comps,
+                registered_sources_list=definition_registered_sources,
+            )
+            if not comps:
+                # Resolved at runtime with nothing visible (all conditions
+                # false at this site). Recorded, never rendered, and never
+                # replaced by registry-default planning. An invalid verdict
+                # still takes precedence when dimensions prove a bad stack.
+                _tag_e = str(st.get("state_tag") or "")
+                empty_meta: dict[str, Any] = {
+                    "kind": kind,
+                    "coverage": "empty",
+                    "renderable": False,
+                    "state_tag": st.get("state_tag"),
+                    "symbolic_overrides": st.get("symbolic_overrides") or {},
+                    "produced_by": st.get("produced_by") or [],
+                }
+                empty_meta.update(interaction_evidence)
+                apply_verdict(empty_meta, integrity)
+                empty_states.append(
+                    RuntimeState(
+                        suffix=f"__empty_{_safe(_tag_e, 80)}" if _tag_e else "__empty",
+                        components=[],
+                        state=empty_meta,
+                    )
+                )
+                continue
+
+            fp = _fingerprint(comps)
             # P0.5: preserve WHY this state exists — coverage, the variable
             # combo that produced it, its state tag, and the worker's full
             # state record (truncation budgets included).
@@ -309,7 +557,36 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
                               "progress_gated", "grounding"):
                 if st.get(extra_key):
                     worker_state_meta[extra_key] = st[extra_key]
-            states.append(RuntimeState(suffix=suffix, components=comps, state=worker_state_meta))
+            if animation:
+                worker_state_meta["animation_frame"] = animation.get(
+                    "representative_frame"
+                )
+                worker_state_meta["animation_complete"] = False
+            worker_state_meta.update(interaction_evidence)
+            apply_verdict(worker_state_meta, integrity)
+            planned = RuntimeState(
+                suffix=suffix, components=comps, state=worker_state_meta
+            )
+            if not is_render_eligible(worker_state_meta):
+                # Integrity precedes visual dedupe: an invalid stack cannot
+                # become a canonical or hide a valid sibling with same pixels.
+                suppressed_states.append(planned)
+                continue
+            if fp in seen_fp:
+                # Identical full stack from a different attribute set: alias
+                # it to the kept state instead of dropping it silently.
+                _attrs = st.get("attrs") or []
+                _tag = st.get("state_tag")
+                if _attrs:
+                    _sfx = f"__{'_'.join(_safe(a, 24) for a in _attrs)[:80]}"
+                elif _tag:
+                    _sfx = f"__{_safe(str(_tag), 80)}"
+                else:
+                    _sfx = "__base"
+                state_aliases.setdefault(_sfx, seen_fp[fp])
+                continue
+            seen_fp[fp] = suffix
+            states.append(planned)
         if state_aliases:
             # Report the aliases through the first kept state's metadata so
             # the manifest answers "which file does this attribute set map
@@ -317,13 +594,14 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
             states[0].state["duplicate_state_aliases"] = dict(
                 sorted(state_aliases.items())
             )
-        if states:
+        combined = states + suppressed_states + empty_states
+        if combined:
             if unresolved:
-                states[0].state["unresolved_states"] = unresolved
+                combined[0].state["unresolved_states"] = unresolved
                 # Kept under the old key too: the manifest is a published
                 # artifact and downstream readers may still ask for it.
-                states[0].state["unreachable_states"] = unresolved
-            return states
+                combined[0].state["unreachable_states"] = unresolved
+            return combined
 
         # The hook evaluated this definition and NOTHING renderable survived
         # (every state unresolved, or every state resolved to no visible
@@ -360,9 +638,35 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
         # runtime truth is "no visible layers here", not "render defaults".
         return empty_states
 
-    comps = [to_component_ref(c) for c in image_def.get("components", [])]
+    raw_components = list(image_def.get("components") or [])
+    kept_components, interactive, ambiguous = _partition_interaction_components(
+        kind, raw_components, interaction_policy
+    )
+    interaction_evidence = _interaction_evidence(
+        raw_components, kept_components, interactive, ambiguous
+    )
+    comps = [to_component_ref(c) for c in kept_components]
+    comps = representative_components(comps, animation)
     fileish = [c for c in comps if c.kind in RENDERABLE_KINDS]
     if not fileish:
+        if interaction_evidence:
+            empty_state_meta: dict[str, Any] = {
+                "kind": kind,
+                "coverage": "empty",
+                "renderable": False,
+                "symbolic_overrides": image_def.get("symbolic_overrides") or {},
+            }
+            empty_state_meta.update(interaction_evidence)
+            apply_verdict(
+                empty_state_meta, validate_state(image_def, empty_state_meta, [])
+            )
+            return [
+                RuntimeState(
+                    suffix="__empty_interactions",
+                    components=[],
+                    state=empty_state_meta,
+                )
+            ]
         return []
 
     if kind == "conditionswitch":
@@ -417,20 +721,53 @@ def plan_states(image_def: dict[str, Any]) -> list[RuntimeState]:
         if kind == "displayable" and dropped_total:
             state_meta["atl_frames_collapsed"] = dropped_total
         states.append(RuntimeState(suffix="", components=list(ungated), state=state_meta))
+    alternatives_proven = _mutually_exclusive_literal_conditions(gated_order)
     for i, cond in enumerate(gated_order):
         safe = _safe(cond, 40) or f"cond_{i}"
+        variant_meta: dict[str, Any] = {
+            "kind": kind,
+            "condition": cond,
+            "coverage": "registry-variant",
+            "base_components": len(ungated),
+        }
+        if not alternatives_proven:
+            variant_meta.update(
+                {
+                    "coverage": "unresolved",
+                    "renderable": False,
+                    "unsupported_reason": (
+                        "independent fallback conditions require runtime-resolved "
+                        "combinations; a base-plus-one-condition sprite can omit "
+                        "another active condition"
+                    ),
+                }
+            )
         states.append(
             RuntimeState(
                 suffix=f"__if_{safe}",
                 components=list(ungated) + gated[cond],
-                state={
-                    "kind": kind,
-                    "condition": cond,
-                    "coverage": "registry-variant",
-                    "base_components": len(ungated),
-                },
+                state=variant_meta,
             )
         )
+    fallback_registered_sources = registered_sources(image_def)
+    for planned in states:
+        planned.state.update(interaction_evidence)
+        raw_state = {
+            **planned.state,
+            "components": planned.components,
+        }
+        apply_verdict(
+            planned.state,
+            validate_state(
+                image_def,
+                raw_state,
+                planned.components,
+                registered_sources_list=fallback_registered_sources,
+            ),
+        )
+        if animation:
+            planned.state["animation_frame"] = animation.get("representative_frame")
+            planned.state["animation_complete"] = False
     return states
 
 
@@ -465,7 +802,7 @@ def map_usages(
         by_name.add(d["name"])
 
     out: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    seen: set[tuple[str, str, int]] = set()
+    seen: set[tuple[Any, ...]] = set()
     for u in usages:
         stmt = u.get("statement")
         if stmt not in ("show", "scene", "hide", "show_screen", "say"):
@@ -486,6 +823,7 @@ def map_usages(
             "name": name,
             "tag": tag,
             "attributes": u.get("attributes", []),
+            "cumulative_attrs": u.get("cumulative_attrs") or [],
             "layer": u.get("layer"),
             "zorder": u.get("zorder"),
             "source_file": u.get("source_file"),
@@ -495,7 +833,14 @@ def map_usages(
             "atl": bool(u.get("atl")),
         }
         for target in sorted(targets):
-            key = (target, str(u.get("source_file")), int(u.get("line") or 0))
+            key = (
+                target,
+                str(u.get("source_file")),
+                int(u.get("line") or 0),
+                stmt,
+                tuple(str(value) for value in u.get("attributes") or ()),
+                tuple(str(value) for value in u.get("cumulative_attrs") or ()),
+            )
             if key in seen:
                 continue
             seen.add(key)
@@ -716,6 +1061,117 @@ def build_scene_records(
     return out
 
 
+def _infer_playthrough_animations(composites: list[RuntimeComposite]) -> None:
+    """Mark native frame animations exposed by repeated live captures.
+
+    ATL definitions such as butterfly1 and cabins3Squirrel arrive with only a
+    first-frame component. Multiple captures with no attributes or store
+    overrides but different sources prove a temporal frame sequence, not
+    alternative static dispatch conditions. The original displayable remains
+    authoritative; a representative frame is provenance only.
+    """
+    for target in composites:
+        if target.kind not in ("displayable", "playthrough") or target.metadata.get("animation"):
+            continue
+        frame_sequences: set[tuple[str, ...]] = set()
+        for state in target.states:
+            meta = state.state
+            if meta.get("coverage") != "playthrough":
+                continue
+            if meta.get("attrs") or meta.get("symbolic_overrides"):
+                continue
+            sources = tuple(c.source for c in state.components if c.source)
+            if sources:
+                frame_sequences.add(sources)
+        if len(frame_sequences) < 2:
+            continue
+        frames: list[str] = []
+        for state in target.states:
+            if state.state.get("coverage") != "playthrough":
+                continue
+            for component in state.components:
+                if component.source and component.source not in frames:
+                    frames.append(component.source)
+        if len(frames) < 2:
+            continue
+        representative = next(
+            (
+                str(component.get("source"))
+                for component in target.components
+                if component.get("source")
+            ),
+            frames[0],
+        )
+        target.metadata["animation"] = {
+            "frames": frames,
+            "representative_frame": representative,
+            "repeat": True,
+            "role": "scene-overlay",
+            "full_static_scene": False,
+            "full_animation_exported": False,
+        }
+        target.metadata["standalone"] = {
+            "standalone": True,
+            "role": "scene-overlay",
+        }
+
+
+def _refresh_standalone_roles(
+    composites: list[RuntimeComposite],
+    definitions: dict[str, dict[str, Any]] | None = None,
+) -> None:
+    """Recompute nested-part roles after all execution witnesses are merged."""
+    by_name = {rec.name: rec for rec in composites}
+    definitions = definitions or {}
+    for rec in composites:
+        parents = rec.metadata.get("part_of") or []
+        image_def = definitions.get(rec.name) or {
+            "name": rec.name,
+            "kind": rec.kind,
+            "components": rec.components,
+        }
+        parent_sources: set[str] = set()
+        parent_control_sources: set[str] = set()
+        visual_only = bool(parents)
+        for parent_name in parents:
+            parent = by_name.get(str(parent_name))
+            if parent is None:
+                visual_only = False
+                continue
+            for state in parent.states:
+                if is_render_eligible(state.state):
+                    parent_sources.update(c.source for c in state.components)
+            parent_visual_parts = set(parent.metadata.get("uses_images") or [])
+            if rec.name not in parent_visual_parts:
+                visual_only = False
+                continue
+            parent_control_sources.update(parent.metadata.get("control_assets") or [])
+        standalone = standalone_metadata(
+            image_def,
+            rec.usages,
+            list(parents),
+            parent_sources,
+            visual_only=visual_only,
+            interactive=rec.name in parent_control_sources,
+        )
+        if standalone:
+            rec.metadata["standalone"] = standalone
+            for state in rec.states:
+                state.state["standalone"] = dict(standalone)
+                if standalone.get("standalone") is False:
+                    state.state["renderable"] = False
+        if rec.states and not rec.metadata.get("gui_filtered"):
+            rec.metadata["renderable"] = any(
+                is_render_eligible(state.state) for state in rec.states
+            )
+            if not rec.metadata["renderable"] and any(
+                (state.state.get("integrity") or {}).get("status")
+                in ("invalid-unreachable", "invalid-incomplete")
+                for state in rec.states
+            ):
+                rec.metadata["integrity_suppressed"] = True
+
+
 def merge_playthrough_states(
     composites: list[RuntimeComposite],
     state_records: list[dict[str, Any]],
@@ -733,9 +1189,9 @@ def merge_playthrough_states(
 
     Returns the number of states added.
     """
-    by_tag: dict[str, RuntimeComposite] = {}
+    by_tag: dict[str, list[RuntimeComposite]] = {}
     for rec in composites:
-        by_tag.setdefault(rec.tag, rec)
+        by_tag.setdefault(rec.tag, []).append(rec)
     # Keyed by the RECORD, not the name: two definitions can share a name
     # (this shard yields two `peXS1` and two `q1cg3` composites), and a
     # name key let the second overwrite the first's reserved suffixes — the
@@ -743,15 +1199,64 @@ def merge_playthrough_states(
     used_suffixes: dict[int, set[str]] = {
         id(rec): {s.suffix for s in rec.states} for rec in composites
     }
+    # A nested child's hover/variant source may first appear in a later witness
+    # shard than its parent's state. Pre-scan every witness so legacy control
+    # policy covers the child's complete execution-known source set before any
+    # parent is partitioned or fingerprinted.
+    witness_sources: dict[str, set[str]] = defaultdict(set)
+    for pt in state_records:
+        tag = str(pt.get("tag") or "")
+        if not tag:
+            continue
+        for component in pt.get("components") or []:
+            source = component.get("source")
+            if source:
+                witness_sources[tag].add(str(source))
 
     added = 0
     for pt in state_records:
         tag = str(pt.get("tag", ""))
-        fp = str(pt.get("fingerprint", ""))
-        if not tag or not fp:
+        if not tag:
             continue
-        target = by_tag.get(tag)
+        candidates = by_tag.get(tag) or []
+        if (
+            not candidates
+            and len(tag) >= 2
+            and tag[0] == tag[-1]
+            and tag[0] in ('"', "'")
+        ):
+            # `show expression "registeredImage"` is captured with the
+            # expression's quotes in the scene-list tag. Resolve it only when
+            # the unquoted registry image exists; quoted direct-file names
+            # must remain independent dynamic composites.
+            unquoted = tag[1:-1]
+            registered = by_tag.get(unquoted) or []
+            if registered:
+                tag = unquoted
+                candidates = registered
+        target: RuntimeComposite | None = candidates[0] if candidates else None
+        ambiguous_attachment = len(candidates) > 1
+        if len(candidates) > 1 and pt.get("file") and isinstance(pt.get("line"), int):
+            line = int(pt["line"])
+            file = pt.get("file")
+
+            def _site_distance(record: RuntimeComposite, *, _line=line, _file=file) -> int:
+                distances = [
+                    abs(int(usage.get("line") or 0) - _line)
+                    for usage in record.usages
+                    if usage.get("source_file") == _file
+                    and isinstance(usage.get("line"), int)
+                ]
+                return min(distances, default=10**9)
+
+            target = min(candidates, key=_site_distance)
+            ambiguous_attachment = False
         if target is None:
+            defined_at = {
+                key: pt.get(key)
+                for key in ("file", "line")
+                if pt.get(key) is not None
+            }
             target = RuntimeComposite(
                 name=tag,
                 tag=tag,
@@ -760,17 +1265,103 @@ def merge_playthrough_states(
                 states=[],
                 usages=[],
                 components=pt.get("components", []),
-                metadata={"renderable": True, "dynamic_name": True},
+                metadata={
+                    "renderable": True,
+                    "dynamic_name": True,
+                    "defined_at": defined_at,
+                    "composite_id": composite_identity(
+                        tag, "playthrough", defined_at, 0
+                    ),
+                },
             )
             composites.append(target)
-            by_tag[tag] = target
+            by_tag.setdefault(tag, []).append(target)
             used_suffixes[id(target)] = set()
-        existing = {s.state.get("fingerprint") for s in target.states}
-        if fp in existing:
+        raw_components = list(pt.get("components") or [])
+        control_images = set(target.metadata.get("interaction_control_images") or ())
+        control_images.update(
+            name
+            for name in target.metadata.get("control_assets") or ()
+            if name in witness_sources and name in by_tag
+        )
+        control_sources = set(target.metadata.get("interaction_control_sources") or ())
+        for image_name in control_images:
+            control_sources.update(witness_sources.get(image_name) or ())
+        ambiguous_sources = set(target.metadata.get("interaction_ambiguous_sources") or ())
+        control_sources.difference_update(ambiguous_sources)
+        if target.kind == "screen":
+            target.metadata["interaction_control_images"] = sorted(control_images)
+            target.metadata["interaction_control_sources"] = sorted(control_sources)
+        kept_components, interactive, ambiguous = _partition_interaction_components(
+            target.kind,
+            raw_components,
+            {
+                "sources": control_sources,
+                "ambiguous_sources": ambiguous_sources,
+                "images": control_images,
+            },
+        )
+        interaction_evidence = _interaction_evidence(
+            raw_components, kept_components, interactive, ambiguous
+        )
+        # Witness shards are durable execution evidence, but their historical
+        # hash algorithm is not. Recompute from the STATIC captured stack so a
+        # stripped parent cannot reuse the old control-baked output identity.
+        #
+        # The dedupe fingerprint must share the PLANNED-state basis: worker
+        # fingerprints hash the RENDERABLE ComponentRef stack (colors/text/
+        # displayable placeholders stripped, ATL frames collapsed), while the
+        # old witness fp hashed raw dicts of ALL kinds — any stack containing
+        # a non-renderable component (i.e. every screen) hashed differently
+        # on the two paths and NEVER deduped against the introspection state
+        # that renders the same pixels, so every such witness was re-rendered
+        # and only the byte sweep cleaned up the duplication afterwards. The
+        # state's own components below stay uncollapsed: the frame-sequence
+        # inference needs the raw per-capture stacks.
+        _fp_comps = [to_component_ref(c) for c in kept_components]
+        _fp_comps = [c for c in _fp_comps if c.kind in RENDERABLE_KINDS]
+        _fp_comps = representative_components(
+            _fp_comps, target.metadata.get("animation")
+        )
+        fp = _fingerprint(_fp_comps)
+        existing = {
+            (
+                s.state.get("fingerprint"),
+                tuple(sorted(str(a) for a in (s.state.get("attrs") or []))),
+                tuple(
+                    sorted(
+                        (str(k), str(v))
+                        for k, v in (s.state.get("symbolic_overrides") or {}).items()
+                    )
+                ),
+            )
+            for s in target.states
+            if is_render_eligible(s.state)
+            or s.state.get("interaction_only")
+            or s.state.get("interactive_control_ambiguous")
+        }
+        relevant_vars = set().union(
+            *(set(s.state.get("symbolic_overrides") or {}) for s in target.states)
+        )
+        playthrough_overrides = {
+            str(k): v
+            for k, v in (pt.get("symbolic_overrides") or {}).items()
+            if str(k) in relevant_vars
+        }
+        dedupe_key = (
+            fp,
+            tuple(sorted(str(a) for a in (pt.get("attrs") or []))),
+            tuple(sorted(playthrough_overrides.items())),
+        )
+        if dedupe_key in existing:
             continue
-        comps = [to_component_ref(c) for c in pt.get("components", [])]
+        comps = [to_component_ref(c) for c in kept_components]
         comps = [c for c in comps if c.kind in RENDERABLE_KINDS]
-        if not comps:
+        if (
+            not comps
+            and target.kind != "playthrough"
+            and not interaction_evidence
+        ):
             continue
         suffix = f"__pt_{fp}"
         used = used_suffixes.setdefault(id(target), set())
@@ -779,23 +1370,63 @@ def merge_playthrough_states(
             suffix = f"__pt_{fp}_{n}"
             n += 1
         used.add(suffix)
-        target.states.append(
-            RuntimeState(
-                suffix=suffix,
-                components=comps,
-                state={
-                    "kind": target.kind,
-                    "coverage": "playthrough",
-                    "fingerprint": fp,
-                    "attrs": pt.get("attrs", []),
-                    "speaker": pt.get("speaker"),
-                    "file": pt.get("file"),
-                    "line": pt.get("line"),
-                    "side_image": pt.get("side_image"),
-                },
-            )
+        state_meta = {
+            "kind": target.kind,
+            "coverage": "playthrough",
+            "fingerprint": fp,
+            "attrs": pt.get("attrs", []),
+            "speaker": pt.get("speaker"),
+            "file": pt.get("file"),
+            "line": pt.get("line"),
+            "label": pt.get("label"),
+            "side_image": pt.get("side_image"),
+            "symbolic_overrides": playthrough_overrides,
+        }
+        if ambiguous_attachment:
+            # A witness attached to the FIRST candidate of several duplicate
+            # definitions without site evidence: the attribution is
+            # shard-order dependent, so record it instead of presenting it
+            # as site-proven.
+            state_meta["attachment"] = "first-candidate"
+        state_meta.update(interaction_evidence)
+        pseudo_definition = {
+            "name": target.name,
+            "tag": target.tag,
+            "kind": target.kind,
+            "components": target.components,
+            "animation": target.metadata.get("animation"),
+        }
+        raw_state = {**state_meta, **pt}
+        apply_verdict(
+            state_meta, validate_state(pseudo_definition, raw_state, comps)
         )
+        if not comps:
+            state_meta["renderable"] = False
+            state_meta.setdefault(
+                "error", "native empty displayable (no resolved visual components)"
+            )
+        if target.metadata.get("standalone"):
+            state_meta["standalone"] = dict(target.metadata["standalone"])
+            if state_meta["standalone"].get("standalone") is False:
+                state_meta["renderable"] = False
+        target.states.append(
+            RuntimeState(suffix=suffix, components=comps, state=state_meta)
+        )
+        if not comps and all(not state.components for state in target.states):
+            target.metadata["renderable"] = False
+        if is_render_eligible(state_meta):
+            # A raw definition with only unresolved states was initially marked
+            # non-renderable. A real execution witness supplies the missing
+            # visual evidence and must revive the composite for rendering.
+            target.metadata["renderable"] = True
+            target.metadata.pop("all_states_unresolved", None)
         added += 1
+    # A witness can make a previously dormant part visible in its parent.
+    # Recompute roles only after every shard has been merged so parent sources
+    # include all playthrough states.
+    _refresh_standalone_roles(composites)
+    _refresh_interaction_roles(composites)
+    _infer_playthrough_animations(composites)
     return added
 
 
@@ -889,13 +1520,25 @@ def plan_composites(
             action_classes=image_def.get("action_classes") or (),
             gui_screen_names=gui_screen_names,
             fallback_sources=static,
+            control_sources=image_def.get("control_assets") or (),
             mode=gui_filter,
         )
 
     composites: list[RuntimeComposite] = []
     summaries: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    definition_ordinals: dict[str, int] = defaultdict(int)
     for image_def in shard.image_defs:
-        states = plan_states(image_def)
+        definition_name = str(image_def.get("name", ""))
+        definition_ordinal = definition_ordinals[definition_name]
+        definition_ordinals[definition_name] += 1
+        composite_id = composite_identity(
+            definition_name,
+            str(image_def.get("kind", "displayable")),
+            image_def.get("defined_at"),
+            definition_ordinal,
+        )
+        interaction_policy = _interaction_policy(image_def, registry_sources)
+        states = plan_states(image_def, interaction_policy=interaction_policy)
         if not states:
             # Nothing renderable (e.g. ParameterizedText) — still manifest
             # it, with the honest reason: a screen whose evaluation raised,
@@ -921,6 +1564,9 @@ def plan_composites(
                 for st in image_def.get("states") or []
             ):
                 _meta["all_states_unresolved"] = True
+            _meta["definition_ordinal"] = definition_ordinal
+            _meta["composite_id"] = composite_id
+            _meta.update(_interaction_policy_metadata(interaction_policy))
             composites.append(
                 RuntimeComposite(
                     name=image_def["name"],
@@ -955,6 +1601,7 @@ def plan_composites(
         _static_resolved, _static_unresolved = _static_asset_sources(
             image_def, registry_sources
         )
+        animation = animation_metadata(image_def)
         rec = RuntimeComposite(
             name=image_def["name"],
             tag=tag,
@@ -973,7 +1620,10 @@ def plan_composites(
                 "registry_files": image_def.get("files", []),
                 "uses_images": image_def.get("uses_images") or [],
                 "nested_images": image_def.get("nested_images") or [],
+                "control_assets": image_def.get("control_assets") or [],
                 "defined_at": image_def.get("defined_at"),
+                "definition_ordinal": definition_ordinal,
+                "composite_id": composite_id,
                 "site_kind": image_def.get("site_kind"),
                 # Progress-gated (persistent-click) states dropped because
                 # their path never scene-grounded the variables the script
@@ -983,6 +1633,11 @@ def plan_composites(
                 ),
             },
         )
+        rec.metadata.update(_interaction_policy_metadata(interaction_policy))
+        if animation:
+            rec.metadata["animation"] = animation
+            for planned in states:
+                planned.state["animation_role"] = animation.get("role")
         if _static_unresolved:
             # Image names that resolve to nothing in the registry are still
             # references, but they are NOT asset paths: keeping them out of
@@ -1021,6 +1676,7 @@ def plan_composites(
             _stripped = 0
             _emptied: list[dict[str, Any]] = []
             _kept_states: list[RuntimeState] = []
+            strip_registered_sources = registered_sources(image_def)
             for st in states:
                 kept = [c for c in st.components if not is_gui_asset(c.source)]
                 if len(kept) == len(st.components):
@@ -1038,6 +1694,18 @@ def plan_composites(
                 _removed = len(st.components) - len(kept)
                 _stripped += _removed
                 st.components = kept
+                # Re-run integrity after GUI stripping: removing a UI layer
+                # must not silently turn a previously valid stack into an
+                # incomplete character export.
+                apply_verdict(
+                    st.state,
+                    validate_state(
+                        image_def,
+                        st.state,
+                        kept,
+                        registered_sources_list=strip_registered_sources,
+                    ),
+                )
                 # component_count was derived pre-strip; the fingerprint
                 # stays the state's IDENTITY (it keys playthrough dedupe),
                 # so only the count is refreshed.
@@ -1095,18 +1763,15 @@ def plan_composites(
         for rec in composites:
             if rec.name in part_of and not _shown_directly(rec.usages):
                 rec.metadata["part_of"] = sorted(set(part_of[rec.name]))
-                # A part with planned states of its own still ships as a
-                # standalone sprite. The game's registry references the tag
-                # (imagebutton idle, drag child, nested layer), so runtime
-                # substitution needs the file even where a parent also bakes
-                # the pixels in — and parents only render OBSERVED variable
-                # combinations, so a conditional part (acorn1Graphic behind
-                # `itemAcorn1 >= 1`, the closed-drawer idles) previously had
-                # NO parent pixels anywhere. The content dedupe collapses
-                # any true duplicates. Only a part with no planned state of
-                # its own is consumed by its parents.
+                # Existing nested images keep their standalone behavior for
+                # schema/runtime-substitution compatibility. Explicit role
+                # overrides below handle nested-only parts such as makeup.
                 if not rec.states:
                     rec.metadata["renderable"] = False
+
+    definitions = {str(d.get("name")): d for d in shard.image_defs}
+    _refresh_standalone_roles(composites, definitions)
+    _refresh_interaction_roles(composites)
     return composites, summaries
 
 
@@ -1475,10 +2140,34 @@ def build_unresolved_review(
     missing: list[dict[str, Any]] = []
     skipped_no_layers: list[str] = []
     part_of_skipped: list[dict[str, Any]] = []
+    integrity_states: list[dict[str, Any]] = []
     for rec in records:
         for st in rec.get("states") or []:
             status = st.get("status")
             err_text = str(st.get("error") or "")
+            state_meta = st.get("state") or {}
+            integrity = state_meta.get("integrity") or {}
+            standalone = state_meta.get("standalone") or {}
+            if (
+                integrity.get("status") in ("invalid-unreachable", "invalid-incomplete")
+                or standalone.get("status") in ("part-only", "dormant-part", "orphaned-part")
+            ):
+                integrity_states.append(
+                    {
+                        "composite": rec.get("name"),
+                        "state": st.get("suffix"),
+                        "status": (
+                            integrity.get("status")
+                            if integrity.get("status") in ("invalid-unreachable", "invalid-incomplete")
+                            else standalone.get("status")
+                        ),
+                        "manifest_status": st.get("status") or manifest_status(state_meta),
+                        "reason": suppression_reason(state_meta),
+                        "evidence": integrity.get("evidence") or {},
+                        "standalone": standalone or None,
+                        "output_path": st.get("output_path"),
+                    }
+                )
             if status == "rendered" and (
                 st.get("missing_components") or err_text
             ):
@@ -1538,7 +2227,15 @@ def build_unresolved_review(
             "missing_component_states": len(missing),
             "skipped_no_visible_layers": len(skipped_no_layers),
             "part_of_skipped": len(part_of_skipped),
+            "state_integrity": summarize_records(records),
+            "invalid-unreachable": sum(
+                1 for row in integrity_states if row["status"] == "invalid-unreachable"
+            ),
+            "invalid-incomplete": sum(
+                1 for row in integrity_states if row["status"] == "invalid-incomplete"
+            ),
         },
+        "state_integrity": integrity_states,
         "unresolved_states": unresolved,
         "art_gaps": art_gaps,
         "screen_errors": screen_errors,

@@ -156,6 +156,19 @@ def test_classify_composite_categories(kwargs: dict, category: str) -> None:
     assert classify_composite(**kwargs).category == category
 
 
+def test_gui_control_assets_do_not_borrow_jump_target_backgrounds() -> None:
+    verdict = classify_composite(
+        name="interactUIDND",
+        kind="screen",
+        fallback_sources=["dndCabins1", "dndCenter"],
+        control_sources=["gui/nav/right.png", "gui/nav/right-hover.png"],
+        action_classes=["Jump"],
+    )
+    assert verdict.category == "gameplay"
+    assert verdict.total_assets == 2
+    assert verdict.gui_assets == 2
+
+
 def test_config_declared_screen_name_beats_asset_heuristic() -> None:
     verdict = classify_composite(
         name="myHud",

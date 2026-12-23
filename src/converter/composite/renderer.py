@@ -25,6 +25,24 @@ try:
 except Exception:  # noqa: BLE001
     Image = None  # type: ignore
 
+# Bump whenever compositing/encoding SEMANTICS change (anchor math, blend
+# order, encoder settings...). The render cache key includes this, so a
+# renderer change can never serve stale cached pixels without a version
+# bump — the manual cache-version constant alone did not cover renderer.py
+# itself.
+RENDERER_LOGIC_VERSION = 1
+
+
+def encode_backend() -> str:
+    """Which encoder produces output bytes ('vips' or 'pillow').
+
+    The two encoders differ (quality mapping, alpha handling), so the
+    encoder identity is part of the render-cache key: a cache entry written
+    on a pyvips-less machine must not be linked as the output of a pyvips
+    state.
+    """
+    return "vips" if HAS_PYVIPS else "pillow"
+
 
 @dataclass
 class RenderResult:
@@ -41,6 +59,10 @@ class RenderResult:
     # an unresolvable image reference). Reported so nothing is dropped
     # silently.
     skipped_components: list[str] | None = None
+    # Game-space origin of the output canvas. Negative values mean the
+    # renderer shifted the stack into non-negative space to avoid clipping.
+    origin_x: int = 0
+    origin_y: int = 0
 
 
 # WebP output profile (P1.2): fast defaults, tunable via CLI
@@ -91,13 +113,31 @@ def _is_image_file(source: str) -> bool:
 
 def build_file_index(game_folder: Path) -> dict[str, list[Path]]:
     index: dict[str, list[Path]] = {}
-    for p in game_folder.rglob("*"):
-        if not p.is_file():
-            continue
-        if p.suffix.lower() not in {".png", ".webp", ".jpg", ".jpeg", ".avif"}:
-            continue
-        rel = p.relative_to(game_folder).as_posix().lower()
-        index.setdefault(rel, []).append(p)
+
+    def visit(folder: Path, relative_folder: str) -> None:
+        with os.scandir(folder) as entries:
+            for entry in entries:
+                relative = (
+                    f"{relative_folder}/{entry.name}"
+                    if relative_folder
+                    else entry.name
+                )
+                if entry.is_dir(follow_symlinks=False):
+                    visit(Path(entry.path), relative)
+                    continue
+                if not entry.is_file(follow_symlinks=True):
+                    continue
+                if os.path.splitext(entry.name)[1].lower() not in {
+                    ".png",
+                    ".webp",
+                    ".jpg",
+                    ".jpeg",
+                    ".avif",
+                }:
+                    continue
+                index.setdefault(relative.lower(), []).append(Path(entry.path))
+
+    visit(game_folder, "")
     return index
 
 
@@ -105,6 +145,18 @@ def build_file_index(game_folder: Path) -> dict[str, list[Path]]:
 def cached_file_index(game_folder: Path) -> dict[str, list[Path]]:
     """Memoized file index per game folder (repo-standard lru_cache pattern)."""
     return build_file_index(game_folder)
+
+
+@lru_cache(maxsize=8)
+def cached_suffix_file_index(game_folder: Path) -> dict[str, list[Path]]:
+    """Map every path-boundary suffix to the same candidates as a full scan."""
+    suffix_index: dict[str, list[Path]] = {}
+    for rel, paths in cached_file_index(game_folder).items():
+        parts = rel.split("/")
+        for start in range(len(parts)):
+            suffix = "/".join(parts[start:])
+            suffix_index.setdefault(suffix, []).extend(paths)
+    return suffix_index
 
 
 def resolve_component_path(
@@ -164,8 +216,10 @@ def _resolve_component_path(
     if not _is_image_file(source):
         return None
 
+    suffix_index: dict[str, list[Path]] | None = None
     if file_index is None:
         file_index = cached_file_index(game_folder)
+        suffix_index = cached_suffix_file_index(game_folder)
 
     exact = file_index.get(norm_l, [])
     if len(exact) == 1:
@@ -176,10 +230,13 @@ def _resolve_component_path(
         # lexicographic tie-break.
         return min(exact, key=lambda p: (len(p.as_posix()), p.as_posix()))
 
-    suffix_matches: list[Path] = []
-    for rel, paths in file_index.items():
-        if rel == norm_l or rel.endswith("/" + norm_l):
-            suffix_matches.extend(paths)
+    if suffix_index is not None:
+        suffix_matches = suffix_index.get(norm_l, [])
+    else:
+        suffix_matches = []
+        for rel, paths in file_index.items():
+            if rel == norm_l or rel.endswith("/" + norm_l):
+                suffix_matches.extend(paths)
     uniq = sorted({p.resolve() for p in suffix_matches})
     if len(uniq) == 1:
         return uniq[0]
@@ -262,6 +319,10 @@ def _render_vips(layers: list[tuple[Path, tuple[int, int], float | None, float |
         im = _ensure_rgba_vips(im)
         x, y = _apply_anchor(x, y, im.width, im.height, xa, ya)
         imgs.append((im, x, y, p))
+    ox = min([0] + [x for _im, x, _y, _p in imgs])
+    oy = min([0] + [y for _im, _x, y, _p in imgs])
+    if ox or oy:
+        imgs = [(im, x - ox, y - oy, p) for im, x, y, p in imgs]
     w = max(x + im.width for im, x, y, _ in imgs)
     h = max(y + im.height for im, x, y, _ in imgs)
     canvas = pyvips.Image.black(w, h, bands=4).cast("uchar")
@@ -274,7 +335,13 @@ def _render_vips(layers: list[tuple[Path, tuple[int, int], float | None, float |
         _write_webp(canvas, out_path, *webp_profile())
     else:
         canvas.write_to_file(str(out_path), compression=6, strip=True)
-    return RenderResult(output_path=out_path, status="rendered", rendered_components=[str(p) for _, _, _, p in imgs])
+    return RenderResult(
+        output_path=out_path,
+        status="rendered",
+        rendered_components=[str(p) for _, _, _, p in imgs],
+        origin_x=ox,
+        origin_y=oy,
+    )
 
 
 def _render_pillow(layers: list[tuple[Path, tuple[int, int], float | None, float | None]], out_path: Path) -> RenderResult:
@@ -285,6 +352,10 @@ def _render_pillow(layers: list[tuple[Path, tuple[int, int], float | None, float
         im = Image.open(p).convert("RGBA")
         x, y = _apply_anchor(x, y, im.width, im.height, xa, ya)
         opened.append((im, x, y, p))
+    ox = min([0] + [x for _im, x, _y, _p in opened])
+    oy = min([0] + [y for _im, _x, y, _p in opened])
+    if ox or oy:
+        opened = [(im, x - ox, y - oy, p) for im, x, y, p in opened]
     w = max(x + im.width for im, x, y, _ in opened)
     h = max(y + im.height for im, x, y, _ in opened)
     canvas = Image.new("RGBA", (w, h), (0, 0, 0, 0))
@@ -292,10 +363,28 @@ def _render_pillow(layers: list[tuple[Path, tuple[int, int], float | None, float
         canvas.alpha_composite(im, (x, y))
     out_path.parent.mkdir(parents=True, exist_ok=True)
     if out_path.suffix.lower() == ".webp":
-        canvas.save(out_path, format="WEBP", quality=90, method=6)
+        # Follow the active WebP profile (Q75/effort-0 by default) instead of
+        # the old hardcoded Q90/method-6: method-6 is the SLOWEST effort, and
+        # the mismatch made Pillow renders diverge from the documented
+        # output profile (the cache key now records the encoder identity).
+        # Pillow's `method` and libvips' `effort` share the scale
+        # (0 = fastest ... 6 = slowest/best).
+        quality, effort = webp_profile()
+        canvas.save(
+            out_path,
+            format="WEBP",
+            quality=int(quality),
+            method=max(0, min(6, int(effort))),
+        )
     else:
         canvas.save(out_path)
-    return RenderResult(output_path=out_path, status="rendered", rendered_components=[str(p) for _, _, _, p in opened])
+    return RenderResult(
+        output_path=out_path,
+        status="rendered",
+        rendered_components=[str(p) for _, _, _, p in opened],
+        origin_x=ox,
+        origin_y=oy,
+    )
 
 
 def render_file_stack(
@@ -306,26 +395,48 @@ def render_file_stack(
     ordered = sorted(components, key=lambda c: getattr(c, "zorder", 0))
     layers: list[tuple[Path, tuple[int, int], float | None, float | None]] = []
     missing: list[str] = []
+    unrenderable_transforms: list[str] = []
     for comp in ordered:
         if comp.kind not in ("file", "image") or not _is_image_file(comp.source):
+            continue
+        if getattr(comp, "transform", None):
+            # A residual transform the renderer cannot apply (the hook
+            # flattens position effects into x/y/anchors; rotate/blur/custom
+            # ATL do not survive). Drawing the layer without it would
+            # fabricate pixels — fail the state instead of guessing.
+            unrenderable_transforms.append(f"{comp.transform}:{comp.source}")
             continue
         pth = resolve_component_path(comp.source, game_folder)
         if pth is not None:
             layers.append((pth, _pos_from_component(comp), comp.xanchor, comp.yanchor))
         else:
             missing.append(comp.source)
+    if unrenderable_transforms:
+        return RenderResult(
+            output_path=None,
+            status="error",
+            error=(
+                "component carries a residual transform the renderer cannot "
+                "apply: " + ", ".join(unrenderable_transforms[:8])
+            ),
+        )
+    if missing:
+        return RenderResult(
+            output_path=None,
+            status="error",
+            error="missing components: " + ", ".join(missing[:8]),
+        )
     if not layers:
-        err = "no renderable file components"
-        if missing:
-            err += "; missing: " + ", ".join(missing[:8])
-        return RenderResult(output_path=None, status="skipped", error=err)
+        return RenderResult(
+            output_path=None,
+            status="skipped",
+            error="no renderable file components",
+        )
     try:
         if HAS_PYVIPS:
             rr = _render_vips(layers, out_path)
         else:
             rr = _render_pillow(layers, out_path)
-        if missing and rr.status == "rendered":
-            rr.error = "missing components: " + ", ".join(missing[:8])
         return rr
     except Exception as exc:  # noqa: BLE001
         return RenderResult(output_path=None, status="error", error=str(exc))
@@ -397,13 +508,15 @@ def _prep_placement(
     _zoom = placement.get("zoom")
     _zoom_y = placement.get("zoom_y")
     _alpha = placement.get("alpha")
+    zoom_key = float(_zoom) if _zoom is not None else 1.0
+    zoom_y_key = float(_zoom_y) if _zoom_y is not None else zoom_key
     cache_key = (
         key,
         placement.get("crop"),
         bool(placement.get("flip_x")),
         bool(placement.get("flip_y")),
-        float(_zoom) if _zoom else 0.0,
-        float(_zoom_y) if _zoom_y else 0.0,
+        zoom_key,
+        zoom_y_key,
         float(_alpha) if _alpha is not None and float(_alpha) < 1.0 else None,
     )
     if cache is not None and cache_key in cache:
@@ -423,11 +536,17 @@ def _prep_placement(
         img = img.flip("vertical")
     zoom = placement.get("zoom")
     zoom_y = placement.get("zoom_y")
-    if zoom or zoom_y:
+    if zoom is not None or zoom_y is not None:
         # `zoom 2` scales both axes, `yzoom 2` scales height only. libvips
-        # resize takes separate horizontal/vertical scales.
-        zx = float(zoom) if zoom else 1.0
-        zy = float(zoom_y) if zoom_y else zx
+        # resize takes separate horizontal/vertical scales. zoom 0 is
+        # invisible, not a request to retain the original size.
+        zx = float(zoom) if zoom is not None else 1.0
+        zy = float(zoom_y) if zoom_y is not None else zx
+        if zx == 0.0 or zy == 0.0:
+            img = pyvips.Image.black(1, 1, bands=4).cast("uchar")
+            if cache is not None:
+                cache[cache_key] = img
+            return img
         try:
             img = img.resize(zx, vscale=zy)
         except TypeError:
@@ -498,6 +617,8 @@ def _composite_memory(
             output_path=out_path,
             status="rendered",
             rendered_components=[key for _img, _x, _y, key in prepped],
+            origin_x=ox,
+            origin_y=oy,
         )
     except Exception as exc:  # noqa: BLE001
         return RenderResult(output_path=None, status="error", error=str(exc))
@@ -569,6 +690,19 @@ def render_sprite_task(
     for idx in range(lo, hi):
         state = all_states[idx]
         out_path = Path(state[0])
+        missing = missing_by_state.get(idx, [])
+        if missing:
+            results.append(
+                {
+                    "index": idx,
+                    "output_path": None,
+                    "status": "error",
+                    "error": "missing components: " + ", ".join(missing[:8]),
+                    "rendered_components": [],
+                    "timing": {"decode_s": round(decode_s, 4), "state_s": 0.0},
+                }
+            )
+            continue
         placements = []
         for (
             li,
@@ -610,19 +744,15 @@ def render_sprite_task(
             decoded, placements, out_path, prep_cache=prep_cache, decode_fn=_get
         )
         state_s = time.monotonic() - t0
-        missing = missing_by_state.get(idx, [])
-        error = rr.error
-        if rr.status == "rendered" and missing:
-            error = "missing components: " + ", ".join(missing[:8])
-        elif rr.status == "skipped" and missing:
-            error = (error or "") + "; missing: " + ", ".join(missing[:8])
         results.append(
             {
                 "index": idx,
                 "output_path": str(rr.output_path) if rr.output_path else None,
                 "status": rr.status,
-                "error": error,
+                "error": rr.error,
                 "rendered_components": rr.rendered_components or [],
+                "origin_x": rr.origin_x,
+                "origin_y": rr.origin_y,
                 "timing": {
                     "decode_s": round(decode_s, 4),
                     "state_s": round(state_s, 4),

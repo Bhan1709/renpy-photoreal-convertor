@@ -18,10 +18,21 @@ run = "python -m agent"
 description = "Run the automated test suite"
 run = "uv run pytest"
 
+[tasks.test-integration]
+description = "Run opt-in engine-backed smoke/integration tests"
+run = "uv run pytest tests/test_composite_playthrough_smoke.py tests/test_composite_explorer_spike.py tests/test_composite_explorer_vertical_slice.py tests/test_composite_attributes.py tests/test_composite_dispatch.py tests/test_composite_runtime_grounding.py tests/test_composite_screens.py -q"
+
+[tasks.test-integration.env]
+RUN_ENGINE_SMOKE = "1"
+
+[tasks.check]
+description = "Run tests, lint, and type checks"
+run = "uv run pytest -q && uv run ruff check && uv run mypy src/"
+
 [tasks.decompile]
 description = "Decompile a Ren'Py game (interactive: clean, decompile, clean and decompile, or exit)"
 run = "python -m converter.decompile"
 
 [tasks.composite]
-description = "Generate composites/sprites and manifests from the staged Ren'Py game"
+description = "Generate, resume, review, or clean composite outputs (interactive when run without arguments)"
 run = "python -m converter.composite"

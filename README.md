@@ -14,6 +14,7 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 - **Integrated** with `mise + uv` project management
 - **Extracted files** preserved alongside `.rpa` files for easier path mapping
 - **Agent** launch profiles for local Ollama and hosted NVIDIA models
+- **Composite** Ren'Py execution-state rendering with normalized SQLite evidence ([guide](docs/COMPOSITE.md))
 
 ## 📦 Quick Start
 
@@ -111,6 +112,9 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 ```
 .
 ├── README.md                # this file
+├── docs/
+│   ├── COMPOSITE.md         # Composite generation + SQLite storage guide
+│   └── codebase/            # Architecture, SQL tables, testing, and concerns
 ├── opencode.json            # OpenCode project config (auto‑generated)
 ├── pyproject.toml           # package configuration
 ├── uv.lock                  # lock file for uv
@@ -137,6 +141,7 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 │   │   ├── config.json      # Decompile-generated game configuration
 │   │   ├── py.typed
 │   │   ├── utility/         # Immutable JSON helpers, safe-path rules, tqdm
+│   │   ├── composite/       # Runtime composite generation + normalized SQLite storage
 │   │   ├── decompile/       # Ren'Py decompile/extract subpackage
 │   │   │   ├── config.py    # write_config, load_config
 │   │   │   ├── discovery.py # Context-local game-folder discovery
@@ -159,7 +164,7 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 
 ## 🔧 Pipeline Overview
 
-The converter is currently a decompile-stage toolkit:
+The decompile stage prepares the game; the downstream composite stage renders execution-grounded images and stores normalized evidence in SQLite:
 
 1. **Find** the first `\game` folder under `src/renpy_game`.
 2. **Stage** the relevant files (`.rpa`, `.rpyc`, `.rpymc`, `.rpy`, `_ren.py`)
@@ -172,11 +177,23 @@ The converter is currently a decompile-stage toolkit:
    category folders.
 6. **Write** `src/converter/config.json` atomically with the game folder,
    source/runtime paths, active root script set, and output/report directories.
+7. **Generate composites** with `mise run composite`, preserving native Ren'Py
+   behavior for interactions, missing art, conflicts, and unsupported states.
+8. **Query normalized evidence** in `composites/reports/matrix.sqlite`; see the
+   [Composite and SQLite guide](docs/COMPOSITE.md).
 
 All stages are config-driven via `src/converter/config.json`; none require a
 `--game` argument.
 
 ## 📚 Recent Additions
+
+### Composite Subpackage (`src/converter/composite/`)
+
+Runtime-first composite generation with Ren'Py execution witnesses, ordered visual fingerprints, integrity/native-fallback policy, resumable NDJSON ingestion, and normalized SQLite storage. Schema v6 stores dispatch lists and aliases once per definition instead of repeating them in every usage.
+
+- [Composite and SQLite guide](docs/COMPOSITE.md)
+- [Full architecture and SQL table guide](docs/codebase/ARCHITECTURE.md)
+- [Generation/resume usage](src/converter/composite/README.md)
 
 ### Decompile Subpackage (`src/converter/decompile/`)
 
@@ -250,12 +267,15 @@ Run the automated suite with:
 
 ```bash
 mise run test
+mise run test-integration  # opt-in real Ren'Py engine tests
 ```
 
 CI runs the same pytest suite together with Ruff and mypy. Tests cover
-decompile/config flow, archive extraction, staging, game-folder discovery, path
-safety, CLI behavior, and operation-scoped module-state guards. Tests must not
-read or write `src/renpy_game/`.
+composite planning/rendering/storage/application, decompile/config flow, archive
+extraction, staging, discovery, path safety, CLI behavior, and module-state
+guards. Host tests primarily use temporary synthetic fixtures; opt-in
+engine-backed tests use the staged Ren'Py runtime and disposable projects. See
+[testing patterns](docs/codebase/TESTING.md).
 
 ## 🚧 Roadmap
 

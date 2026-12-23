@@ -16,19 +16,24 @@ import json
 import os
 import subprocess
 import tempfile
+import textwrap
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from .config import CompositeConfig
+from .fingerprint import runtime_fingerprint_source
 from .gui_filter import STANDARD_GUI_SCREENS
 from .runtime_export import (
     _log_tail,
     isolate_archives,
+    isolate_game_saves,
     remove_hook,
     require_python3_runtime,
     restore_archives,
+    restore_game_saves,
     runtime_gamedir,
 )
 
@@ -47,7 +52,6 @@ PLAYTHROUGH_HOOK_RPY = r'''# Temporary playthrough-capture hook.
 init 999 python hide:
 
     import builtins
-    import hashlib
     import json
     import os
     import time
@@ -61,13 +65,26 @@ init 999 python hide:
             pass
 
     _IM_MOD = "renpy.display.im"
-    _MAX_DEPTH = 14
+
+    def _ce_int_env(name, default):
+        try:
+            return max(1, int(os.environ.get(name, str(default))))
+        except Exception:
+            return default
+
+    _MAX_DEPTH = _ce_int_env("RENPY_EXPORT_MAX_DEPTH", 14)
+    _TAG_STATE_CAP = _ce_int_env("RENPY_EXPORT_TAG_STATE_CAP", 24)
+    _ACTION_CAP = _ce_int_env("RENPY_EXPORT_ACTION_CAP", 24)
     _OUT = os.environ.get(
         "RENPY_EXPORT_SHARD",
         os.path.join(config.basedir, "zzz_playthrough.ndjson"),
     )
     _MAX_INTERACTIONS = int(os.environ.get("RENPY_EXPORT_MAX_INTERACTIONS", "20000"))
     _TIMEOUT_S = float(os.environ.get("RENPY_EXPORT_TIMEOUT_S", "1500"))
+    _TARGET_LABEL = os.environ.get("RENPY_EXPORT_TARGET_LABEL", "start")
+    _CHOICE_CAPTION = os.environ.get("RENPY_EXPORT_CHOICE_CAPTION", "")
+    _CAPTURE_STORE = os.environ.get("RENPY_EXPORT_CAPTURE_STORE", "0") == "1"
+    _STORE_OVERRIDES = json.loads(os.environ.get("RENPY_EXPORT_STORE_OVERRIDES", "{}"))
 
     _CE_LIST = builtins.list
     _CE_TUPLE = builtins.tuple
@@ -75,6 +92,8 @@ init 999 python hide:
     # Canonical Ren'Py GUI screen names (injected by the host from
     # converter.composite.gui_filter so 7.x and 8.x share one list).
     _CE_STANDARD_GUI_SCREENS = set(@@GUI_SCREEN_NAMES@@)
+
+    # @@PIXEL_FINGERPRINT@@
 
     _st = {
         "n": 0,
@@ -87,6 +106,9 @@ init 999 python hide:
         # showing tag raised KeyError — 0 states captured, ~110 s of
         # playthrough spent capturing nothing, three runs in a row.
         "tag_counts": {},
+        "capped_tags": {},
+        "action_truncated": False,
+        "depth_truncated": False,
         "tries": {},
         "stall_ticks": 0,
         "last_new_fp_at": 0,
@@ -94,6 +116,8 @@ init 999 python hide:
         "errors": 0,
         "states": 0,
         "cooldown": 0,
+        "target_store_applied": False,
+        "screen_instances": {},
         "speaker": {"who": None, "file": None, "line": 0, "what": ""},
     }
 
@@ -107,6 +131,36 @@ init 999 python hide:
                     renpy.store.__dict__[_vn] = renpy.python.py_eval_bytecode(_bc)
             except Exception:
                 pass
+
+    # A targeted witness may declare the preconditions needed to enter its
+    # branch. These are execution inputs for this label only, not defaults or
+    # values inferred for other states; shard metadata preserves them. They are
+    # re-applied at the target label itself because entering a label can reset
+    # the store to game defaults.
+    def _ce_apply_store_overrides():
+        for _name, _value in _STORE_OVERRIDES.items():
+            renpy.store.__dict__[str(_name)] = _value
+
+    _ce_apply_store_overrides()
+
+    if _STORE_OVERRIDES:
+        def _ce_label_name(node):
+            name = getattr(node, "name", None)
+            if isinstance(name, (builtins.list, builtins.tuple)):
+                return "/".join(str(part) for part in name)
+            return str(name)
+
+        _orig_label_execute = renpy.ast.Label.execute
+
+        def _ce_label_execute(self):
+            if not _st["target_store_applied"] and (
+                _ce_label_name(self) == _TARGET_LABEL
+            ):
+                _ce_apply_store_overrides()
+                _st["target_store_applied"] = True
+            return _orig_label_execute(self)
+
+        renpy.ast.Label.execute = _ce_label_execute
 
     try:
         renpy.store._preferences.skip_unseen = True
@@ -162,8 +216,60 @@ init 999 python hide:
             }
         except Exception:
             pass
+        # Fast skipping can advance past short-lived Show statements between
+        # periodic callbacks. A Say commit is the synchronization point where
+        # the current displayable tree and effective store belong together.
+        try:
+            _ce_snapshot_tags()
+        except Exception:
+            _st["errors"] += 1
+            if _st["errors"] <= 5:
+                _ce_emit({"type": "error", "error": traceback.format_exc()[-600:]})
         return _orig_say(self)
     renpy.ast.Say.execute = _ce_say_execute
+
+    _orig_renpy_show = renpy.show
+
+    def _ce_show(*args, **kwargs):
+        result = _orig_renpy_show(*args, **kwargs)
+        try:
+            _ce_snapshot_tags()
+        except Exception:
+            _st["errors"] += 1
+            if _st["errors"] <= 5:
+                _ce_emit({"type": "error", "error": traceback.format_exc()[-600:]})
+        return result
+
+    renpy.show = _ce_show
+
+    _orig_show_screen = renpy.show_screen
+
+    def _ce_show_screen(*args, **kwargs):
+        result = _orig_show_screen(*args, **kwargs)
+        try:
+            _ce_snapshot_tags()
+        except Exception:
+            _st["errors"] += 1
+            if _st["errors"] <= 5:
+                _ce_emit({"type": "error", "error": traceback.format_exc()[-600:]})
+        return result
+
+    renpy.show_screen = _ce_show_screen
+
+    for _visual_class in ("Show", "Scene", "TranslateSay"):
+        _orig_visual_execute = getattr(renpy.ast, _visual_class).execute
+
+        def _ce_ast_visual(self, _orig=_orig_visual_execute):
+            result = _orig(self)
+            try:
+                _ce_snapshot_tags()
+            except Exception:
+                _st["errors"] += 1
+                if _st["errors"] <= 5:
+                    _ce_emit({"type": "error", "error": traceback.format_exc()[-600:]})
+            return result
+
+        setattr(getattr(renpy.ast, _visual_class), "execute", _ce_ast_visual)
 
     def _ce_emit(rec):
         f = _st["f"]
@@ -184,6 +290,19 @@ init 999 python hide:
             "states": _st["states"],
             "errors": _st["errors"],
             "elapsed_s": time.time() - _st["t0"],
+            "capture_truncated": bool(
+                _st["capped_tags"]
+                or _st["action_truncated"]
+                or _st["depth_truncated"]
+            ),
+            "capped_tags": sorted(_st["capped_tags"]),
+            "action_candidates_truncated": _st["action_truncated"],
+            "displayable_depth_truncated": _st["depth_truncated"],
+            "capture_limits": {
+                "tag_state_cap": _TAG_STATE_CAP,
+                "action_cap": _ACTION_CAP,
+                "max_depth": _MAX_DEPTH,
+            },
         })
         try:
             if _st["f"] is not None:
@@ -207,7 +326,7 @@ init 999 python hide:
     def _ce_transform_props(d):
         props = {}
         st = getattr(d, "state", None)
-        sources = [st, getattr(d, "style", None)]
+        sources = [st, d, getattr(d, "style", None)]
 
         def _g(name):
             for src in sources:
@@ -227,8 +346,25 @@ init 999 python hide:
             except Exception:
                 return None
 
-        x = int((_num(_g("xpos")) or 0) + (_num(_g("xoffset")) or 0))
-        y = int((_num(_g("ypos")) or 0) + (_num(_g("yoffset")) or 0))
+        def _compute_raw(value, room):
+            number = _num(value)
+            if number is None:
+                return 0.0
+            absolute = getattr(renpy.display.core, "absolute", None)
+            if absolute is not None and isinstance(value, absolute):
+                return number
+            if isinstance(value, float) and -1.0 <= value <= 1.0:
+                return number * room
+            return number
+
+        x = int(round(
+            _compute_raw(_g("xpos"), 1920)
+            + _compute_raw(_g("xoffset"), 1920)
+        ))
+        y = int(round(
+            _compute_raw(_g("ypos"), 1080)
+            + _compute_raw(_g("yoffset"), 1080)
+        ))
         if x or y:
             props["x"], props["y"] = x, y
         xzoom, yzoom = _num(_g("xzoom")), _num(_g("yzoom"))
@@ -241,17 +377,64 @@ init 999 python hide:
             props["zoom"] = abs(xzoom)
         elif zoom is not None and abs(zoom - 1.0) > 1e-6:
             props["zoom"] = zoom
+        zoom_y = _num(_g("yzoom"))
+        if zoom_y is not None and abs(zoom_y - 1.0) > 1e-6:
+            props["zoom_y"] = abs(zoom_y)
+        xanchor = _num(_g("xanchor"))
+        yanchor = _num(_g("yanchor"))
+        if xanchor is not None:
+            props["xanchor"] = xanchor
+        if yanchor is not None:
+            props["yanchor"] = yanchor
         alpha = _num(_g("alpha"))
         if alpha is not None and alpha < 1.0:
             props["alpha"] = alpha
         return props
 
-    def _ce_walk_live(d, depth, comps):
+    def _ce_walk_render(render, depth, comps):
+        """Flatten actual Render children and their blit offsets."""
+        if render is None:
+            return
+        if depth > _MAX_DEPTH:
+            _st["depth_truncated"] = True
+            return
+        try:
+            children = getattr(render, "children", None) or []
+        except Exception:
+            return
+        for child, x, y in children:
+            sub = []
+            source = getattr(child, "render_of", None)
+            if source is not None:
+                _ce_walk_live(source, depth + 1, sub)
+            else:
+                _ce_walk_render(child, depth + 1, sub)
+            for c in sub:
+                c2 = dict(c)
+                c2["x"] = int(c2.get("x", 0)) + int(x or 0)
+                c2["y"] = int(c2.get("y", 0)) + int(y or 0)
+                comps.append(c2)
+
+    def _ce_walk_live_impl(d, depth, comps):
         """Flatten the engine-built displayable tree into component dicts."""
-        if d is None or depth > _MAX_DEPTH:
+        if d is None:
+            return
+        if depth > _MAX_DEPTH:
+            _st["depth_truncated"] = True
             return
         cls = d.__class__.__name__
         mod = getattr(d.__class__, "__module__", "") or ""
+
+        if cls in ("Transform", "Position"):
+            try:
+                rendered = renpy.display.render.render(d, 1920, 1080, 0.0, 0.0)
+                sub = []
+                _ce_walk_render(rendered, 0, sub)
+                if sub:
+                    comps.extend(sub)
+                    return
+            except Exception:
+                pass
 
         if cls == "ImageReference":
             try:
@@ -334,9 +517,41 @@ init 999 python hide:
                     c2["x"] = int(c2.get("x", 0)) + dx
                     c2["y"] = int(c2.get("y", 0)) + dy
                     comps.append(c2)
+            # Transform is itself a Container. Apply its placement after
+            # flattening children, not only in the single-child branch.
+            for c in comps:
+                c["x"] = int(c.get("x", 0)) + int(props.get("x", 0))
+                c["y"] = int(c.get("y", 0)) + int(props.get("y", 0))
+                if props.get("flip_x"):
+                    c["flip_x"] = True
+                if props.get("flip_y"):
+                    c["flip_y"] = True
+                if "alpha" in props:
+                    c["alpha"] = props["alpha"]
+                if "zoom" in props:
+                    c["zoom"] = props["zoom"]
+                if "zoom_y" in props:
+                    c["zoom_y"] = props["zoom_y"]
+                for _anchor in ("xanchor", "yanchor"):
+                    if _anchor in props and c.get(_anchor) is None:
+                        c[_anchor] = props[_anchor]
             return
 
+        if cls == "ImageButton":
+            try:
+                image_child = d.get_child()
+                if image_child is not None:
+                    _ce_walk_live(image_child, depth + 1, comps)
+            except Exception:
+                pass
+
         child = getattr(d, "child", None)
+        if cls == "Drag":
+            # Ren'Py's screen `drag: child "tag"` stores the displayable in
+            # style.child; Drag.render prefers it over the instance child.
+            style_child = getattr(getattr(d, "style", None), "child", None)
+            if style_child is not None:
+                child = style_child
         if child is not None:
             sub = []
             _ce_walk_live(child, depth + 1, sub)
@@ -352,12 +567,132 @@ init 999 python hide:
                     c2["alpha"] = props["alpha"]
                 if "zoom" in props:
                     c2["zoom"] = props["zoom"]
+                if "zoom_y" in props:
+                    c2["zoom_y"] = props["zoom_y"]
+                for _anchor in ("xanchor", "yanchor"):
+                    if _anchor in props:
+                        c2[_anchor] = props[_anchor]
                 comps.append(c2)
             return
+
+    def _ce_walk_live(d, depth, comps):
+        """Walk live art and mark retained interaction/reference subtrees.
+
+        Parent backgrounds and interactive controls are rendered through
+        different apply paths. Record that ownership at the displayable
+        boundary instead of trying to recover it later from shared filenames.
+        The independent nested-child witness still walks the unfiltered tree.
+        """
+        start = len(comps)
+        _ce_walk_live_impl(d, depth, comps)
+        if d is None:
+            return
+        cls = d.__class__.__name__
+        captured = comps[start:]
+        if cls == "ImageReference":
+            name = getattr(d, "name", None)
+            if name:
+                if isinstance(name, (_CE_LIST, _CE_TUPLE)):
+                    key = tuple(str(p) for p in name)
+                else:
+                    key = tuple(str(name).split())
+                image_name = " ".join(key)
+                for component in captured:
+                    component.setdefault("nested_image", image_name)
+        if cls in ("ImageButton", "Drag"):
+            for component in captured:
+                component["interactive"] = True
+                component.setdefault("control_kind", cls)
+
+    def _ce_collect_nested_layered(d, depth, found):
+        """Collect nested layered images in their own local coordinate space.
+
+        A screen's flattened components prove what the parent drew, but they
+        cannot ground a standalone child composite: the child's own conditions
+        and transforms would be mixed with the parent's placement.  Walk the
+        engine-built references separately and flatten each LayeredImage
+        without any ancestor Transform or Drag offset.
+        """
+        if d is None:
+            return
+        if depth > _MAX_DEPTH:
+            _st["depth_truncated"] = True
+            return
+        cls = d.__class__.__name__
+
+        if cls == "ImageReference":
+            name = getattr(d, "name", None)
+            if not name:
+                return
+            if isinstance(name, (_CE_LIST, _CE_TUPLE)):
+                key = tuple(str(part) for part in name)
+            else:
+                key = tuple(str(name).split())
+            if not key:
+                return
+            target = None
+            definition = None
+            try:
+                definition = renpy.display.image.images.get(key)
+            except Exception:
+                definition = None
+            try:
+                d.find_target()
+                target = getattr(d, "target", None)
+            except Exception:
+                target = None
+            if target is None:
+                target = definition
+            if target is not None:
+                # ImageReference._duplicate can resolve a LayeredImage to its
+                # laid-out MultiBox/Position wrapper.  The registry retains
+                # the definition's kind; the wrapper retains the live pixels.
+                if (
+                    target.__class__.__name__ == "LayeredImage"
+                    or definition is not None
+                    and definition.__class__.__name__ == "LayeredImage"
+                ):
+                    sub = []
+                    _ce_walk_live(target, 0, sub)
+                    if sub:
+                        found.append((" ".join(key), sub))
+                _ce_collect_nested_layered(target, depth + 1, found)
+            return
+
+        children = getattr(d, "children", None)
+        if isinstance(children, _CE_LIST):
+            for child in children:
+                _ce_collect_nested_layered(child, depth + 1, found)
+        if cls == "ImageButton":
+            try:
+                _ce_collect_nested_layered(d.get_child(), depth + 1, found)
+            except Exception:
+                pass
+        child = getattr(d, "child", None)
+        if cls == "Drag":
+            style_child = getattr(getattr(d, "style", None), "child", None)
+            if style_child is not None:
+                child = style_child
+        _ce_collect_nested_layered(child, depth + 1, found)
+
+    def _ce_effective_store():
+        """Full public store values at the actual visual commit boundary."""
+        if not _CAPTURE_STORE:
+            return None
+        values = {}
+        for name, value in renpy.store.__dict__.items():
+            if str(name).startswith("_") or callable(value):
+                continue
+            try:
+                values[str(name)] = str(value)
+            except Exception:
+                values[str(name)] = repr(value)
+        return values
 
     def _ce_snapshot_tags():
         tags = renpy.get_showing_tags("master", sort=True)
         if not tags:
+            _ce_snapshot_screens()
             return
         sc = renpy.game.context().scene_lists
         zmap = {}
@@ -372,7 +707,8 @@ init 999 python hide:
             # ambient ATL animations re-render every frame and the cap
             # check used to run only after _ce_walk_live had flattened the
             # whole displayable tree.
-            if _st["tag_counts"].get(tag, 0) > 24:
+            if _st["tag_counts"].get(tag, 0) >= _TAG_STATE_CAP:
+                _st["capped_tags"][tag] = True
                 continue
             d = sc.get_displayable_by_tag("master", tag)
             if d is None:
@@ -382,19 +718,7 @@ init 999 python hide:
                 _ce_walk_live(d, 0, comps)
             except Exception:
                 continue
-            key = tuple(
-                (
-                    c.get("source"),
-                    c.get("x"),
-                    c.get("y"),
-                    c.get("flip_x"),
-                    c.get("alpha"),
-                    c.get("zoom"),
-                    c.get("crop"),
-                )
-                for c in comps
-            )
-            fp = hashlib.sha1(repr(key).encode("utf-8")).hexdigest()[:12]
+            fp = pixel_fp(comps)
             if _st["last_fp"].get(tag) == fp:
                 continue
             _st["last_fp"][tag] = fp
@@ -427,7 +751,139 @@ init 999 python hide:
                 "what_excerpt": spk.get("what"),
                 "side_image": _ce_side_image(),
                 "components": comps,
+                "symbolic_overrides": _ce_effective_store(),
             })
+        _ce_snapshot_screens()
+
+    def _ce_snapshot_nested_layered(root, parent):
+        """Emit independent execution witnesses for layered screen children."""
+        found = []
+        _ce_collect_nested_layered(root, 0, found)
+        seen = set()
+        for tag, comps in found:
+            if not tag or tag == parent:
+                continue
+            fp = pixel_fp(comps)
+            identity = (tag, fp)
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if _st["tag_counts"].get(tag, 0) >= _TAG_STATE_CAP:
+                _st["capped_tags"][tag] = True
+                continue
+            if _st["last_fp"].get(tag) == fp:
+                continue
+            _st["last_fp"][tag] = fp
+            _st["tag_counts"][tag] = _st["tag_counts"].get(tag, 0) + 1
+            if _st["tag_counts"][tag] <= 8:
+                _st["last_new_fp_at"] = _st["n"]
+                _st["stall_ticks"] = 0
+                _st["tries"] = {}
+            spk = _st["speaker"]
+            _ce_emit({
+                "type": "state",
+                "tag": tag,
+                "fingerprint": fp,
+                "attrs": [],
+                "speaker": spk.get("who"),
+                "file": spk.get("file"),
+                "line": spk.get("line"),
+                "what_excerpt": spk.get("what"),
+                "side_image": _ce_side_image(),
+                "nested_of": parent,
+                "components": comps,
+                "symbolic_overrides": _ce_effective_store(),
+            })
+
+    def _ce_snapshot_screens():
+        """Capture resolved story screens, not just master-layer tags.
+
+        Screens such as dndInteractionUI and miningMinigame have no master tag,
+        so a playthrough otherwise walks past the only evidence that can
+        ground their screen composites. Standard Ren'Py GUI remains excluded.
+        """
+        try:
+            shown = renpy.get_showing_tags("screens", sort=True) or ()
+        except Exception:
+            shown = ()
+        candidates = list(_st["screen_instances"].items())
+        for name in shown:
+            try:
+                screen = renpy.get_screen(name)
+                if screen is not None:
+                    candidates.append((str(name), screen))
+            except Exception:
+                pass
+        try:
+            current = renpy.current_screen()
+        except Exception:
+            current = None
+        if current is not None:
+            name = getattr(current, "screen_name", "")
+            if isinstance(name, (_CE_LIST, _CE_TUPLE)):
+                name = name[0] if name else ""
+            name = str(name or "")
+            if name and not any(existing == name for existing, _ in candidates):
+                candidates.append((name, current))
+        for name, screen in candidates:
+            if _ce_is_gui_screen(name):
+                continue
+            if _st["tag_counts"].get(name, 0) >= _TAG_STATE_CAP:
+                _st["capped_tags"][name] = True
+                continue
+            try:
+                if getattr(screen, "child", None) is None:
+                    screen.update()
+                root = getattr(screen, "child", None) or screen
+                comps = []
+                _ce_walk_live(root, 0, comps)
+            except Exception:
+                continue
+            _ce_snapshot_nested_layered(root, name)
+            if not comps:
+                continue
+            fp = pixel_fp(comps)
+            if _st["last_fp"].get(name) == fp:
+                continue
+            _st["last_fp"][name] = fp
+            _st["tag_counts"][name] = _st["tag_counts"].get(name, 0) + 1
+            if _st["tag_counts"][name] <= 8:
+                _st["last_new_fp_at"] = _st["n"]
+                _st["stall_ticks"] = 0
+                _st["tries"] = {}
+            spk = _st["speaker"]
+            _ce_emit({
+                "type": "state",
+                "tag": str(name),
+                "fingerprint": fp,
+                "attrs": [],
+                "speaker": spk.get("who"),
+                "file": spk.get("file"),
+                "line": spk.get("line"),
+                "what_excerpt": spk.get("what"),
+                "side_image": _ce_side_image(),
+                "components": comps,
+                "symbolic_overrides": _ce_effective_store(),
+            })
+
+    # Transient call-screen instances may be absent from both showing-tag
+    # enumeration and current_screen(). Their update boundary is authoritative.
+    _orig_screen_update = renpy.display.screen.ScreenDisplayable.update
+
+    def _ce_screen_update(self, *args, **kwargs):
+        result = _orig_screen_update(self, *args, **kwargs)
+        try:
+            name = getattr(self, "screen_name", "")
+            if isinstance(name, (_CE_LIST, _CE_TUPLE)):
+                name = name[0] if name else ""
+            if name and not _ce_is_gui_screen(str(name)):
+                _st["screen_instances"][str(name)] = self
+                _ce_snapshot_screens()
+        except Exception:
+            pass
+        return result
+
+    renpy.display.screen.ScreenDisplayable.update = _ce_screen_update
 
     # HUD filter for the clickable-screen bypass.
     _ce_hud_actions = []
@@ -512,8 +968,16 @@ init 999 python hide:
             pass
         return 3
 
-    def _ce_collect_actions(d, acc, depth=0):
-        if d is None or depth > 14 or len(acc) >= 24:
+    def _ce_collect_actions(d, acc, depth=0, truncated=None):
+        if d is None:
+            return
+        if depth > _MAX_DEPTH:
+            _st["depth_truncated"] = True
+            return
+        if len(acc) >= _ACTION_CAP:
+            _st["action_truncated"] = True
+            if truncated is not None:
+                truncated[0] = True
             return
         act = getattr(d, "action", None)
         if act is not None:
@@ -526,10 +990,10 @@ init 999 python hide:
         elif callable(getattr(d, "clicked", None)):
             acc.append(d)
         for ch in (getattr(d, "children", None) or []):
-            _ce_collect_actions(ch, acc, depth + 1)
+            _ce_collect_actions(ch, acc, depth + 1, truncated)
         c1 = getattr(d, "child", None)
         if c1 is not None:
-            _ce_collect_actions(c1, acc, depth + 1)
+            _ce_collect_actions(c1, acc, depth + 1, truncated)
 
     def _ce_action_key(act, depth=0):
         """Semantic identity of an action, WITHOUT the object address.
@@ -583,6 +1047,12 @@ init 999 python hide:
                 items = (getattr(scr, "scope", None) or {}).get("items") or []
                 if items:
                     it = items[0]
+                    if _CHOICE_CAPTION:
+                        for candidate in items:
+                            caption = str(getattr(candidate, "caption", "") or "")
+                            if _CHOICE_CAPTION.lower() in caption.lower():
+                                it = candidate
+                                break
                     act = getattr(it, "action", None)
                     if act is None and isinstance(it, _CE_DICT):
                         act = it.get("action")
@@ -644,7 +1114,8 @@ init 999 python hide:
                 if not sname or _ce_is_gui_screen(sname):
                     continue
                 widgets = []
-                _ce_collect_actions(cs, widgets)
+                action_truncated = [False]
+                _ce_collect_actions(cs, widgets, truncated=action_truncated)
                 if not widgets:
                     continue
                 # Sort: control-transfer actions (Jump/Call/Return) first.
@@ -687,10 +1158,9 @@ init 999 python hide:
                         _ce_action_key(getattr(w, "action", None))[:70]
                         for w in widgets[:8]
                     ],
-                    # _ce_collect_actions clamps at 24: a long menu (character
-                    # creator, gallery) silently loses branches beyond it.
-                    # Recorded so the coverage report can say so.
-                    "candidates_truncated": len(widgets) >= 24,
+                    # True only when collection actually rejected another
+                    # widget, not merely when exactly _ACTION_CAP were found.
+                    "candidates_truncated": action_truncated[0],
                 })
                 clicked = True
                 if act is None:
@@ -763,12 +1233,22 @@ init 999 python hide:
                         "started": True,
                         "max_interactions": _MAX_INTERACTIONS,
                         "timeout_s": _TIMEOUT_S,
+                        "target_label": _TARGET_LABEL,
+                        "choice_caption": _CHOICE_CAPTION,
+                        "store_overrides": _STORE_OVERRIDES,
                     })
                     renpy.config.skipping = "fast"
-                    renpy.jump_out_of_context("start")
+                    renpy.jump_out_of_context(_TARGET_LABEL)
                 return
 
             renpy.config.skipping = "fast"
+
+            if _STORE_OVERRIDES and not _st["target_store_applied"]:
+                # Generated call-return labels may not execute a Label AST
+                # node. Apply the declared target precondition once after the
+                # jump lands, before its first interaction.
+                _ce_apply_store_overrides()
+                _st["target_store_applied"] = True
 
             # Capture-stall guard: a playthrough that stops producing NEW
             # visual states is wandering (HUD time-skips, map loops) — stop
@@ -820,6 +1300,10 @@ class PlaythroughResult:
     timed_out: bool
     returncode: int | None
     worker_log_tail: str
+    # The already-parsed witness records from run_playthrough's own shard
+    # read, so callers can reuse them instead of re-reading the file. None
+    # for failed runs that never produced a shard.
+    parsed_states: list[dict[str, Any]] | None = None
 
 
 def _failed(reason: str) -> PlaythroughResult:
@@ -865,12 +1349,24 @@ def read_playthrough_shard(
     return states, meta, errors
 
 
+def generated_playthrough_hook_text() -> str:
+    """Return the exact standalone playthrough hook Ren'Py will compile."""
+    fingerprint = textwrap.indent(runtime_fingerprint_source(), "    ").rstrip()
+    return PLAYTHROUGH_HOOK_RPY.replace(
+        "@@GUI_SCREEN_NAMES@@", repr(tuple(STANDARD_GUI_SCREENS))
+    ).replace("    # @@PIXEL_FINGERPRINT@@", fingerprint)
+
+
 def run_playthrough(
     config: CompositeConfig,
     out_dir: Path,
     *,
     max_interactions: int = DEFAULT_MAX_INTERACTIONS,
     timeout: float = DEFAULT_PLAYTHROUGH_TIMEOUT_S,
+    target_label: str | None = None,
+    capture_store: bool = False,
+    store_overrides: Mapping[str, Any] | None = None,
+    choice_caption: str | None = None,
 ) -> PlaythroughResult:
     """Run the Mode 2 playthrough capture in a headless Ren'Py worker."""
     # The playthrough hook is Python 3 too — same floor as the export hook.
@@ -911,6 +1407,12 @@ def run_playthrough(
             "RENPY_EXPORT_SHARD": str(shard),
             "RENPY_EXPORT_MAX_INTERACTIONS": str(int(max_interactions)),
             "RENPY_EXPORT_TIMEOUT_S": str(float(timeout)),
+            "RENPY_EXPORT_TARGET_LABEL": target_label or "start",
+            "RENPY_EXPORT_CHOICE_CAPTION": choice_caption or "",
+            "RENPY_EXPORT_CAPTURE_STORE": "1" if capture_store else "0",
+            "RENPY_EXPORT_STORE_OVERRIDES": json.dumps(
+                dict(store_overrides or {}), sort_keys=True
+            ),
             "PYTHONIOENCODING": "utf-8",
         }
     )
@@ -919,24 +1421,38 @@ def run_playthrough(
     timed_out = False
     returncode: int | None = None
     isolated: list[tuple[Path, Path]] = []
+    isolated_saves: tuple[Path, Path] | None = None
     hook: Path | None = None
     with tempfile.TemporaryDirectory(prefix="converter_composite_play_") as td:
         holding = Path(td) / "archives"
         holding.mkdir()
         try:
-            isolated = isolate_archives(runtime_gamedir(config), holding)
+            game_dir = runtime_gamedir(config)
+            isolated = isolate_archives(game_dir, holding)
+            isolated_saves = isolate_game_saves(game_dir, holding)
             hook = runtime_gamedir(config) / PLAYTHROUGH_HOOK_FILENAME
             # Remove any stale compiled hook so Ren'Py recompiles the fresh
             # .rpy (a leftover .rpyc with a newer mtime would shadow it).
             remove_hook(hook)
-            hook_text = PLAYTHROUGH_HOOK_RPY.replace(
-                "@@GUI_SCREEN_NAMES@@", repr(tuple(STANDARD_GUI_SCREENS))
-            )
+            hook_text = generated_playthrough_hook_text()
             hook.write_text(hook_text, encoding="utf-8", newline="\n")
             (out_dir / "last_playthrough_hook.rpy").write_text(
                 hook.read_text(encoding="utf-8"), encoding="utf-8"
             )
-            cmd = [str(exe), str(launcher), ".", "run"]
+            cmd = [
+                str(exe),
+                str(launcher),
+                ".",
+                "run",
+                # Command-line --savedir: applied in renpy/main.py BEFORE
+                # renpy.persistent.init(), so persistent data is fully
+                # isolated from the staged game and any real user saves.
+                # (The hook's init-999 savedir override is too late for the
+                # initial persistent read — the spike runner learned this the
+                # hard way and needed repair_persistent to undo pollution.)
+                "--savedir",
+                str(saves),
+            ]
             with open(log_path, "wb") as log_fh:
                 proc = subprocess.Popen(
                     cmd,
@@ -952,10 +1468,19 @@ def run_playthrough(
                     timed_out = True
                     proc.kill()
                     returncode = proc.wait()
+                finally:
+                    # A non-timeout failure (e.g. KeyboardInterrupt) must not
+                    # orphan the engine: it would keep a window open, hold
+                    # the shard file, and lock game/saves against the
+                    # restore below.
+                    if proc.poll() is None:
+                        proc.kill()
+                        proc.wait()
         finally:
             if hook is not None:
                 remove_hook(hook)
             restore_archives(isolated)
+            restore_game_saves(isolated_saves)
 
     duration = time.monotonic() - started
     states, meta, errors = read_playthrough_shard(shard)
@@ -972,4 +1497,35 @@ def run_playthrough(
         timed_out=timed_out,
         returncode=returncode,
         worker_log_tail=_log_tail(log_path),
+        parsed_states=states,
     )
+
+
+def run_playthrough_targets(
+    config: CompositeConfig,
+    out_dir: Path,
+    labels: tuple[str, ...],
+    *,
+    max_interactions: int = DEFAULT_MAX_INTERACTIONS,
+    timeout: float = DEFAULT_PLAYTHROUGH_TIMEOUT_S,
+    target_stores: Mapping[str, Mapping[str, Any]] | None = None,
+    choice_captions: Mapping[str, str] | None = None,
+) -> list[PlaythroughResult]:
+    """Capture independent, full-store witnesses for a sequence of labels."""
+    stores = target_stores or {}
+    results: list[PlaythroughResult] = []
+    for index, label in enumerate(labels, start=1):
+        safe = "".join(ch if ch.isalnum() or ch in "._-" else "_" for ch in label)
+        results.append(
+            run_playthrough(
+                config,
+                out_dir / f"target_{index:02d}_{safe}",
+                max_interactions=max_interactions,
+                timeout=timeout,
+                target_label=label,
+                capture_store=True,
+                store_overrides=dict(stores.get(label) or {}),
+                choice_caption=(choice_captions or {}).get(label),
+            )
+        )
+    return results
