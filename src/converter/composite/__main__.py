@@ -261,6 +261,10 @@ def main(
             raise typer.Exit(code=1)
         if summary.get("playthrough_strict_failed"):
             raise typer.Exit(code=1)
+    except typer.Exit:
+        # Deliberate exits (e.g. known missing-art errors) carry no message;
+        # re-raise as-is instead of printing an empty [ERROR] line.
+        raise
     except Exception as exc:
         error(str(exc))
         raise typer.Exit(code=1) from exc

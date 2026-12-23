@@ -444,3 +444,20 @@ def test_interactive_exit(
 
     assert _interactive(None) == 0
     assert gen.calls == []
+
+
+def test_error_exit_prints_no_empty_error_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """composites_errored exits 1 without a bare '[ERROR]' line: the
+    deliberate typer.Exit must not be swallowed and re-printed empty by
+    the broad except."""
+    gen = _generator(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        gen,
+        "run",
+        lambda **_kwargs: {"engine": "runtime", "composites_errored": 3},
+    )
+    result = runner.invoke(app, ["--no-clean"])
+    assert result.exit_code == 1
+    assert "[ERROR]" not in result.output
