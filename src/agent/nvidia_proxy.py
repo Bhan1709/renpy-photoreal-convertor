@@ -28,7 +28,11 @@ NVIDIA_BASE_URL = os.environ.get(
 ).rstrip("/")
 MIN_INTERVAL_SECONDS = 1.65  # ~36.3 RPM to stay safely below the 40 RPM limit.
 MAX_RETRIES = 5
-REQUEST_TIMEOUT_SECONDS = 600.0
+REQUEST_TIMEOUT_SECONDS = float(os.environ.get("NVIDIA_PROXY_TIMEOUT_SECONDS", "600"))
+CONNECT_TIMEOUT_SECONDS = float(
+    os.environ.get("NVIDIA_PROXY_CONNECT_TIMEOUT_SECONDS", "30")
+)
+RETRYABLE_STATUS_CODES = frozenset({429, 500, 502, 503, 504})
 _EXCLUDED_RESPONSE_HEADERS = frozenset(
     {
         "connection",
@@ -65,13 +69,18 @@ class RateLimiter:
 
 def _retry_after_seconds(value: str | None, attempt: int) -> float:
     """Parse a Retry-After header, falling back to linear backoff."""
-    fallback = float(5 * attempt)
+    fallback = min(float(5 * attempt), 60.0)
     if value is None:
         return fallback
     try:
         return max(float(value), 0.0)
     except ValueError:
         return fallback
+
+
+def _retry_delay(attempt: int) -> float:
+    """Return a bounded backoff delay for transport/upstream failures."""
+    return min(float(2 * attempt), 30.0)
 
 
 def _stream_response(upstream: httpx.Response) -> StreamingResponse:
@@ -101,7 +110,11 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        app.state.client = httpx.AsyncClient(timeout=REQUEST_TIMEOUT_SECONDS)
+        timeout = httpx.Timeout(
+            REQUEST_TIMEOUT_SECONDS,
+            connect=CONNECT_TIMEOUT_SECONDS,
+        )
+        app.state.client = httpx.AsyncClient(timeout=timeout)
         app.state.rate_limiter = RateLimiter(min_interval)
         try:
             yield
@@ -141,6 +154,8 @@ def create_app(
 
         client: httpx.AsyncClient = request.app.state.client
         rate_limiter: RateLimiter = request.app.state.rate_limiter
+        last_error: str | None = None
+        last_status: int | None = None
 
         for attempt in range(1, MAX_RETRIES + 1):
             await rate_limiter.acquire()
@@ -151,11 +166,41 @@ def create_app(
                 content=body,
                 headers=headers,
             )
-            upstream = await client.send(upstream_request, stream=True)
+            try:
+                upstream = await client.send(upstream_request, stream=True)
+            except httpx.TimeoutException as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                if attempt == MAX_RETRIES:
+                    break
+                delay = _retry_delay(attempt)
+                logger.warning(
+                    "NVIDIA request timed out; retrying in %.1f seconds (attempt %d/%d): %s",
+                    delay,
+                    attempt,
+                    MAX_RETRIES,
+                    last_error,
+                )
+                await asyncio.sleep(delay)
+                continue
+            except httpx.RequestError as exc:
+                last_error = f"{type(exc).__name__}: {exc}"
+                if attempt == MAX_RETRIES:
+                    break
+                delay = _retry_delay(attempt)
+                logger.warning(
+                    "NVIDIA request failed; retrying in %.1f seconds (attempt %d/%d): %s",
+                    delay,
+                    attempt,
+                    MAX_RETRIES,
+                    last_error,
+                )
+                await asyncio.sleep(delay)
+                continue
 
-            if upstream.status_code != 429:
+            if upstream.status_code not in RETRYABLE_STATUS_CODES:
                 return _stream_response(upstream)
 
+            last_status = upstream.status_code
             retry_after = _retry_after_seconds(
                 upstream.headers.get("retry-after"), attempt
             )
@@ -165,14 +210,32 @@ def create_app(
                 break
 
             logger.warning(
-                "Rate limited by NVIDIA; retrying in %.1f seconds (attempt %d/%d).",
+                "NVIDIA returned %d; retrying in %.1f seconds (attempt %d/%d).",
+                last_status,
                 retry_after,
                 attempt,
                 MAX_RETRIES,
             )
             await asyncio.sleep(retry_after)
 
-        return JSONResponse({"error": "Max retries exceeded"}, status_code=429)
+        if last_status is not None:
+            return JSONResponse(
+                {
+                    "error": "Upstream request failed after retries",
+                    "upstream_status": last_status,
+                    "attempts": MAX_RETRIES,
+                },
+                status_code=last_status,
+            )
+
+        return JSONResponse(
+            {
+                "error": "Upstream request failed after retries",
+                "detail": last_error or "unknown error",
+                "attempts": MAX_RETRIES,
+            },
+            status_code=504,
+        )
 
     return app
 
