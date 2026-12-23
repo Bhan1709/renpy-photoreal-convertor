@@ -1,6 +1,6 @@
 {
   "$schema": "https://opencode.ai/config.json",
-  "model": "nvidia/nvidia/nemotron-3.5-super-vl-120b-a12b",
+  "model": "nvidia/moonshotai/kimi-k3.1-pro",
   "providers": {
     "nvidia": {
       "name": "NVIDIA NIM (Proxy)",
@@ -8,6 +8,8 @@
       "settings": {
         "baseURL": "http://127.0.0.1:8000/v1",
         "apiKey": "local-proxy",
+        "headerTimeout": false,
+        "chunkTimeout": false,
         "timeout": 600000
       },
       "models": {
