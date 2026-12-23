@@ -48,6 +48,9 @@ _ALLOWED_MODULE_CALL_NAMES = frozenset(
         "create_app",
         "field",
         "from_dict",
+        # float() returns an immutable scalar; used for env-configured
+        # timeout constants (agent/nvidia_proxy.py).
+        "float",
         "frozenset",
         "getLogger",
         # converter.utility.immutability.freeze_mapping returns a recursively
