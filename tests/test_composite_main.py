@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import typer
 from typer.testing import CliRunner
 
 from converter.composite.__main__ import app
@@ -300,8 +301,18 @@ def test_invalid_options_are_rejected(
 
 
 def test_help_lists_task_and_generation_options() -> None:
+    """The CLI exposes the workflow and evidence options users need.
+
+    The rendered help ellipsizes the options column at some terminal
+    widths (rich truncates long names such as --playthrough-shard), so
+    presence is asserted on the registered command's options rather than
+    on width- and version-dependent rendering; the rendered help itself
+    is still smoke-checked.
+    """
     result = runner.invoke(app, ["--help"], env={"COLUMNS": "240"})
     assert result.exit_code == 0
+    command = typer.main.get_command(app)
+    registered = {opt for param in command.params for opt in param.opts}
     for option in (
         "--resume",
         "--review",
@@ -311,7 +322,7 @@ def test_help_lists_task_and_generation_options() -> None:
         "--playthrough-shard",
         "--introspection-shard",
     ):
-        assert option in result.output
+        assert option in registered
 
 
 def _interactive_generator(
