@@ -13,7 +13,7 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 - **Stage** games into a clean consolidated folder without touching the source game
 - **Integrated** with `mise + uv` project management
 - **Extracted files** preserved alongside `.rpa` files for easier path mapping
-- **Agent** launch profiles for local Ollama and hosted NVIDIA models
+- **Agent** launch profiles for local Ollama and hosted NVIDIA models (extracted into the standalone [agent-launcher](https://github.com/Bhan1709/agent-launcher) repo)
 - **Composite** Ren'Py execution-state rendering with normalized SQLite evidence ([guide](docs/COMPOSITE.md))
 
 ## 📦 Quick Start
@@ -46,14 +46,14 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
    pip install -e .
    ```
 
-3. **Set up Ollama models** (see the `agent/README.md` for detailed Modelfile instructions):
+3. **Set up Ollama models** (see the [agent-launcher README](https://github.com/Bhan1709/agent-launcher#setup) for detailed Modelfile instructions):
 
    - Pull or build the desired Ollama models, e.g.:
 
      ```bash
      ollama pull qwen3-vl-32k
-     # or build from a Modelfile:
-     ollama create qwen3-vl-32k -f src/agent/Modelfiles/qwen3vl32
+     # or build from a Modelfile (see the agent-launcher repo):
+     ollama create qwen3-vl-32k -f Modelfiles/qwen3vl32
      ```
 
    - Verify the model is available:
@@ -68,7 +68,8 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
    export NVIDIA_API_KEY=your_key_here
    ```
 
-5. **Run the agent** with a profile of your choice:
+5. **Run the agent** with a profile of your choice (the `agent` package is
+   installed from the [agent-launcher](https://github.com/Bhan1709/agent-launcher) dependency):
 
    ```bash
    python -m agent <profile>
@@ -124,17 +125,6 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 ├── .agents/
 │   └── skills/              # git‑commit, context‑map, gh‑attach skill definitions
 ├── src/
-│   ├── agent/               # OpenCode orchestration (top-level `agent` package)
-│   │   ├── __init__.py
-│   │   ├── __main__.py      # python -m agent <profile>
-│   │   ├── cli.py           # profile launcher, proxy, Ollama/NVIDIA integration
-│   │   ├── config.json      # bundled model profiles
-│   │   ├── config.py        # profile loading/validation
-│   │   ├── constants.py     # proxy constants (host, port, etc.)
-│   │   ├── monitor.py       # context‑window monitor & backup
-│   │   ├── Modelfiles/      # Ollama Modelfiles (qwen3vl128, qwen3vl64, …)
-│   │   ├── nvidia_proxy.py  # rate‑limit reverse proxy for NVIDIA APIs
-│   │   └── README.md        # agent subpackage documentation
 │   ├── cli/                 # Shared CLI presentation and interaction helpers
 │   ├── converter/           # Ren'Py conversion toolkit (top-level `converter` package)
 │   │   ├── __init__.py      # Entry point (main())
@@ -161,6 +151,11 @@ This project is intended to be a toolkit to convert Ren'Py based games and visua
 │           └── game/
 │               └── dialogue.rpy   # Sample decompiled file
 ```
+
+> The `agent` package (OpenCode orchestration: profiles, NVIDIA rate-limit
+> proxy, conversation monitor) was extracted into the standalone
+> [agent-launcher](https://github.com/Bhan1709/agent-launcher) repo and is
+> installed here as a pinned dependency.
 
 ## 🔧 Pipeline Overview
 
