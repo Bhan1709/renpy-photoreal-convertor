@@ -1,3 +1,0 @@
-FROM huihui_ai/qwen3-vl-abliterated:8b
-
-PARAMETER num_ctx 16384

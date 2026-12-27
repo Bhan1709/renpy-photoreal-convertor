@@ -8,6 +8,7 @@ authors = [
 ]
 requires-python = ">=3.14"
 dependencies = [
+    "agent-launcher @ git+https://github.com/Bhan1709/agent-launcher.git@v0.1.0",
     "fastapi>=0.163.0",
     "httpx>=0.28.1",
     "mypy>=2.4.1",
@@ -32,7 +33,7 @@ requires = ["uv_build>=0.13.8,<0.14.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = ["agent", "cli", "converter"]
+module-name = ["cli", "converter"]
 
 [tool.mypy]
 exclude = 'src/renpy_game/'

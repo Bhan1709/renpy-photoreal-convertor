@@ -7,6 +7,20 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "agent-launcher"
+version = "0.1.0"
+source = { git = "https://github.com/Bhan1709/agent-launcher.git?rev=v0.1.0#5ab1480371163ae6afec63230f493c48b0422a01" }
+dependencies = [
+    { name = "fastapi" },
+    { name = "httpx" },
+    { name = "questionary" },
+    { name = "rich" },
+    { name = "tiktoken" },
+    { name = "typer" },
+    { name = "uvicorn" },
+]
+
+[[package]]
 name = "annotated-doc"
 version = "0.0.6"
 source = { registry = "https://pypi.org/simple" }
@@ -893,6 +907,7 @@ name = "renpy-photoreal-vn-converter"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "agent-launcher" },
     { name = "fastapi" },
     { name = "httpx" },
     { name = "mypy" },
@@ -918,6 +933,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "agent-launcher", git = "https://github.com/Bhan1709/agent-launcher.git?rev=v0.1.0" },
     { name = "fastapi", specifier = ">=0.163.0" },
     { name = "httpx", specifier = ">=0.28.1" },
     { name = "mypy", specifier = ">=2.4.1" },
