@@ -38,8 +38,12 @@ share the tag (``sc``), the say stays an explicit review.
 
 from __future__ import annotations
 
+import json
+import re
 import sqlite3
+from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 from ..storage.db import transaction
@@ -47,6 +51,7 @@ from .characters import (
     AssociateDefinitionInput,
     _review,
     associate_definition_characters,
+    normalize_alias,
     resolve_speaker,
 )
 
@@ -64,6 +69,9 @@ class DerivationStats:
     grounded_links: int
     inferred_links: int
     convention_reviews: int
+    name_inferred_links: int = 0
+    name_reviews: int = 0
+    manual_links: int = 0
 
 
 @dataclass
@@ -101,6 +109,55 @@ def _site(u: dict[str, Any]) -> str:
     return f"{u.get('source_file')}:{u.get('line')}"
 
 
+def load_manual_overrides(path: Path) -> dict[str, list[str]]:
+    """Load user-authored association decisions: ``tag -> [display names]``.
+
+    The file (``association_manual.json`` beside the staged game) is the
+    resolution path for ``ambiguous-character-convention`` reviews: two
+    characters sharing one say tag is a HUMAN decision, not a heuristic.
+    Unknown display names are ignored by the derivation (the review stays
+    open with the override noted in its evidence).
+    """
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    overrides: dict[str, list[str]] = {}
+    for key, value in payload.items():
+        if isinstance(value, list) and value:
+            overrides[str(key)] = [str(name) for name in value]
+    return overrides
+
+
+def _camel_segments(name: str) -> set[str]:
+    """Lowercased word segments of a definition name.
+
+    ``janePaigeIdle1`` -> {jane, paige, idle, 1}; ``scXS1Eyes1`` ->
+    {sc, xs, 1, eyes}. Mirrors how the game's authors compose sprite names
+    from a character's display name plus a role suffix.
+    """
+    return {seg.lower() for seg in re.findall(r"[A-Za-z][a-z]*|\d+", name)}
+
+
+def canonical_override_evidence(
+    definition_name: str, names: list[str], missing: list[str]
+) -> str:
+    """Resolution payload recorded when a manual override closes a review."""
+    return json.dumps(
+        {
+            "definition": definition_name,
+            "resolved_to": names,
+            "unresolved_names": missing,
+            "source": "association_manual.json",
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=False,
+    )
+
+
 def _target_tag(u: dict[str, Any]) -> str:
     raw = str(u.get("tag") or u.get("name") or "").strip()
     return raw.split()[0] if raw.split() else raw
@@ -110,8 +167,14 @@ def derive_character_associations(
     conn: sqlite3.Connection,
     run_id: str,
     usages: list[dict[str, Any]],
+    manual_overrides: Mapping[str, list[str]] | None = None,
 ) -> DerivationStats:
     """Derive and persist composite↔character links for one run.
+
+    ``manual_overrides`` carries user-authored decisions (tag -> character
+    display names, see :func:`load_manual_overrides`); they resolve
+    ambiguous-convention reviews as ``manual`` links instead of leaving
+    them open.
 
     The whole derivation is one atomic transaction. This matters beyond
     hygiene: ``resolve_speaker`` and the convention checks write review rows
@@ -120,13 +183,16 @@ def derive_character_associations(
     savepoint — the final close would roll the derivation back.
     """
     with transaction(conn):
-        return _derive_character_associations(conn, run_id, usages)
+        return _derive_character_associations(
+            conn, run_id, usages, manual_overrides
+        )
 
 
 def _derive_character_associations(
     conn: sqlite3.Connection,
     run_id: str,
     usages: list[dict[str, Any]],
+    manual_overrides: Mapping[str, list[str]] | None = None,
 ) -> DerivationStats:
     """Derivation body; caller owns the transaction."""
     definitions: dict[str, dict[str, Any]] = {}
@@ -143,9 +209,10 @@ def _derive_character_associations(
         by_tag.setdefault(info["tag"], []).append(definition_id)
 
     characters_by_tag: dict[str, set[str]] = {}
+    characters_by_name: dict[str, str] = {}
     for row in conn.execute(
         """
-        SELECT image_tag, character_id FROM characters
+        SELECT image_tag, character_id, display_name FROM characters
         WHERE run_id = ? AND image_tag IS NOT NULL AND is_system = 0
         """,
         (run_id,),
@@ -153,12 +220,16 @@ def _derive_character_associations(
         characters_by_tag.setdefault(str(row["image_tag"]), set()).add(
             str(row["character_id"])
         )
+        characters_by_name[normalize_alias(row["display_name"])] = str(
+            row["character_id"]
+        )
 
     displayed: dict[str, set[str]] = {}
     links: dict[tuple[str, str], _Link] = {}
     say_sites = 0
     speakers_unresolved = 0
     speakers_resolved_by_tag = 0
+    overrides = dict(manual_overrides or {})
 
     # The co-display approximation below consumes show/scene/hide in
     # iteration order, and the shard writes usage records in WALK order —
@@ -244,6 +315,9 @@ def _derive_character_associations(
 
     convention_reviews = 0
     inferred = 0
+    manual_links = 0
+    name_inferred = 0
+    name_reviews = 0
     for definition_id, info in sorted(definitions.items()):
         if any(
             item.confidence == "verified"
@@ -254,6 +328,7 @@ def _derive_character_associations(
         tag = info["tag"]
         if not tag or tag == "(clear)":
             continue
+        override_names = overrides.get(tag)
         matches: set[str] = set()
         for image_tag, character_ids in characters_by_tag.items():
             if _convention_match(tag, image_tag):
@@ -273,16 +348,125 @@ def _derive_character_associations(
             )
             inferred += 1
         elif len(matches) > 1:
+            # Ambiguous convention: two characters share one say tag. The
+            # user-authored decision (association_manual.json, keyed on the
+            # shared image tag) resolves exactly this case as the cascade's
+            # manual tier; without it the review stays open.
+            if override_names is None:
+                override_names = next(
+                    (
+                        names
+                        for override_tag, names in overrides.items()
+                        if override_tag == tag
+                        or _convention_match(tag, override_tag)
+                    ),
+                    None,
+                )
+            resolved: list[AssociateDefinitionInput] = []
+            missing: list[str] = []
+            if override_names:
+                for display_name in override_names:
+                    character_id = characters_by_name.get(
+                        normalize_alias(display_name)
+                    )
+                    if character_id is None:
+                        missing.append(display_name)
+                        continue
+                    resolved.append(
+                        AssociateDefinitionInput(
+                            character_id=character_id,
+                            role="lead",
+                            confidence="manual",
+                            evidence={
+                                "override": "association_manual.json",
+                                "tag": tag,
+                            },
+                        )
+                    )
+            if resolved:
+                associations.setdefault(definition_id, []).extend(resolved)
+                manual_links += len(resolved)
+                conn.execute(
+                    """
+                    UPDATE association_reviews
+                    SET status = 'resolved', resolution_json = ?
+                    WHERE run_id = ? AND subject_type = 'definition'
+                      AND subject_id = ? AND status = 'open'
+                    """,
+                    (
+                        canonical_override_evidence(
+                            info["name"], override_names or [], missing
+                        ),
+                        run_id,
+                        definition_id,
+                    ),
+                )
+            if not resolved:
+                evidence: dict[str, Any] = {"tag": tag, "name": info["name"]}
+                if override_names is not None:
+                    evidence["override"] = {
+                        "names": override_names,
+                        "unresolved": missing,
+                    }
+                _review(
+                    conn,
+                    run_id,
+                    subject_type="definition",
+                    subject_id=definition_id,
+                    reason="ambiguous-character-convention",
+                    candidates=sorted(matches),
+                    evidence=evidence,
+                )
+                convention_reviews += 1
+
+    # Name-tier inference: sprite names composed from a character's display
+    # name (lauraIdle1 -> Laura, deniseIdle -> Nurse Denise) that the tag
+    # convention cannot reach. A name containing TWO characters' names
+    # (janePaigeIdle1) is an honest review, never a guess.
+    characters_last_word: dict[str, str] = {}
+    for normalized_name, character_id in characters_by_name.items():
+        last_word = normalized_name.split()[-1] if normalized_name else ""
+        if last_word:
+            characters_last_word[character_id] = last_word
+    for definition_id, info in sorted(definitions.items()):
+        if any(
+            item.role == "lead"
+            for item in associations.get(definition_id, [])
+        ):
+            # Verified own-sprite speech and the tag convention outrank the
+            # name heuristic.
+            continue
+        segments = _camel_segments(info["name"])
+        name_matches: set[str] = {
+            character_id
+            for character_id, last_word in characters_last_word.items()
+            if last_word in segments
+        }
+        if len(name_matches) == 1:
+            character_id = next(iter(name_matches))
+            associations.setdefault(definition_id, []).append(
+                AssociateDefinitionInput(
+                    character_id=character_id,
+                    role="lead",
+                    confidence="inferred",
+                    evidence={
+                        "convention": f"name {info['name']!r} contains the "
+                        "character's display name",
+                    },
+                )
+            )
+            name_inferred += 1
+        elif len(name_matches) > 1:
             _review(
                 conn,
                 run_id,
                 subject_type="definition",
                 subject_id=definition_id,
-                reason="ambiguous-character-convention",
-                candidates=sorted(matches),
-                evidence={"tag": tag, "name": info["name"]},
+                reason="ambiguous-character-name",
+                candidates=sorted(name_matches),
+                evidence={"name": info["name"]},
             )
-            convention_reviews += 1
+            name_reviews += 1
 
     for definition_id, items in sorted(associations.items()):
         associate_definition_characters(conn, run_id, definition_id, items)
@@ -308,4 +492,7 @@ def _derive_character_associations(
         grounded_links=grounded,
         inferred_links=inferred,
         convention_reviews=convention_reviews,
+        name_inferred_links=name_inferred,
+        name_reviews=name_reviews,
+        manual_links=manual_links,
     )

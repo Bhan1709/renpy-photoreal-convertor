@@ -588,3 +588,155 @@ def test_say_tag_resolves_ambiguous_and_unknown_speakers(tmp_path: Path) -> None
     ]
     candidates = json.loads(reviews[0]["candidates_json"])
     assert set(candidates) == {captain, scarlet}
+
+
+def test_name_tier_infers_unique_display_name(tmp_path: Path) -> None:
+    """Sprite names composed from a character's display name
+    (deniseIdle -> Nurse Denise) infer even when the tag convention
+    cannot reach them."""
+    from converter.composite.associate import derive_character_associations
+
+    conn = _db(tmp_path)
+    register_character(
+        conn, "run", CharacterInput("den", "Nurse Denise", "nurse")
+    )
+    conn.execute(
+        """
+        INSERT INTO definitions(
+            definition_id, definition_key, run_id, name, tag, kind,
+            standalone_role, raw_json
+        ) VALUES ('def-deniseIdle', 'key-1', 'run', 'deniseIdle', 'deniseIdle', 'layeredimage', 'full-composite', '{}')
+        """
+    )
+    stats = derive_character_associations(conn, "run", [])
+    assert stats.name_inferred_links == 1
+    rows = conn.execute(
+        """
+        SELECT c.display_name, cc.role, cc.confidence FROM composite_characters cc
+        JOIN characters c ON c.character_id = cc.character_id
+        WHERE cc.definition_id = 'def-deniseIdle'
+        """
+    ).fetchall()
+    assert [(r["display_name"], r["role"], r["confidence"]) for r in rows] == [
+        ("Nurse Denise", "lead", "inferred")
+    ]
+    evidence = conn.execute(
+        "SELECT evidence_json FROM composite_characters WHERE definition_id = 'def-deniseIdle'"
+    ).fetchone()["evidence_json"]
+    assert "deniseIdle" in evidence
+
+
+def test_name_tier_ambiguous_two_names_is_a_review(tmp_path: Path) -> None:
+    """janePaigeIdle1 contains TWO characters' names: an honest review,
+    never a guess."""
+    from converter.composite.associate import derive_character_associations
+
+    conn = _db(tmp_path)
+    register_character(conn, "run", CharacterInput("ja", "Jane", "ja"))
+    register_character(conn, "run", CharacterInput("pa", "Paige", "pa"))
+    conn.execute(
+        """
+        INSERT INTO definitions(
+            definition_id, definition_key, run_id, name, tag, kind,
+            standalone_role, raw_json
+        ) VALUES ('def-janePaige', 'key-2', 'run', 'janePaigeIdle1', 'janePaigeIdle1', 'layeredimage', 'full-composite', '{}')
+        """
+    )
+    stats = derive_character_associations(conn, "run", [])
+    assert stats.name_inferred_links == 0
+    assert stats.name_reviews == 1
+    links = conn.execute(
+        "SELECT COUNT(*) c FROM composite_characters WHERE definition_id = 'def-janePaige'"
+    ).fetchone()["c"]
+    assert links == 0
+    review = conn.execute(
+        """
+        SELECT reason, candidates_json FROM association_reviews
+        WHERE subject_id = 'def-janePaige'
+        """
+    ).fetchone()
+    assert review["reason"] == "ambiguous-character-name"
+
+
+def test_manual_override_resolves_the_sc_decision(tmp_path: Path) -> None:
+    """Captain and Scarlet share the sc say tag: without a decision the
+    definitions stay reviewed; with the user's decision (Scarlet) they link
+    as manual leads and the reviews close."""
+    from converter.composite.associate import derive_character_associations
+
+    conn = _db(tmp_path)
+    captain = register_character(conn, "run", CharacterInput("ca", "Captain", "sc"))
+    scarlet = register_character(conn, "run", CharacterInput("sc", "Scarlet", "sc"))
+    conn.execute(
+        """
+        INSERT INTO definitions(
+            definition_id, definition_key, run_id, name, tag, kind,
+            standalone_role, raw_json
+        ) VALUES ('def-scB', 'key-3', 'run', 'scB', 'scB', 'layeredimage', 'full-composite', '{}')
+        """
+    )
+
+    # No decision yet: honest review.
+    derive_character_associations(conn, "run", [])
+    review = conn.execute(
+        "SELECT status, reason FROM association_reviews WHERE subject_id = 'def-scB'"
+    ).fetchone()
+    assert review["reason"] == "ambiguous-character-convention"
+    assert review["status"] == "open"
+
+    # The user's decision: the shared tag belongs to Scarlet.
+    stats = derive_character_associations(
+        conn, "run", [], manual_overrides={"sc": ["Scarlet"]}
+    )
+    assert stats.manual_links == 1
+    rows = conn.execute(
+        """
+        SELECT c.display_name, cc.role, cc.confidence, cc.evidence_json
+        FROM composite_characters cc
+        JOIN characters c ON c.character_id = cc.character_id
+        WHERE cc.definition_id = 'def-scB'
+        """
+    ).fetchall()
+    assert [(r["display_name"], r["role"], r["confidence"]) for r in rows] == [
+        ("Scarlet", "lead", "manual")
+    ]
+    assert "association_manual.json" in rows[0]["evidence_json"]
+    resolved = conn.execute(
+        "SELECT status, resolution_json FROM association_reviews WHERE subject_id = 'def-scB'"
+    ).fetchone()
+    assert resolved["status"] == "resolved"
+    assert "Scarlet" in resolved["resolution_json"]
+    assert captain != scarlet
+
+
+def test_manual_override_with_unknown_name_keeps_review_open(
+    tmp_path: Path,
+) -> None:
+    """An override naming no registered character must not silently link
+    nobody: the review stays open with the failed override in evidence."""
+    from converter.composite.associate import derive_character_associations
+
+    conn = _db(tmp_path)
+    register_character(conn, "run", CharacterInput("ca", "Captain", "sc"))
+    register_character(conn, "run", CharacterInput("sc", "Scarlet", "sc"))
+    conn.execute(
+        """
+        INSERT INTO definitions(
+            definition_id, definition_key, run_id, name, tag, kind,
+            standalone_role, raw_json
+        ) VALUES ('def-scB', 'key-4', 'run', 'scB', 'scB', 'layeredimage', 'full-composite', '{}')
+        """
+    )
+    stats = derive_character_associations(
+        conn, "run", [], manual_overrides={"sc": ["Scarlette"]}
+    )
+    assert stats.manual_links == 0
+    links = conn.execute(
+        "SELECT COUNT(*) c FROM composite_characters WHERE definition_id = 'def-scB'"
+    ).fetchone()["c"]
+    assert links == 0
+    review = conn.execute(
+        "SELECT status, evidence_json FROM association_reviews WHERE subject_id = 'def-scB'"
+    ).fetchone()
+    assert review["status"] == "open"
+    assert "Scarlette" in review["evidence_json"]

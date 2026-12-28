@@ -210,11 +210,15 @@ def _derive_associations(
     error marker in the summary instead of failing the run.
     """
     from .associate import association_coverage, derive_character_associations
+    from .associate.derive import load_manual_overrides
     from .storage.db import connect
 
+    manual = load_manual_overrides(cfg.game_folder / "association_manual.json")
     conn = connect(cfg.report_dir / "matrix.sqlite")
     try:
-        stats = derive_character_associations(conn, run_id, usages)
+        stats = derive_character_associations(
+            conn, run_id, usages, manual_overrides=manual
+        )
         coverage = association_coverage(conn, run_id)
     except Exception as exc:  # noqa: BLE001 - enrichment must not fail runs
         return {"ok": False, "error": str(exc)}
@@ -249,7 +253,15 @@ def _cache_origin(cache_path: Path) -> tuple[int, int] | None:
 
 
 def _restore_cached_output(cached: Path, output: Path) -> bool:
-    """Hardlink a cache hit, copying across volumes or filesystems as needed."""
+    """Hardlink a cache hit, copying across volumes or filesystems as needed.
+
+    An output that ALREADY exists as a hardlink to the cached file (the
+    --no-clean replay case: the previous run stored the output through the
+    cache) is a successful restore, not a failure — os.link raises
+    FileExistsError and copyfile raises SameFileError against the same
+    inode, which used to count as a copy-through failure and re-render
+    thousands of already-correct outputs.
+    """
     import shutil
 
     try:
@@ -257,12 +269,18 @@ def _restore_cached_output(cached: Path, output: Path) -> bool:
         os.link(cached, output)
         return True
     except OSError:
-        try:
-            output.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(cached, output)
+        pass
+    try:
+        if output.exists() and os.path.samefile(cached, output):
             return True
-        except OSError:
-            return False
+    except OSError:
+        return False
+    try:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(cached, output)
+        return True
+    except OSError:
+        return False
 
 
 def _store_cache_origin(cache_path: Path, origin_x: int, origin_y: int) -> None:
@@ -1065,13 +1083,13 @@ class CompositeGenerator:
             stalled = [
                 str(t.get("label"))
                 for t in target_infos
-                if t.get("done_reason") == "no-new-states"
+                if t.get("done_reason") in ("no-new-states", "no-progress")
             ]
             if stalled:
                 warning(
                     "Playthrough capture stopped early on "
                     + ", ".join(stalled)
-                    + " (150 interactions without a new state). Later-game "
+                    + " (stall guard without new states). Later-game "
                     "states after that point were not witnessed; use "
                     "--target-label to witness them explicitly."
                 )
@@ -2121,7 +2139,8 @@ class CompositeGenerator:
                 f"{derived.get('definitions_associated', 0)} definitions "
                 f"(verified {derived.get('verified_links', 0)}, grounded "
                 f"{derived.get('grounded_links', 0)}, inferred "
-                f"{derived.get('inferred_links', 0)}, reviews "
+                f"{derived.get('inferred_links', 0)}, manual "
+                f"{derived.get('manual_links', 0)}, reviews "
                 f"{_association.get('review_open', 0)})",
             )
         else:
